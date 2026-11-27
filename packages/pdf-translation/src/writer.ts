@@ -41,12 +41,21 @@ import {
   isPdfGenerationFailure,
   type PdfGenerationFailure,
   pdfTranslationLayoutFailureSchema,
+  pdfTranslationLinkLocationSchema,
   type PdfTranslationPdfResult,
   pdfTranslationReflowLayoutSchema,
   type PdfTranslationPdfRequest as CachedPdfRequest
 } from './contracts.js'
 
 type PdfTranslationPdfRequest = Omit<CachedPdfRequest, 'cache'>
+
+const linkLocations = z.array(pdfTranslationLinkLocationSchema).max(10000)
+
+class PdfWorkerMemoryError extends PdfGenerationError {
+  constructor() {
+    super({ code: 'worker-failed' })
+  }
+}
 
 // One live worker per request, including bounded recovery. Input/output remain memory-only.
 export class PdfTranslationWriter {
@@ -209,11 +218,36 @@ export class PdfTranslationWriter {
     caller: ApplicationCallerLease,
     timeout: number
   ): Promise<PdfTranslationPdfResult | null> {
+    const deadline = performance.now() + timeout
+    try {
+      return await this.startWorker(input, caller, timeout, false)
+    } catch (error) {
+      const remaining = Math.floor(deadline - performance.now())
+      if (
+        !(error instanceof PdfWorkerMemoryError) ||
+        !input.preserveUnsupported ||
+        input.layout === 'reflow' ||
+        remaining <= 0
+      )
+        throw error
+      if (caller.signal.aborted || !caller.isCurrent()) return null
+      // Nested forms are an optional second pass. Retry at the same heap
+      // limit and keep its regions native if the complete pass ran out of heap.
+      return this.startWorker(input, caller, remaining, true)
+    }
+  }
+
+  private async startWorker(
+    input: PdfTranslationPdfRequest,
+    caller: ApplicationCallerLease,
+    timeout: number,
+    skipFormLabels: boolean
+  ): Promise<PdfTranslationPdfResult | null> {
     const startedAt = performance.now()
     let worker: Worker
     try {
       worker = new Worker(this.entry(), {
-        workerData: input,
+        workerData: { ...input, skipFormLabels },
         resourceLimits: { maxOldGenerationSizeMb: 256 }
       })
     } catch (error) {
@@ -228,9 +262,14 @@ export class PdfTranslationWriter {
     return new Promise((resolve, reject) => {
       let layoutFailures: PdfTranslationPdfResult['layoutFailures'] = []
       let reflow: PdfTranslationPdfResult['reflow']
+      let omittedLinks: PdfTranslationPdfResult['omittedLinks']
       let measurements: Omit<z.infer<typeof workerDiagnostics>, 'retained'> | undefined
       let settled = false
-      const finish = (data: Uint8Array | null, failure?: PdfGenerationFailure): void => {
+      const finish = (
+        data: Uint8Array | null,
+        failure?: PdfGenerationFailure,
+        memoryExhausted = false
+      ): void => {
         if (settled) return
         settled = true
         const fields = {
@@ -243,6 +282,7 @@ export class PdfTranslationWriter {
           pageCount: input.pages.length,
           changedPageCount: input.incremental?.pageNumbers.length ?? input.pages.length,
           unitCount: input.units.length,
+          ...(skipFormLabels ? { skipFormLabels } : {}),
           ...measurements,
           ...(failure ?? {})
         }
@@ -255,11 +295,17 @@ export class PdfTranslationWriter {
           .terminate()
           .catch(() => undefined)
           .finally(() => {
-            if (failure && caller.isCurrent()) reject(new PdfGenerationError(failure))
+            if (failure && caller.isCurrent())
+              reject(memoryExhausted ? new PdfWorkerMemoryError() : new PdfGenerationError(failure))
             else
               resolve(
                 caller.isCurrent() && data
-                  ? { data, layoutFailures, ...(reflow ? { reflow } : {}) }
+                  ? {
+                      data,
+                      layoutFailures,
+                      ...(reflow ? { reflow } : {}),
+                      ...(omittedLinks?.length ? { omittedLinks } : {})
+                    }
                   : null
               )
           })
@@ -310,6 +356,17 @@ export class PdfTranslationWriter {
         }
         layoutFailures = reports.data
 
+        const omitted = linkLocations.safeParse(value?.omittedLinks ?? [])
+        if (
+          !omitted.success ||
+          (omitted.data.length > 0 && !input.allowLinkOmission) ||
+          omitted.data.some((link) => link.pageNumber > input.pages.length)
+        ) {
+          finish(null, { code: 'worker-failed' })
+          return
+        }
+        omittedLinks = omitted.data
+
         const diagnostic = workerDiagnostics.safeParse(value?.diagnostics)
         if (diagnostic.success) {
           const { retained, ...metrics } = diagnostic.data
@@ -333,7 +390,9 @@ export class PdfTranslationWriter {
           )
       })
       const failed = (): void => finish(null, { code: 'worker-failed' })
-      worker.once('error', failed)
+      worker.once('error', (error: NodeJS.ErrnoException) =>
+        finish(null, { code: 'worker-failed' }, error.code === 'ERR_WORKER_OUT_OF_MEMORY')
+      )
       worker.once('exit', failed)
       if (caller.signal.aborted) cancel()
     })
@@ -376,6 +435,12 @@ export class PdfTranslationWriter {
       (input.preserveUnmatched !== undefined &&
         (typeof input.preserveUnmatched !== 'boolean' ||
           (input.preserveUnmatched && input.preserveUnsupported !== true))) ||
+      (input.allowLinkOmission !== undefined && typeof input.allowLinkOmission !== 'boolean') ||
+      (input.allowLinkOmission && (input.layout === 'reflow' || !input.preserveUnsupported)) ||
+      (input.dropLinks !== undefined &&
+        (!input.allowLinkOmission ||
+          !linkLocations.safeParse(input.dropLinks).success ||
+          input.dropLinks.some((link) => link.pageNumber > input.pages?.length))) ||
       typeof input.id !== 'string' ||
       !/^[\w-]{1,64}$/.test(input.id) ||
       !(input.data instanceof Uint8Array) ||

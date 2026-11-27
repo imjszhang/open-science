@@ -1,6 +1,7 @@
+import { processBirthIdentity } from './windows-update-handoff'
+import { setTimeout as delay } from 'node:timers/promises'
 import { systemBootIdentity } from '../system-boot-identity'
 import { windowsProcessIsAlive } from '../windows-process-query'
-import { cancelDebSystemdGate, type DebSystemdGate } from './deb-systemd-gate'
 import { z } from 'zod'
 import { createHash, randomUUID } from 'node:crypto'
 import { installationFs } from './installation-filesystem'
@@ -56,7 +57,7 @@ export type InstallationUpdateRecord = {
   targetManifest?: InstallationManifest
   stoppedClean?: boolean
   runtimeExited?: boolean
-  preparedDebGate?: DebSystemdGate
+  preparedDebGate?: import('./deb-systemd-gate').DebSystemdGate
   executor?: {
     channel: 'supervised-mac' | 'supervised-appimage' | 'supervised-deb'
     directory: string
@@ -361,6 +362,51 @@ function occupants(directory: string): InstallationRuntime[] {
   }
   return live
 }
+/** Snapshot live helpers before stopping their owner. Only observe those identities here;
+ * the final native handoff scan retains its independent, platform-specific budget. */
+export function captureInstallationHelperExit(
+  location: InstallationLocation,
+  runtime: InstallationRuntime
+): (signal?: AbortSignal) => Promise<void> {
+  const helpers = coordinated(location, (directory) =>
+    occupants(directory)
+      .filter((candidate) => isOwnedInstallationHelper(candidate, runtime))
+      .map(({ pid }) => ({ pid, birth: processBirthIdentity(pid) }))
+  )
+  return async (signal) => {
+    signal?.throwIfAborted()
+    if (!helpers.length) return
+    const timeout = AbortSignal.timeout(5000)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    try {
+      while (
+        helpers.some(({ pid, birth }) => {
+          // Keep this OS observation below desktop composition; no service-stop dependency.
+          try {
+            process.kill(pid, 0)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+          }
+          const current = processBirthIdentity(pid)
+          // Unreadable identity is not proof of exit. A reused PID is not our old helper.
+          return !birth || !current || current === birth
+        })
+      ) {
+        await delay(50, undefined, { signal: combined })
+      }
+      combined.throwIfAborted()
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (timeout.aborted)
+        throw new UpdateLifecycleError(
+          'installation-busy',
+          'Services still hold this installation.'
+        )
+      throw error
+    }
+  }
+}
+
 export function captureInstallationManifest(
   installationRoot: string,
   version: string
@@ -483,7 +529,7 @@ export function beginInstallationUpdate(
     runtime: InstallationRuntime
     targetManifest?: InstallationManifest
     currentManifest?: InstallationManifest
-    preparedDebGate?: DebSystemdGate
+    preparedDebGate?: import('./deb-systemd-gate').DebSystemdGate
     inspectProcesses?: (root: string) => number[]
     allowedProcessIds?: number[]
   }
@@ -905,8 +951,10 @@ export async function finishInstallationRecoveryAsync(
       'install-failed',
       'The installer has already received this operation.'
     )
-  if (record.preparedDebGate && record.phase !== 'handoff')
+  if (record.preparedDebGate && record.phase !== 'handoff') {
+    const { cancelDebSystemdGate } = await import('./deb-systemd-gate.js')
     await cancelDebSystemdGate(record.preparedDebGate)
+  }
   const expected = intent === 'cancel' ? record.oldManifest : record.targetManifest
   if (
     !expected ||
@@ -979,11 +1027,12 @@ export async function advanceInstallationUpdateAsync(
   return advanceInstallationUpdate(location, operationId, phase, stoppedClean)
 }
 
-/** Read-only occupancy preflight; it neither acquires update admission nor stops any service. */
+/** Inspect occupancy and optionally commit a synchronous replacement while startup admission is locked. */
 export async function inspectInstallationAvailability(
   options: InstallationLocation & {
     runtime?: InstallationRuntime
     allowedProcessIds?: number[] | ((signal?: AbortSignal) => number[] | Promise<number[]>)
+    replaceIfIdle?: () => void
     inspectProcesses?: typeof inspectInstallationProcessesAsync
   },
   signal?: AbortSignal
@@ -1065,6 +1114,10 @@ export async function inspectInstallationAvailability(
         otherRuntimePids: others.map(({ pid }) => pid),
         foreignProcessPids: foreignProcesses
       }
+    } else if (options.replaceIfIdle) {
+      signal?.throwIfAborted()
+      if (readRecord(directory)) throw new Error('An installation operation is already active.')
+      options.replaceIfIdle()
     }
   })
   if (conflict) {

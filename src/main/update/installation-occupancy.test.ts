@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   readdir: vi.fn(),
   arguments: vi.fn(),
   warn: vi.fn(),
+  info: vi.fn(),
   stat: vi.fn(),
   resolveNative: vi.fn(),
   windows: {
@@ -36,7 +37,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../windows-process-query', () => mocks.windows)
 vi.mock('@aipoch/diagnostics/node', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@aipoch/diagnostics/node')>()),
-  createLogger: () => ({ warn: mocks.warn })
+  createLogger: () => ({ warn: mocks.warn, info: mocks.info })
 }))
 vi.mock('node:module', () => ({
   createRequire: () =>
@@ -162,7 +163,7 @@ describe('cold Windows resource scans', () => {
     }
   )
 
-  it('enumerates every file and distinct directory while stopping directory-link cycles', async () => {
+  it('enumerates every file and distinct directory but registers only payload resources', async () => {
     const root = join(process.cwd(), 'installation ü')
     const nested = join(root, 'nested')
     const linked = join(root, 'directory-link')
@@ -224,18 +225,18 @@ describe('cold Windows resource scans', () => {
             write: (text: string) => {
               stdout += text
             }
-          }
+          },
+          stderr: { write: () => {} }
         }
       })
       return { stdout }
     })
     await expect(inspectInstallationProcessesAsync(root)).resolves.toEqual([456])
-    expect(occupants).toHaveBeenCalledWith([
-      join(root, 'app.exe'),
-      join(root, 'LICENSE'),
-      join(nested, 'data.json'),
-      join(linked, 'archive.asar')
-    ])
+    expect(occupants).toHaveBeenCalledWith([join(root, 'app.exe'), join(linked, 'archive.asar')])
+    expect(mocks.info).toHaveBeenCalledWith(
+      'Windows installation occupancy inspected',
+      expect.objectContaining({ fileCount: 4, resourceCount: 2 })
+    )
     expect(stat.mock.calls.map(([file]) => file)).toEqual([
       root,
       linked,
@@ -415,6 +416,9 @@ describe.each(['sync', 'async'] as const)('%s installation occupancy', (mode) =>
     mocks.stat.mockReturnValue({ isDirectory: () => true })
     mocks.readdir.mockReturnValue([]).mockReturnValueOnce([
       { isFile: () => true, parentPath: 'c:\\apps\\science', name: 'node.exe' },
+      { isFile: () => true, parentPath: 'c:\\apps\\science', name: 'LICENSE.txt' },
+      { isFile: () => true, parentPath: 'c:\\apps\\science', name: 'Resources.PAK' },
+      { isFile: () => true, parentPath: 'c:\\apps\\science', name: 'grammar.wasm' },
       {
         isFile: () => false,
         isDirectory: () => true,
@@ -426,6 +430,7 @@ describe.each(['sync', 'async'] as const)('%s installation occupancy', (mode) =>
     // Execute the child script against fixture dependencies; integration tests cover its process.
     mocks.run.mockImplementation(async (_command, args: string[]) => {
       let stdout = ''
+      let stderr = ''
       const requireFixture = (id: string): unknown => {
         if (id === 'node:fs')
           return { realpathSync: mocks.realpath, statSync: mocks.stat, readdirSync: mocks.readdir }
@@ -438,9 +443,14 @@ describe.each(['sync', 'async'] as const)('%s installation occupancy', (mode) =>
           write: (value: string) => {
             stdout += value
           }
+        },
+        stderr: {
+          write: (value: string) => {
+            stderr += value
+          }
         }
       })
-      return { stdout, stderr: '' }
+      return { stdout, stderr }
     })
     mocks.windows.listWindowsProcesses.mockReturnValue([])
   }
@@ -470,10 +480,38 @@ describe.each(['sync', 'async'] as const)('%s installation occupancy', (mode) =>
       ])
       expect(await inspect('c:\\apps\\science')).toEqual([43, 42])
       const query = mocks.windows.listWindowsInstallationOccupants
-      expect(query).toHaveBeenCalledWith([join('c:\\apps\\science', 'node.exe')])
+      // Ordinary data files are left to the installer's staged removal and rollback.
+      expect(query).toHaveBeenCalledWith([
+        join('c:\\apps\\science', 'node.exe'),
+        join('c:\\apps\\science', 'Resources.PAK'),
+        join('c:\\apps\\science', 'grammar.wasm')
+      ])
       expect(mocks.spawnSync).not.toHaveBeenCalled()
       if (mode === 'sync') expect(mocks.run).not.toHaveBeenCalled()
       else expect(mocks.run).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.skipIf(mode === 'sync')(
+    'records Windows scan stage evidence without changing the occupancy result',
+    async () => {
+      windows([])
+      expect(await inspect('c:\\apps\\science')).toEqual([])
+      expect(mocks.info).toHaveBeenCalledWith('Windows installation occupancy inspected', {
+        fileCount: 4,
+        resourceCount: 3,
+        enumMs: expect.any(Number),
+        rmMs: expect.any(Number),
+        durationMs: expect.any(Number)
+      })
+      const stderr = await mocks.run.mock.results[0].value.then(
+        (output: { stderr: string }) => output.stderr
+      )
+      expect(JSON.parse(stderr)).toMatchObject({
+        stage: 'resource-query',
+        fileCount: 4,
+        resourceCount: 3
+      })
     }
   )
 
@@ -923,6 +961,72 @@ describe('AppImage runtime parent ownership', () => {
   it('allows only the direct launcher of this extracted application', () => {
     expect(inspectOwnedLinuxAppImageLauncher()).toEqual([process.ppid])
     expect(mocks.readlink).toHaveBeenCalledWith(`/proc/${process.ppid}/exe`)
+  })
+  it('recognizes an unlinked payload only while its direct parent runs the original image', () => {
+    vi.stubEnv('APPDIR', dirname(process.execPath))
+    mocks.realpath.mockImplementation((path: string) => {
+      if (path === process.env.APPIMAGE) return path
+      throw Object.assign(new Error('removed extraction'), { code: 'ENOENT' })
+    })
+    let parent = process.env.APPIMAGE
+    mocks.readlink.mockImplementation((path: string) =>
+      path === '/proc/self/exe' ? process.execPath + ' (deleted)' : parent
+    )
+    expect(inspectOwnedLinuxAppImageLauncher()).toEqual([process.ppid])
+    parent = '/another/image'
+    expect(inspectOwnedLinuxAppImageLauncher()).toEqual([])
+  })
+  it.each([
+    'owned',
+    'launcher pipes',
+    'flagged endpoints',
+    'different pipe',
+    'read end',
+    'missing fuse',
+    'ambiguous'
+  ] as const)('requires the current mount and opposite keepalive endpoint (%s)', (scenario) => {
+    const daemon = process.pid + 1000
+    const descriptors = new Map<string, string>([
+      ['/proc/self/fd/1023', process.env.APPDIR!],
+      [`/proc/${process.pid}/fd/7`, 'pipe:[101]'],
+      [`/proc/${daemon}/exe`, process.env.APPIMAGE!],
+      [`/proc/${daemon}/fd/7`, process.env.APPIMAGE!],
+      [`/proc/${daemon}/fd/8`, scenario === 'different pipe' ? 'pipe:[202]' : 'pipe:[101]'],
+      [`/proc/${daemon}/fd/9`, scenario === 'missing fuse' ? '/dev/null' : '/dev/fuse']
+    ])
+    if (scenario === 'launcher pipes') {
+      // Captured from the mounted arm64 certification: both processes inherit these same ends.
+      for (const pid of [process.pid, daemon]) {
+        descriptors.set(`/proc/${pid}/fd/142`, 'pipe:[303]')
+        descriptors.set(`/proc/${pid}/fd/145`, 'pipe:[404]')
+      }
+    }
+    if (scenario === 'ambiguous') {
+      descriptors.set(`/proc/${process.pid}/fd/10`, 'pipe:[303]')
+      descriptors.set(`/proc/${daemon}/fd/11`, 'pipe:[303]')
+    }
+    mocks.readdir.mockImplementation((path: string) =>
+      path === '/proc'
+        ? [String(daemon)]
+        : [...descriptors.keys()]
+            .filter((name) => name.startsWith(path + '/'))
+            .map((name) => name.slice(path.length + 1))
+    )
+    mocks.readlink.mockImplementation(
+      (name: string) => descriptors.get(name) ?? '/usr/bin/launcher'
+    )
+    mocks.readFile.mockImplementation((name: string) => {
+      if (name.endsWith('/142')) return 'flags:\t04000\n'
+      const write =
+        name.endsWith('/145') ||
+        name === `/proc/${daemon}/fdinfo/11` ||
+        (name === `/proc/${daemon}/fdinfo/8` && scenario !== 'read end')
+      const flags = (scenario === 'flagged endpoints' ? 0o2004000 : 0) | (write ? 1 : 0)
+      return `flags:\t${flags.toString(8)}\n`
+    })
+    expect(inspectOwnedLinuxAppImageLauncher()).toEqual(
+      ['owned', 'launcher pipes', 'flagged endpoints'].includes(scenario) ? [daemon] : []
+    )
   })
   it('does not accept another executable even with matching environment variables', () => {
     mocks.readlink.mockReturnValue('/usr/bin/node')

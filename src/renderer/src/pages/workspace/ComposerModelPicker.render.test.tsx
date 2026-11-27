@@ -5,14 +5,16 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type {
+  AgentFrameworkView,
+  ProviderView,
+  SessionAgentConfiguration
+} from '../../../../shared/settings'
 import {
   CLAUDE_ISOLATED_PROVIDER_ID,
   CLAUDE_SHARED_PROVIDER_ID,
-  CODEX_SHARED_PROVIDER_ID,
-  type AgentFrameworkView,
-  type ProviderView,
-  type SessionAgentConfiguration
-} from '../../../../shared/settings'
+  CODEX_SHARED_PROVIDER_ID
+} from '../../../../shared/settings-runtime'
 import {
   reasoningEffortProfile,
   resolveReasoningEffortControl
@@ -256,6 +258,18 @@ describe('ComposerModelPicker', () => {
     expect(onChange).not.toHaveBeenCalled()
   })
 
+  it('explains a non-streaming model under Codex even when the provider supports Responses', async () => {
+    useSettingsStore.setState({
+      ...codexFramework,
+      providers: [provider({ apiEndpoints: ['responses'], modelStreaming: { m: false } })]
+    })
+    render()
+    await openMenu(container.querySelector('button')!)
+    await openSubmenu(modelRowTrigger()!)
+    const row = menuItems().find((item) => item.getAttribute('aria-disabled') === 'true')
+    expect(row?.title).toContain('does not support streaming')
+  })
+
   it('renders nothing when there is a single selectable option', () => {
     useSettingsStore.setState({
       providers: [provider({ id: 'p1', models: ['only'], reasoningEffortPreset: 'unsupported' })]
@@ -485,7 +499,7 @@ describe('ComposerModelPicker', () => {
 
     const expectedReason = incompatibilityReason(
       { apiEndpoints: ['chat-completions'], type: 'custom', name: 'OpenAI Gateway' },
-      'Claude Code',
+      { id: 'claude-code', displayName: 'Claude Code' },
       ['messages'],
       i18next.getFixedT('en')
     )
@@ -594,7 +608,7 @@ describe('ComposerModelPicker', () => {
   it('explains an endpoint mismatch by route, not by vendor name', () => {
     const reason = incompatibilityReason(
       { apiEndpoints: ['chat-completions'], type: 'custom', name: 'OpenAI Gateway' },
-      'Claude Code',
+      { id: 'claude-code', displayName: 'Claude Code' },
       ['messages'],
       i18next.getFixedT('en')
     )
@@ -931,7 +945,8 @@ describe('ComposerModelPicker', () => {
           type: 'official',
           vendorId: 'openai',
           name: 'OpenAI',
-          models: ['gpt-5.2', 'gpt-5.5']
+          models: ['gpt-5.2', 'gpt-5.5'],
+          modelCatalog: { fetchedAt: 1, models: [{ id: 'gpt-5.2' }, { id: 'gpt-5.5' }] }
         }),
         provider({ id: 'gw', name: 'Gateway', apiEndpoints: ['chat-completions'], models: ['gm'] })
       ],

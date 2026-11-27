@@ -42,6 +42,7 @@ import {
 import type { PendingPdfContext } from '../../stores/preview-workbench-contract'
 import { useSessionStore } from '../../stores/session-store'
 import type { ChatSession } from '../../stores/session-store-contract'
+import { ensureSessionContentLoaded } from '../session-persistence/session-history'
 import { selectVisionRelayAvailable, useSettingsStore } from '../../stores/settings-store'
 import { isRuntimeWriter } from './runtime-writer-client'
 import { useAcpRuntime } from './useAcpRuntime'
@@ -56,6 +57,7 @@ import {
 import {
   resendEditedWorkspaceMessage,
   deleteWorkspaceSession,
+  NotebookContinuationBranchError,
   sendWorkspaceMessage,
   type ResendEditedMessageInput,
   type SendWorkspaceMessageIntent,
@@ -130,6 +132,11 @@ const setWorkspacePermissionProfile = async (
   sessionId: string,
   profile: PermissionProfileId
 ): Promise<boolean> => {
+  const source = useSessionStore.getState().sessions.find(({ id }) => id === sessionId)
+  if (source?.contentLoaded === false) {
+    const loaded = await ensureSessionContentLoaded({ projectId: source.projectId, sessionId })
+    if (!loaded) return false
+  }
   let persistedProfile = profile
   if (runtime.state.sessionIds.includes(sessionId)) {
     const snapshot = await runtime.setPermissionProfile(sessionId, profile)
@@ -142,6 +149,8 @@ const setWorkspacePermissionProfile = async (
 }
 
 type WorkspaceAgentRuntime = {
+  actionErrorCode?: ReturnType<typeof useAcpRuntime>['actionErrorCode']
+  clearActionError: () => void
   actionError: string | null
   isConnecting: boolean
   pendingPermissions: AcpPermissionRequest[]
@@ -624,7 +633,9 @@ const useOwnedWorkspaceAgentRuntime = (
   )
 
   return {
+    clearActionError: runtime.clearActionError,
     actionError: runtime.actionError,
+    actionErrorCode: runtime.actionErrorCode,
     isConnecting: runtime.isConnecting,
     pendingPermissions: visiblePendingPermissions,
     permissionProfiles: runtime.state.permissionProfiles,
@@ -687,6 +698,7 @@ export {
   createWorkspaceRuntimeEventProcessor,
   drainWorkspaceRuntimeEventsForPersistence,
   getResumeFailureMessage,
+  NotebookContinuationBranchError,
   pendingWorkspacePermissions,
   processVisibleWorkspaceRuntimeEvents,
   setWorkspacePermissionProfile,

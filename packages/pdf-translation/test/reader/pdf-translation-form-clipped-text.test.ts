@@ -18,26 +18,74 @@ import {
 } from '../../src/reader/native-form-clipped-text.js'
 import { getPdfTranslationTextContent } from '../../src/reader/text-content.js'
 
-it('excludes only the complete clipped occurrence and accounts visible repeated text', async () => {
-  const document = await formPage()
-  try {
-    const result = await extractPdfTranslationSource({
-      document,
-      resourceRequestKey: 'anonymous',
-      signal: new AbortController().signal
-    })
-    expect(result.coverage.exclusions).toEqual([
-      { reason: 'occluded-native-text', items: [{ pageNumber: 1, index: 0, text: 'Panel label' }] }
-    ])
-    expect(result.coverage.includedItemCount).toBe(2)
-    expect(result.coverage.textItemCount).toBe(3)
-    expect(
-      result.source.units.flatMap((u) => u.fragments.flatMap((f) => f.items.map((i) => i.index)))
-    ).toEqual([1, 2])
-  } finally {
-    await document.destroy()
+it.each(['', 'off-page-repeat'])(
+  'excludes only the complete clipped occurrence and accounts visible repeated text (%s)',
+  async (variant) => {
+    const document = await formPage(variant)
+    try {
+      const result = await extractPdfTranslationSource({
+        document,
+        resourceRequestKey: 'anonymous',
+        signal: new AbortController().signal
+      })
+      expect(result.coverage.exclusions).toEqual([
+        {
+          reason: 'occluded-native-text',
+          items: [{ pageNumber: 1, index: 0, text: 'Panel label' }]
+        }
+      ])
+      expect(result.coverage.includedItemCount).toBe(2)
+      expect(result.coverage.textItemCount).toBe(3)
+      expect(
+        result.source.units.flatMap((u) => u.fragments.flatMap((f) => f.items.map((i) => i.index)))
+      ).toEqual([1, 2])
+    } finally {
+      await document.destroy()
+    }
   }
-})
+)
+
+it.each([
+  'clipped-font',
+  'clipped-font-rgb',
+  'clipped-font-shared-outside',
+  'clipped-font-with-visible-form-text',
+  'clipped-font-rectangle',
+  'clipped-font-triangle',
+  'clipped-font-restored-rectangle',
+  'clipped-font-unclipped-rectangle',
+  'untracked font selection'
+])(
+  'excludes split source items only when every use of their native font is clipped: %s',
+  async (fault) => {
+    const document = await formPage(fault === 'untracked font selection' ? 'clipped-font' : fault)
+    try {
+      const page = await document.getPage(1),
+        content = await getPdfTranslationTextContent(page),
+        viewport = page.getViewport({ scale: 1 })
+      if (fault === 'untracked font selection') {
+        const operators = await page.getOperatorList(),
+          font = operators.argsArray[operators.fnArray.indexOf(OPS.setFont)][0]
+        operators.fnArray.push(OPS.setGState)
+        operators.argsArray.push([[['Font', [font, 12]]]])
+      }
+      const proof = await readNativeFormClippedText(page, content, viewport)
+      expect(
+        content.items.flatMap((item) => ('str' in item && item.str.trim() ? [item.str] : []))
+      ).toContain('Hidden heading')
+      expect(
+        [...(proof?.indexes ?? [])].map((index) => (content.items[index] as { str: string }).str)
+      ).toEqual(
+        ['clipped-font', 'clipped-font-rgb', 'clipped-font-rectangle'].includes(fault)
+          ? ['Hidden heading', 'record']
+          : []
+      )
+      if (proof) expect(proof.current()).toBe(true)
+    } finally {
+      await document.destroy()
+    }
+  }
+)
 
 it.each(['nested', 'repeated-form'])(
   'preserves occurrence-specific ancestor clips: %s',
@@ -54,21 +102,27 @@ it.each(['nested', 'repeated-form'])(
   }
 )
 
-it.each(['white', 'visible', 'partial', 'no-clip', 'path-clip', 'rotation', 'same-position'])(
-  'retains sources without unique whole black ink outside a Form clip: %s',
-  async (fault) => {
-    const document = await formPage(fault)
-    try {
-      const page = await document.getPage(1),
-        content = await getPdfTranslationTextContent(page)
-      expect(
-        await readNativeFormClippedText(page, content, page.getViewport({ scale: 1 }))
-      ).toBeUndefined()
-    } finally {
-      await document.destroy()
-    }
+it.each([
+  'white',
+  'visible',
+  'visible-rgb',
+  'partial',
+  'no-clip',
+  'path-clip',
+  'rotation',
+  'same-position'
+])('retains sources without unique whole ink outside a Form clip: %s', async (fault) => {
+  const document = await formPage(fault)
+  try {
+    const page = await document.getPage(1),
+      content = await getPdfTranslationTextContent(page)
+    expect(
+      await readNativeFormClippedText(page, content, page.getViewport({ scale: 1 }))
+    ).toBeUndefined()
+  } finally {
+    await document.destroy()
   }
-)
+})
 
 it.each(['source', 'advance', 'position', 'type3', 'missing-outline', 'alpha', 'optional-content'])(
   'abstains on incomplete or unproved native occurrence evidence: %s',
@@ -191,6 +245,32 @@ it('retains an item whose glyph ink enters the clip despite an outside metric bo
     await document.destroy()
   }
 })
+
+it.each([true, false])(
+  'requires a complete enclosure even when a glyph is absent from the embedded font (outside=%s)',
+  async (outside) => {
+    const document = await formPage()
+    try {
+      const page = await document.getPage(1),
+        content = await getPdfTranslationTextContent(page),
+        operators = await page.getOperatorList(),
+        item = content.items[0]
+      if (!('str' in item)) throw Error('Missing source')
+      const glyph = operators.argsArray[operators.fnArray.indexOf(OPS.showText)][0][0],
+        outline = page.commonObjs.get(`${item.fontName}_path_${glyph.fontChar}`)
+      glyph.isInFont = false
+      if (!outside)
+        Object.defineProperty(outline, 'path', {
+          value: new Float32Array([0, 0, 0, 1, 0.5, 0, 1, 0.5, 3, 1, 0, 3, 4]),
+          configurable: true
+        })
+      const proof = await readNativeFormClippedText(page, content, page.getViewport({ scale: 1 }))
+      expect([...(proof?.indexes ?? [])]).toEqual(outside ? [0] : [])
+    } finally {
+      await document.destroy()
+    }
+  }
+)
 
 it('abstains when outline bytes change during asynchronous page verification', async () => {
   const document = await formPage()

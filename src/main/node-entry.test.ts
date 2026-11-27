@@ -1,5 +1,6 @@
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { Socket } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest'
 import { backendStartupStatusSchema } from './backend-startup'
@@ -31,6 +32,8 @@ const f = vi.hoisted(() => ({
   credentialAccess: undefined as
     typeof import('./credential-identity/access').createCredentialAccess | undefined,
   releaseInstallation: vi.fn(),
+  bindLaunchLogReader:
+    vi.fn<typeof import('../../packages/open-science/launch-log.mjs').bindLaunchLogReader>(),
   writeExit: vi.fn(async () => {}),
   closeOwnership: vi.fn(async () => {}),
   closeNetwork: vi.fn(async () => {}),
@@ -175,6 +178,10 @@ vi.mock('./storage/config-root', () => ({
 vi.mock('./storage/electron-profile', () => ({
   resolveElectronProfile: () => '/isolated-fixture/profile'
 }))
+vi.mock('../../packages/open-science/launch-log.mjs', async (original) => ({
+  ...(await original<typeof import('../../packages/open-science/launch-log.mjs')>()),
+  bindLaunchLogReader: f.bindLaunchLogReader
+}))
 vi.mock('./update/installation-protection', () => ({
   installationRootForEntry: () => '/isolated-fixture/app',
   registerInstallationRuntime: () => ({ release: f.releaseInstallation })
@@ -262,8 +269,11 @@ vi.mock('./storage/initialize-location', () => ({
   prepareApplicationLocations: async () => {
     if (f.storageFailure) throw f.storageFailure
     return {
-      settingsStore: {},
-      repository: { getSettings: async () => ({ localePreference: 'system' }) }
+      settingsStore: { readExisting: async () => undefined },
+      repository: {
+        getSettings: async () => ({ localePreference: 'system', providers: [] }),
+        initializeDesktopKiloDefaults: async () => {}
+      }
     }
   }
 }))
@@ -314,6 +324,7 @@ beforeEach(async () => {
   // Keep thrown errors and the reporter on the same module instance after each entry reload.
   f.credentialAccess = (await import('./credential-identity/access')).createCredentialAccess
   vi.clearAllMocks()
+  f.bindLaunchLogReader.mockReset().mockResolvedValue(undefined)
   f.captureUpdateProcesses.mockReturnValue(f.reapUpdateProcesses)
   f.healthyCredentials = false
   f.inventoryFailure = undefined
@@ -441,17 +452,25 @@ it.each([1, 75])(
   async (code) => {
     f.healthyCredentials = true
     const { RuntimeOwnershipConflict } = await import('./runtime-ownership')
+    const { DataDirectoryUnavailableError } = await import('./storage/data-directory-availability')
     f.storageFailure =
       code === 75
         ? new RuntimeOwnershipConflict('isolated storage ownership conflict')
-        : new Error('isolated storage initialization failure')
+        : new DataDirectoryUnavailableError('private data directory')
     vi.stubEnv('OPEN_SCIENCE_STARTUP_ATTEMPT', 'a64f6d2b-5bc3-41fb-b63b-55ffb43af30b')
     const send = vi.spyOn(process, 'send').mockImplementation(() => true)
     vi.spyOn(process.channel!, 'unref').mockImplementation(() => {})
     await import('./node-entry')
     await vi.waitFor(() => expect(process.exit).toHaveBeenCalled())
     const messages = send.mock.calls.map(([message]) => backendStartupStatusSchema.parse(message))
-    expect(messages).toContainEqual(expect.objectContaining({ kind: 'failed', stage: 'storage' }))
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        kind: 'failed',
+        stage: 'storage',
+        code: code === 75 ? 'startup-failed' : 'data-directory-unavailable'
+      })
+    )
+    expect(JSON.stringify(messages)).not.toContain('private data directory')
     expect(f.verifyDatabase).not.toHaveBeenCalled()
     const failureIndex = f.log.error.mock.calls.findIndex(
       ([message]) => message === 'startup failed'
@@ -470,7 +489,9 @@ it.each([1, 75])(
   }
 )
 
-it('reports credential recovery during startup as a failure after draining resources', async () => {
+it('preserves the startup credential failure even if diagnostic cleanup fails', async () => {
+  const { ResourceRecording } = await import('./resource-diagnostics/recording')
+  vi.spyOn(ResourceRecording.prototype, 'close').mockRejectedValueOnce(new Error('cleanup failed'))
   process.exitCode = undefined
   const attemptId = 'a64f6d2b-5bc3-41fb-b63b-55ffb43af30b'
   vi.stubEnv('OPEN_SCIENCE_STARTUP_ATTEMPT', attemptId)
@@ -483,6 +504,10 @@ it('reports credential recovery during startup as a failure after draining resou
   expect(f.log.error).toHaveBeenCalledWith('credential recovery required', {
     reason: 'decryption-failed'
   })
+  expect(f.log.error).toHaveBeenCalledWith(
+    'startup failed',
+    expect.objectContaining({ recoveryReason: 'decryption-failed' })
+  )
   expect(f.closeNetwork).toHaveBeenCalledOnce()
   expect(f.closeOwnership).toHaveBeenCalledOnce()
   expect(f.disposeCipher).toHaveBeenCalledOnce()
@@ -646,6 +671,8 @@ it('mirrors a fatal service report and keeps recoverable background errors in th
   const send = await startHealthyRuntime()
   await waitForReady(send)
   const mirror = f.initLogs.mock.lastCall![0].mirrorToConsole
+  expect(mirror('credential-identity', 'Secret Service metadata probe failed')).toBe(true)
+  expect(mirror('credential-identity', 'identity probe completed')).toBe(false)
   const error = new Error('diagnostic fixture')
   f.createLifetime.mock.lastCall![0].report(error)
   expect(mirror('node-runtime', f.log.error.mock.lastCall![0])).toBe(false)
@@ -836,9 +863,32 @@ it('keeps startup commands bounded until database verification and hands off to 
   callers.dispose()
 })
 
+it('keeps startup and self-restart available when log ownership fails', async () => {
+  f.bindLaunchLogReader.mockRejectedValueOnce(new Error('ownership rejected'))
+  const send = await startHealthyRuntime()
+  await waitForReady(send)
+  expect(f.log.warn).toHaveBeenCalledWith(
+    'Launch log ownership unavailable; update admission remains protected',
+    expect.any(Object)
+  )
+  f.desktop.requestNative.mockResolvedValueOnce(false)
+  const lifecycle = f.lifecycle.mock.calls[0][0]
+  lifecycle.relaunch()
+  lifecycle.quit()
+  await vi.waitFor(() => expect(process.exitCode).toBe(0))
+  await vi.dynamicImportSettled()
+  expect(f.spawn).toHaveBeenCalledWith(process.execPath, process.argv.slice(1), {
+    detached: true,
+    stdio: 'inherit',
+    env: process.env
+  })
+})
+
 it.each([true, false])(
   'preserves durability decisions and restarts with desktop acceptance %s',
   async (accepted) => {
+    const launchLogControl = new Socket()
+    f.bindLaunchLogReader.mockResolvedValueOnce(launchLogControl)
     const send = await startHealthyRuntime()
     await waitForReady(send)
     const options = f.createRuntime.mock.calls[0][0]
@@ -868,8 +918,8 @@ it.each([true, false])(
     else
       expect(f.spawn).toHaveBeenCalledExactlyOnceWith(process.execPath, process.argv.slice(1), {
         detached: true,
-        stdio: 'inherit',
-        env: process.env
+        stdio: ['inherit', 'inherit', 'inherit', 'ignore', launchLogControl],
+        env: { ...process.env, OPEN_SCIENCE_LAUNCH_LOG_PIPE: '4' }
       })
   }
 )

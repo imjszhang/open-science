@@ -1,3 +1,8 @@
+import {
+  ApplicationCommandError,
+  MODEL_HTTP_DESTINATION_NOT_ALLOWED
+} from '../../shared/application-command-contract'
+import { recordModelHttpDenial } from './provider-failure-observation'
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   createServer,
@@ -12,6 +17,52 @@ import { createLogger, errorLogFields, type Logger } from '@aipoch/diagnostics/n
 // A turn may contain up to 24 MiB of base64 image data before frameworks add text, replayed history,
 // and tool declarations. Keep every authenticated Provider bridge on one memory-bounded envelope.
 const MAX_PROVIDER_LOOPBACK_REQUEST_BYTES = 64 * 1024 * 1024
+
+export const PROVIDER_HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
+  'connection',
+  'content-length',
+  'host',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade'
+])
+
+const excludedResponseHeaders = new Set([
+  ...PROVIDER_HOP_BY_HOP_HEADERS,
+  // Fetch decodes the body before the bridge forwards it.
+  'content-encoding',
+  // Only the local bridge may set failure classification headers.
+  'x-open-science-provider-failure',
+  'x-open-science-upstream-status'
+])
+
+/** Preserve the upstream failure class when forwarding a rejected fetch over local HTTP. */
+export function withProviderConnectionMarker(
+  fetchImpl: typeof fetch,
+  response: ServerResponse
+): typeof fetch {
+  return async (input, init) => {
+    try {
+      return await fetchImpl(input, init)
+    } catch (error) {
+      if (!init?.signal?.aborted)
+        response.setHeader('x-open-science-provider-failure', 'connection')
+      throw error
+    }
+  }
+}
+
+export function copyProviderResponseHeaders(source: Headers): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const [name, value] of source) {
+    if (!excludedResponseHeaders.has(name.toLowerCase())) headers[name] = value
+  }
+  return headers
+}
 
 type ProviderLoopbackConnection = Readonly<{
   baseUrl: string
@@ -180,6 +231,24 @@ class ProviderLoopbackHttpHost<Connection extends ProviderLoopbackConnection> {
       void this.serve(request, response, token, lifecycle.abort.signal).catch((error: unknown) => {
         if (response.destroyed || response.writableEnded) return
         try {
+          if (
+            !response.headersSent &&
+            error instanceof ApplicationCommandError &&
+            error.code === MODEL_HTTP_DESTINATION_NOT_ALLOWED
+          ) {
+            const requestId = randomUUID()
+            recordModelHttpDenial(requestId)
+            response.setHeader('x-request-id', requestId)
+            writeProviderLoopbackJson(response, 403, {
+              error: {
+                type: 'permission_error',
+                code: error.code,
+                message: error.message,
+                request_id: requestId
+              }
+            })
+            return
+          }
           this.options.onError(error, response)
         } catch {
           response.destroy()

@@ -1,17 +1,40 @@
+export const MODEL_HTTP_DESTINATION_NOT_ALLOWED = 'MODEL_HTTP_DESTINATION_NOT_ALLOWED'
+
 export const APPLICATION_COMMAND_ERROR_CODES = [
+  MODEL_HTTP_DESTINATION_NOT_ALLOWED,
   'invalid-command-arguments',
   'invalid-command-result',
   'command-unavailable',
   'command-failed',
+  'schedule-conflict',
+  'schedule-pending',
+  'schedule-running',
+  'schedule-limit-reached',
+  'schedule-no-future-run',
+  'schedule-outside-window',
+  'schedule-invalid-change',
+  'schedule-target-unavailable',
+  'schedule-request-conflict',
+  'SESSION_HISTORY_CURSOR_STALE',
+  'session-file-missing',
+  'session-file-unreadable',
+  'session-file-corrupt',
+  'session-file-unsupported-version',
+  'session-file-too-large',
+  'response-too-large',
   'desktop-runtime-disconnected',
   'desktop-runtime-not-submitted',
+  'literature-metadata-temporarily-unavailable',
   'settings-storage-unavailable',
   'settings-invalid',
   'settings-credential-unavailable',
   'session-details-conflict',
   'session-size-limit',
+  'session-package-busy',
   'session-package-source-unavailable',
   'session-package-invalid-archive',
+  'session-package-operation-conflict',
+  'session-package-review-unavailable',
   'session-revision-conflict',
   'SESSION_RUNTIME_WRITER_LOST',
   'csl-file-too-large',
@@ -23,6 +46,12 @@ export const APPLICATION_COMMAND_ERROR_CODES = [
   'csl-undefined-macro',
   'csl-missing-sections'
 ] as const
+
+export const isAcpSessionAdmissionChannel = (channel: string): boolean =>
+  channel === 'acp:create-session' || channel === 'acp:resume-session'
+
+export const isSessionReadChannel = (channel: string): boolean =>
+  channel === 'sessions:load-one' || channel === 'sessions:load-history-page'
 
 export type ApplicationCommandErrorCode = (typeof APPLICATION_COMMAND_ERROR_CODES)[number]
 
@@ -100,6 +129,23 @@ export const toApplicationCommandErrorEnvelope = (
             message: error instanceof Error ? error.message : String(error)
           }
   )
+
+// Legacy ACP callers receive raw success values. Preserve a typed policy denial across Electron
+// IPC without changing the existing rejection behavior of unrelated admission failures.
+export const acpSessionAdmissionIpcResult = async <T>(
+  invoke: () => Promise<T>
+): Promise<T | { ok: false; error: ApplicationCommandErrorEnvelope }> => {
+  try {
+    return await invoke()
+  } catch (error) {
+    if (
+      error instanceof ApplicationCommandError &&
+      error.code === MODEL_HTTP_DESTINATION_NOT_ALLOWED
+    )
+      return { ok: false, error: toApplicationCommandErrorEnvelope(error) }
+    throw error
+  }
+}
 
 const invalidOutcome = (): ApplicationCommandError =>
   new ApplicationCommandError(

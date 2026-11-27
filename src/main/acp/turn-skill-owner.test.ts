@@ -1,3 +1,19 @@
+// Keep real processes and native cleanup; pause only the parent after spawn to expose fast exits.
+const spawnProbe = vi.hoisted(() => ({ pauseAfterSpawnMs: 0 }))
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: (...args: Parameters<typeof actual.spawn>) => {
+      const child = actual.spawn(...args)
+      if (spawnProbe.pauseAfterSpawnMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, spawnProbe.pauseAfterSpawnMs)
+      }
+      return child
+    }
+  }
+})
+
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -199,7 +215,7 @@ describe('AcpTurnSkillOwner', () => {
   })
 
   it.each([codexFramework, opencodeFramework])(
-    'revokes earlier Specialist scope on every Main %s turn without reloading',
+    'revokes earlier Specialist scope on %s for unconfirmed context and steering',
     async (framework) => {
       const requestSkillsReload = vi.fn()
       const owner = new AcpTurnSkillOwner({ requestSkillsReload })
@@ -216,6 +232,12 @@ describe('AcpTurnSkillOwner', () => {
       expect(prepared.skillScopeGuidance).toContain(
         'earlier Specialist identity and Specialist-specific Skill or Connector scope'
       )
+      const followUp = await owner.presentFollowUp({
+        frameworkId: framework.id,
+        text: 'also check the figures',
+        selectedSkillIds: []
+      })
+      expect(followUpPromptText(followUp)).toContain('<open_science_main_agent_scope>')
       expect(requestSkillsReload).not.toHaveBeenCalled()
     }
   )
@@ -808,6 +830,7 @@ describe('AcpTurnSkillOwner', () => {
       frameworkId: codeBuddyFramework.id,
       selectionText: requestText,
       promptText: requestText,
+      omitMainScopeGuidance: () => true,
       codebuddy: {
         root,
         selectorAvailable: true,
@@ -820,6 +843,8 @@ describe('AcpTurnSkillOwner', () => {
     expect(prepared.skillRuntimeAllowlist).toEqual([])
     expect(prepared.codexSkillInputs).toEqual([])
     expect(prepared.skillActivityInputs).toEqual([{ name: 'mcp-pubmed', path: pubmedPath }])
+    expect(prepared.skillScopeGuidance).toContain('<open_science_codebuddy_skill_route>')
+    expect(prepared.skillScopeGuidance).not.toContain('<open_science_main_agent_scope>')
     expect(prepared.skillScopeGuidance).toContain('mcp-pubmed')
     expect(prepared.skillScopeGuidance).toContain('already loaded by Open-Science')
     expect(prepared.skillScopeGuidance).toContain('PUBMED_ROUTE_SENTINEL')
@@ -933,9 +958,9 @@ describe('AcpTurnSkillOwner', () => {
     expect(result.exitCode).toBe(0)
   })
 
-  it.skipIf(process.platform === 'win32')(
-    'reads CodeBuddy Skill resources in the WSL guest without replacing the native host root',
-    async () => {
+  it.skipIf(process.platform === 'win32').each(process.platform === 'darwin' ? [0, 25] : [0])(
+    'reads CodeBuddy Skill resources with a %i ms parent pause without replacing the native host root',
+    async (pauseAfterSpawnMs) => {
       const root = await mkdtemp(join(tmpdir(), 'codebuddy-wsl-resource-'))
       onTestFinished(() => rm(root, { recursive: true, force: true }))
       const skillDir = join(root, '.claude', 'skills', 'paper-review')
@@ -973,6 +998,10 @@ describe('AcpTurnSkillOwner', () => {
       const hostResourceRoot = guidance.match(/ resource-root="([^"]+)"/)![1]
       const shellResourceRoot =
         guidance.match(/ shell-resource-root="([^"]+)"/)?.[1] ?? hostResourceRoot
+      spawnProbe.pauseAfterSpawnMs = pauseAfterSpawnMs
+      onTestFinished(() => {
+        spawnProbe.pauseAfterSpawnMs = 0
+      })
       const result = await runShellCommand({
         command: `cat "${shellResourceRoot}/probe.txt"`,
         cwd: root,

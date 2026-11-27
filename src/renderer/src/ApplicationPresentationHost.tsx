@@ -1,4 +1,7 @@
-import { RuntimeUpdateOutcomeNotice } from '@/components/runtime-update-outcome-notice'
+import {
+  InterruptedUpdateOpenNotice,
+  RuntimeUpdateOutcomeNotice
+} from '@/components/runtime-update-outcome-notice'
 import { SideChatProvider } from './pages/workspace/use-side-chat-controller'
 import { WorkspaceComposerDraftsProvider } from './pages/workspace/workspace-composer-drafts'
 import { lazy, memo, Suspense, useCallback, useRef, useState } from 'react'
@@ -30,6 +33,7 @@ import { WorkspaceComputeRecoveryBridge } from '@/lib/compute/WorkspaceComputeRe
 import { HomePage } from '@/pages/home/HomePage'
 import { SharingMarketplacePage } from '@/pages/marketplace/SharingMarketplacePage'
 import type { SettingsPageHandle } from '@/pages/settings/SettingsPage'
+import { NotebookMemoryPressureNotice } from '@/pages/workspace/NotebookMemoryNoticeBridge'
 import { EnvStatusBanner } from '@/pages/workspace/EnvStatusBanner'
 import {
   WorkspaceMessageQueueProvider,
@@ -201,20 +205,32 @@ const ApplicationPresentationContent = ({
   if (startup.settings.startupView === 'onboarding') {
     return (
       <>
+        {/* Render the real landing page immediately, but keep it inactive until setup closes. */}
+        <div inert aria-hidden="true">
+          <HomePage
+            isActive={false}
+            canDeleteProjects={false}
+            hasCompleteSessionCatalog={sessions.hasCompleteSessionCatalog}
+            catalogRecovery={sessions.catalogRecovery}
+            onOpenGlobalSearch={events.globalSearch.open}
+          />
+        </div>
         <EnvStatusBanner
           ui={startup.environment.ui}
           onRetry={startup.environment.retry}
           statusError={startup.environment.statusError}
         />
-        <Suspense
-          fallback={
-            <main className="flex min-h-svh items-center justify-center bg-background text-foreground">
-              <OpenScienceLogoLoader />
-            </main>
-          }
-        >
-          <OnboardingWizard loadStorageInfo={startup.storageRecovery.loadInfo} />
-        </Suspense>
+        <div className="fixed inset-0 z-40 overflow-y-auto">
+          <Suspense
+            fallback={
+              <main className="flex min-h-svh items-center justify-center bg-transparent text-foreground">
+                <OpenScienceLogoLoader />
+              </main>
+            }
+          >
+            <OnboardingWizard loadStorageInfo={startup.storageRecovery.loadInfo} showWelcome />
+          </Suspense>
+        </div>
       </>
     )
   }
@@ -231,7 +247,11 @@ const ApplicationPresentationContent = ({
     )
   }
 
-  if (!sessions.isHydrated && sessions.isLoading) {
+  const isHomeRoute = events.navigation.view === 'home'
+  const canShowHomeDuringSessionStartup =
+    isHomeRoute && startup.storageRecovery.missingDataRoot === undefined
+
+  if (!sessions.isHydrated && sessions.isLoading && !canShowHomeDuringSessionStartup) {
     return (
       <main
         data-testid="session-persistence-startup-loading"
@@ -392,8 +412,10 @@ const ApplicationPresentationContent = ({
               <Suspense fallback={null}>
                 {events.navigation.view === 'home' ? (
                   <HomePage
-                    canDeleteProjects={sessions.canDeleteSessionsAndProjects}
-                    hasCompleteSessionCatalog={sessions.hasCompleteSessionCatalog}
+                    canDeleteProjects={sessions.isHydrated && sessions.canDeleteSessionsAndProjects}
+                    hasCompleteSessionCatalog={
+                      sessions.isHydrated && sessions.hasCompleteSessionCatalog
+                    }
                     catalogRecovery={sessions.catalogRecovery}
                     onOpenGlobalSearch={events.globalSearch.open}
                   />
@@ -405,6 +427,8 @@ const ApplicationPresentationContent = ({
                   <WorkspacePage
                     isSessionPersistenceHydrated={sessions.isHydrated}
                     isSessionPersistenceReady={sessions.isReady}
+                    sessionLoadErrorsBySession={sessions.sessionLoadErrorsBySession}
+                    retrySessionLoad={sessions.retrySessionLoad}
                     persistenceBlockedSessionIds={sessions.persistenceBlockedSessionIds}
                     persistenceWriteIssues={sessions.writeIssues}
                     onReviewPersistence={sessions.reviewWriteIssues}
@@ -415,6 +439,7 @@ const ApplicationPresentationContent = ({
                 )}
               </Suspense>
               <ActionToastStack>
+                <InterruptedUpdateOpenNotice platform="darwin" />
                 {sessions.catalogRecovery.kind !== 'ready' ? null : sessions.loadError ? (
                   <SessionPersistenceAlert
                     title={t('Saved conversations could not be loaded')}
@@ -461,6 +486,7 @@ const ApplicationPresentationContent = ({
                 inert={!isBasePresentationActive}
                 aria-hidden={isBasePresentationActive ? undefined : true}
               >
+                <InterruptedUpdateOpenNotice platform="linux" />
                 <EnvStatusBanner
                   ui={startup.environment.ui}
                   onRetry={startup.environment.retry}
@@ -475,6 +501,7 @@ const ApplicationPresentationContent = ({
                     onDeleteRecoveryFile={window.api.sessions.deleteRecoveryFile}
                   />
                 ) : null}
+                <NotebookMemoryPressureNotice />
                 <WorkspaceComputeRecoveryBridge enabled={sessions.isReady} />
                 <NotificationLiveToast />
               </div>
