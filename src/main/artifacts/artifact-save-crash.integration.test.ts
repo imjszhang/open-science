@@ -32,14 +32,23 @@ beforeAll(async () => {
     platform: 'node',
     format: 'cjs',
     packages: 'external',
-    // Production bundles this workspace's source-only ESM package too. The disposable CJS
-    // child must not require() its import-only package export or resolve another worktree's copy.
-    alias: {
-      '@aipoch/notebook-network-sandbox/execution-confinement': resolve(
-        'packages/notebook-network-sandbox/runtime/src/gateway/execution-confinement.cjs'
-      ),
-      '@aipoch/notebook-network-sandbox': resolve('packages/notebook-network-sandbox/src/index.ts')
-    },
+    // The child never analyzes worker-sized sources; a worker import would fall back in-process.
+    plugins: [
+      {
+        name: 'node-worker-stub',
+        setup: (plugin) => {
+          plugin.onResolve({ filter: /\?nodeWorker$/ }, ({ path }) => ({
+            path,
+            namespace: 'node-worker-stub'
+          }))
+          plugin.onLoad({ filter: /.*/, namespace: 'node-worker-stub' }, () => ({
+            contents:
+              "export default () => { throw new Error('Worker unavailable in this child.') }",
+            loader: 'js'
+          }))
+        }
+      }
+    ],
     logLevel: 'silent'
   })
 })

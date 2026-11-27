@@ -1,3 +1,12 @@
+import {
+  externalComputeMode,
+  type ExternalComputeMode,
+  type KubernetesTarget,
+  type HostedTarget,
+  type RayTarget,
+  type ModalTarget,
+  type ExternalComputeTarget
+} from '../../shared/compute'
 import type {
   ComputeExecutionMode,
   ComputeHost,
@@ -71,6 +80,8 @@ export class ComputeService {
   private readonly concurrencyManager?: ConcurrencyManager
   private readonly credentialVault?: Pick<CredentialVault, 'credentialStatus'>
   private readonly storageRoot?: string
+  private cancellationWake?: () => void
+  private jobPollerWake?: () => void
 
   constructor(private readonly dependencies: ComputeServiceDependencies) {
     const {
@@ -114,12 +125,65 @@ export class ComputeService {
       storageRoot,
       concurrencyManager,
       undefined,
-      this.execution
+      this.execution,
+      (mode) => this.wakeExternalJobs(mode)
     )
     this.jobCancellation =
       operationRepository && jobRepository
         ? createJobCancellation(operationRepository, jobRepository)
         : undefined
+  }
+
+  bindCancellationReaper(wake: () => void): () => void {
+    this.cancellationWake = wake
+    return () => {
+      if (this.cancellationWake === wake) this.cancellationWake = undefined
+    }
+  }
+
+  bindJobPoller(wake: () => void): () => void {
+    this.jobPollerWake = wake
+    return () => {
+      if (this.jobPollerWake === wake) this.jobPollerWake = undefined
+    }
+  }
+
+  wakeJobPoller(): void {
+    this.jobPollerWake?.()
+  }
+
+  private readonly externalRuntimes = new Map<
+    ExternalComputeMode,
+    { wake: () => Promise<void>; manualCleanup?: (job: ComputeJob) => Promise<void> }
+  >()
+  bindExternalJobRuntime(
+    mode: ExternalComputeMode,
+    wake: () => Promise<void>,
+    manualCleanup?: (job: ComputeJob) => Promise<void>
+  ): () => void {
+    const runtime = { wake, manualCleanup }
+    this.externalRuntimes.set(mode, runtime)
+    return () => {
+      if (this.externalRuntimes.get(mode) === runtime) this.externalRuntimes.delete(mode)
+    }
+  }
+  async cleanStagedJob(mode: ExternalComputeMode, job: ComputeJob): Promise<void> {
+    const clean = this.externalRuntimes.get(mode)?.manualCleanup
+    if (!clean) throw new Error('Staged resource cleanup is unavailable.')
+    await clean(job)
+  }
+  wakeExternalJobs(mode: ExternalComputeMode): void {
+    void this.externalRuntimes
+      .get(mode)
+      ?.wake()
+      .catch((error) =>
+        log.warn('Compute reconciliation deferred to the next poll.', errorLogFields(error))
+      )
+  }
+  async reconcileExternalJobs(mode: ExternalComputeMode): Promise<void> {
+    const wake = this.externalRuntimes.get(mode)?.wake
+    if (!wake) throw new Error('Compute recovery is unavailable.')
+    await wake()
   }
 
   private harvestRetry?: (request: RetryComputeJobHarvestRequest) => Promise<void>
@@ -140,6 +204,22 @@ export class ComputeService {
 
   async probe(providerId: string, signal?: AbortSignal): Promise<ProbeResult> {
     return this.hostProfiles.probe(providerId, signal)
+  }
+
+  listKubernetesTargets(): Promise<KubernetesTarget[]> {
+    return this.repository.listKubernetesTargets()
+  }
+  listHostedTargets(): Promise<HostedTarget[]> {
+    return this.repository.listHostedTargets()
+  }
+  listRayTargets(): Promise<RayTarget[]> {
+    return this.repository.listRayTargets()
+  }
+  listModalTargets(): Promise<ModalTarget[]> {
+    return this.repository.listModalTargets()
+  }
+  listExternalTargets(mode: ExternalComputeMode): Promise<ExternalComputeTarget[]> {
+    return this.repository.listExternalTargets(mode)
   }
 
   async list(): Promise<ComputeHost[]> {
@@ -234,11 +314,22 @@ export class ComputeService {
       workspaceCwd?: string
     },
     context: { sessionId: string; projectId: string; producerRunId?: string },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    assertTargetEnabled?: () => Promise<void>
   ): Promise<SubmitJobResult> {
     const release = this.dependencies.admitSessionWork?.(context.projectId, context.sessionId)
     try {
-      return await this.jobWorkflow.submitJob(providerId, intent, command, options, context, signal)
+      const result = await this.jobWorkflow.submitJob(
+        providerId,
+        intent,
+        command,
+        options,
+        context,
+        signal,
+        assertTargetEnabled
+      )
+      this.jobPollerWake?.()
+      return result
     } finally {
       release?.()
     }
@@ -263,12 +354,9 @@ export class ComputeService {
       throw new Error('ComputeJobOperationRepository is required to call cancelJob.')
     }
     const result = await this.jobCancellation.request(jobId, scope)
+    this.cancellationWake?.()
     const job = await this.jobWorkflow.getJob(jobId, scope)
-    if (
-      result.cancellation_status === 'cancelled' &&
-      job.submitted_at === undefined &&
-      this.storageRoot
-    ) {
+    if (result.status === 'cancelled' && job.submitted_at === undefined && this.storageRoot) {
       await cleanupComputeJobFileEvidence({
         storageRoot: this.storageRoot,
         projectId: job.project_id,
@@ -282,7 +370,9 @@ export class ComputeService {
       )
     }
     this.handleJobUpdated(job)
-    if (result.cancellation_status === 'cancelled') {
+    const mode = externalComputeMode(job.provider_id)
+    if (mode && mode === job.execution_mode) this.wakeExternalJobs(mode)
+    if (result.status === 'cancelled') {
       await this.concurrencyManager?.onJobCompleted()
     }
     return result

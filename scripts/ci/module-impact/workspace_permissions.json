@@ -7,14 +7,14 @@
     "src/renderer/src/pages/workspace/PermissionApprovalControls.tsx",
     "src/renderer/src/pages/workspace/PermissionScopeConfirmationDialog.tsx",
     "src/renderer/src/pages/workspace/QuestionSkipButton.tsx",
-    "src/renderer/src/pages/workspace/question-skip-button.css",
     "src/renderer/src/pages/workspace/WorkspaceElicitationCard.interaction.test.tsx",
     "src/renderer/src/pages/workspace/WorkspaceElicitationCard.tsx",
     "src/renderer/src/pages/workspace/permission-request-presentation.test.ts",
     "src/renderer/src/pages/workspace/permission-request-presentation.ts",
     "src/renderer/src/pages/workspace/session-permissions.test.ts",
     "src/renderer/src/pages/workspace/session-permissions.ts",
-    "src/renderer/src/pages/workspace/PermissionScopeButton.tsx"
+    "src/renderer/src/pages/workspace/PermissionScopeButton.tsx",
+    "src/renderer/src/pages/workspace/WebSearchPermissionCard.tsx"
   ],
   "interfacePaths": [
     "src/renderer/src/pages/workspace/PermissionApprovalControls.tsx",
@@ -81,34 +81,10 @@
       "src/renderer/src/pages/workspace/replay/ReplayPanel.test.tsx",
       "src/renderer/src/pages/workspace/replay/ReplayToolRecord.test.tsx",
       "src/renderer/web/bootstrap.test.ts",
-      "src/renderer/web/renderer-argument-shape-characterization.test.ts",
-      "src/renderer/src/pages/workspace/replay/ReplayPanel.layout.test.tsx",
-      "src/renderer/src/pages/workspace/RecordedRunObservationPreview.test.tsx",
-      "src/renderer/replay-viewer/ViewerApp.test.tsx",
-      "src/renderer/replay-viewer/browser-recording-viewer.test.tsx",
-      "src/renderer/replay-viewer/recorded-viewer.test.tsx",
-      "src/renderer/src/pages/workspace/replay/LiveReplayView.test.tsx",
-      "src/renderer/src/pages/workspace/replay/use-recorded-materials.test.tsx",
-      "src/renderer/replay-viewer/research-client.test.ts",
-      "src/renderer/replay-viewer/research-viewer.test.tsx",
-      "src/main/replay-viewer/desktop-embed.integration.test.ts",
-      "src/main/replay-viewer/assets.test.ts",
-      "src/renderer/replay-viewer/browser-recording-transport.integration.test.ts",
-      "src/renderer/replay-viewer/browser-recording.integration.test.ts",
-      "src/renderer/replay-viewer/browser.integration.test.ts",
-      "src/renderer/replay-viewer/research-browser.integration.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/index-startup-failure.test.ts",
-      "src/main/runtime-electron-wiring.test.ts",
-      "src/main/index-fatal-errors.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/runtime-view/tuanzi.macos.integration.test.ts",
-      "src/main/application-command-wiring.test.ts",
-      "src/main/node-entry.test.ts"
+      "src/renderer/web/renderer-argument-shape-characterization.test.ts"
     ]
   },
   "capabilityOverlays": [],
   "fallbackCapability": "renderer_view",
-  "fullTestReason": "The workspace_permissions owner retains 2 explicit research consumer obligations beyond its reviewed source-derived edges, including index-startup-failure.test.ts, index-fatal-errors.test.ts. 2 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full renderer_view validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes."
+  "fullTestReason": "Question skip controls now use the shared split button instead of their reviewed stylesheet; retain complete validation until the changed permission control boundary is reviewed and reclassified."
 }

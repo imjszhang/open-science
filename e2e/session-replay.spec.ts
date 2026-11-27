@@ -1,20 +1,16 @@
-import { askReplayStep, discussReplayResearch, openReplayFiles } from './helpers/research-replay'
 import { expect } from '@playwright/test'
 import { test } from './fixtures/electron-app'
 import type { PersistedChatSession } from '../src/shared/session-persistence'
+import { createProject } from './certification/helpers'
 import { createProjectViaUi } from './fixtures/project'
 import { submitPromptViaUi } from './fixtures/conversation'
 
 test.use({ windowMode: 'normal' })
 
-test('discusses and replays an ordinary Session directly from its menu', async ({ app }) => {
+test('replays an ordinary Session without offering discussion entry points', async ({ app }) => {
   await app.completeOnboarding()
   let page = await app.configureFakeAgent()
-  await createProjectViaUi(page, 'Ordinary replay')
-  const projectId = await page.evaluate(
-    async () =>
-      (await window.api.projects.list()).find((project) => project.name === 'Ordinary replay')!.id
-  )
+  const projectId = await createProject(page, 'Ordinary replay')
   const source: PersistedChatSession = {
     id: 'ordinary-replay-source',
     projectId,
@@ -49,14 +45,7 @@ test('discusses and replays an ordinary Session directly from its menu', async (
     .getByRole('region', { name: 'Projects', exact: true })
     .getByRole('button', { name: 'Ordinary replay', exact: true })
     .click()
-  // Wait for selected-history hydration before opening its action target. A summary-to-full
-  // replacement invalidates an already open context-menu snapshot by design.
-  await expect(page.getByRole('region', { name: 'Conversation', exact: true })).toContainText(
-    'The recorded measurement was forty-two.'
-  )
-  const row = page.locator(
-    `[data-session-preview][data-session-id="${source.id}"] [data-slot="session-open-button"]`
-  )
+  const row = page.locator(`[data-session-preview][data-session-id="${source.id}"]`)
   const before = await page.evaluate(
     async ({ projectId, sessionId }) => window.api.sessions.loadOne({ projectId, sessionId }),
     { projectId, sessionId: source.id }
@@ -69,12 +58,8 @@ test('discusses and replays an ordinary Session directly from its menu', async (
   await expect(replay.getByRole('button', { name: 'Pause replay', exact: true })).toBeVisible()
   await replay.getByRole('button', { name: 'Pause replay', exact: true }).click()
   await row.click({ button: 'right' })
-  await page.getByRole('menuitem', { name: 'Discuss', exact: true }).click()
-  const ask = page.getByRole('dialog', { name: 'Ask in a conversation' })
-  await expect(ask).toHaveCount(0)
-  await expect(page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeFocused()
-  await expect(page.getByTestId('session-discussion-draft')).toContainText('Entire research')
-  await expect(page.getByTestId('session-discussion-draft')).toContainText(source.title)
+  await expect(page.getByRole('menuitem', { name: 'Discuss', exact: true })).toHaveCount(0)
+  await expect(replay.getByRole('button', { name: 'Ask about this step' })).toHaveCount(0)
   const after = await page.evaluate(
     async ({ projectId, sessionId }) => window.api.sessions.loadOne({ projectId, sessionId }),
     { projectId, sessionId: source.id }
@@ -86,32 +71,23 @@ test('discusses and replays an ordinary Session directly from its menu', async (
       window.api.sessionReplay.listSelectionSnapshots({ projectId, sourceSessionId }),
     { projectId, sourceSessionId: source.id }
   )
-  expect(snapshots).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ scope: 'session', sourceSessionId: source.id })
-    ])
-  )
+  expect(snapshots).toEqual([])
 })
 
 test('opens imported research, asks about a recorded step and restores the ordinary conversation and replay', async ({
   app
 }, testInfo) => {
-  test.setTimeout(180_000)
   await app.completeOnboarding()
   let page = await app.configureFakeAgent()
-  await createProjectViaUi(page, 'Replay research')
-  const projectId = await page.evaluate(
-    async () =>
-      (await window.api.projects.list()).find((project) => project.name === 'Replay research')!.id
-  )
+  const projectId = await createProject(page, 'Replay research')
   const source: PersistedChatSession = {
     id: 'import-replay-fixture',
     projectId,
     title: 'Archived analysis',
     cwd: '',
     status: 'idle',
-    createdAt: 1000,
-    updatedAt: 6000,
+    createdAt: 1,
+    updatedAt: 4,
     messages: [
       {
         id: 'question',
@@ -119,8 +95,8 @@ test('opens imported research, asks about a recorded step and restores the ordin
         content: 'What does the saved experiment show?',
         status: 'complete',
         eventIds: [],
-        createdAt: 1000,
-        updatedAt: 2000
+        createdAt: 1,
+        updatedAt: 1
       },
       {
         id: 'answer',
@@ -128,13 +104,13 @@ test('opens imported research, asks about a recorded step and restores the ordin
         content: 'The archived result is forty-two.',
         status: 'complete',
         eventIds: [],
-        createdAt: 3000,
-        updatedAt: 6000
+        createdAt: 2,
+        updatedAt: 3
       }
     ],
     packageOrigin: {
       importId: 'replay-receipt',
-      importedAt: 7000,
+      importedAt: 5,
       manifestChecksum: 'a'.repeat(64),
       sourceProjectId: 'original-project',
       sourceSessionId: 'original-session'
@@ -145,35 +121,28 @@ test('opens imported research, asks about a recorded step and restores the ordin
     .getByRole('region', { name: 'Projects', exact: true })
     .getByRole('button', { name: 'Replay research', exact: true })
     .click()
+  await page.locator(`[data-session-id="${source.id}"] [data-slot="session-open-button"]`).click()
   const replay = page.getByTestId('replay-panel')
-  // The research title opens the original transcript, with a separate unsent question beneath it.
-  // Re-entering the same source must not create a conversation or replace the imported record.
-  await expect(replay).toBeVisible()
+  await expect(replay).toHaveCount(0)
   await page
-    .locator(`[data-research-id="${source.id}"] [data-slot="session-open-button"]`)
-    .first()
+    .getByRole('region', { name: 'Imported research history', exact: true })
+    .getByRole('button', { name: 'Discuss', exact: true })
     .click()
-  await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
+  await expect(page.getByTestId('session-discussion-draft')).toContainText(source.title)
+  await page
+    .getByRole('button', { name: source.title, exact: false })
+    .and(page.locator('[data-slot="session-open-button"]'))
+    .click()
+  await page
+    .getByRole('region', { name: 'Imported research history', exact: true })
+    .getByRole('button', { name: 'View replay', exact: true })
+    .click()
   await expect(replay).toBeVisible()
-  const editor = page.getByRole('textbox', { name: 'Ask anything', exact: true })
-  await expect(editor).toBeEditable()
-  const sourceHeader = page.getByTestId('research-workspace-header')
-  await expect(sourceHeader).toContainText(source.title)
-  await expect(sourceHeader).toContainText('Original record · Read-only')
   await expect(
-    page.locator(`[data-research-id="${source.id}"]`).getByRole('button', {
-      name: 'Original record · Read-only',
-      exact: true
-    })
-  ).toHaveCount(0)
-  const conversation = page.getByRole('region', { name: 'Conversation', exact: true })
-  await expect(conversation).toContainText('What does the saved experiment show?')
-  await expect(conversation).toContainText('The archived result is forty-two.')
-  await editor.fill('My unsent question stays alongside the original research.')
-  await expect(conversation).toContainText('The archived result is forty-two.')
-  await expect(sourceHeader).toContainText('Original record · Read-only')
-  await editor.clear()
-  await expect(page.getByTestId('session-discussion-draft')).toContainText('Entire research')
+    page.getByRole('region', { name: 'Imported research history', exact: true })
+  ).toBeVisible()
+  const editor = page.getByRole('textbox', { name: 'Ask anything', exact: true })
+  await expect(editor).toHaveCount(0)
   await expect(page.getByText('Conversation storage needs attention', { exact: true })).toHaveCount(
     0
   )
@@ -222,24 +191,22 @@ test('opens imported research, asks about a recorded step and restores the ordin
   await page.keyboard.press('End')
   await expect(
     replay
-      .getByRole('region', { name: 'Historical conversation', exact: true })
+      .getByTestId('replay-stage')
       .getByText('The archived result is forty-two.', { exact: true })
   ).toBeVisible()
   // The docked replay must retain readable text, rather than shrinking a capture-sized canvas.
   expect(
     await replay
-      .getByRole('region', { name: 'Historical conversation', exact: true })
+      .getByTestId('replay-stage')
       .getByText('The archived result is forty-two.', { exact: true })
       .evaluate((element) => element.getBoundingClientRect().height)
   ).toBeGreaterThanOrEqual(16)
   const dockedWidth = await replay.evaluate((element) => element.getBoundingClientRect().width)
-  await replay.getByRole('button', { name: 'Expand preview', exact: true }).click()
+  await replay.getByRole('button', { name: 'Enter full screen', exact: true }).click()
   await expect
     .poll(() => replay.evaluate((element) => element.getBoundingClientRect().width))
     .toBeGreaterThan(dockedWidth)
   await page.screenshot({ path: testInfo.outputPath('session-replay-expanded.png') })
-  // Expanded research uses resizable columns; test the docked, tabbed presentation at narrow widths.
-  await replay.getByRole('button', { name: 'Collapse preview', exact: true }).click()
   // Exercise the actual replay pane at narrow widths independently of the desktop shell minimum.
   for (const width of [320, 375, 414, 768]) {
     await replay.evaluate((element, width) => {
@@ -249,12 +216,8 @@ test('opens imported research, asks about a recorded step and restores the ordin
     await expect(directory).toBeVisible()
     const geometry = await replay.evaluate((element) => ({
       width: element.getBoundingClientRect().width,
-      // Material tabs intentionally scroll horizontally. Their clipping viewport must remain
-      // bounded; the individual offscreen tabs are verified through keyboard navigation below.
       overflowing: Array.from(
-        element.querySelectorAll(
-          'button:not([role="tab"]), [role="tablist"], [data-testid="replay-controls"], section'
-        )
+        element.querySelectorAll('button, [data-testid="replay-controls"], section')
       )
         .filter(
           (child) =>
@@ -269,35 +232,13 @@ test('opens imported research, asks about a recorded step and restores the ordin
     await replay.screenshot({ path: testInfo.outputPath(`replay-steps-${width}.png`) })
     await page.keyboard.press('Escape')
     await expect(browse).toBeFocused()
-    const materialTabs = replay.getByRole('tablist', { name: 'Research materials', exact: true })
-    await materialTabs.getByRole('tab', { name: 'Original conversation', exact: true }).focus()
-    await page.keyboard.press('End')
-    const resultsTab = materialTabs.getByRole('tab', { name: 'Results', exact: true })
-    await expect(resultsTab).toBeFocused()
-    await expect(resultsTab).toHaveAttribute('aria-selected', 'true')
-    await expect
-      .poll(() =>
-        resultsTab.evaluate((tab) => {
-          const viewport = tab.closest('[role="tablist"]')!.getBoundingClientRect()
-          const bounds = tab.getBoundingClientRect()
-          return bounds.left >= viewport.left - 1 && bounds.right <= viewport.right + 1
-        })
-      )
-      .toBe(true)
-    await page.keyboard.press('Home')
-    await expect(
-      materialTabs.getByRole('tab', { name: 'Original conversation', exact: true })
-    ).toBeFocused()
-    await expect(
-      materialTabs.getByRole('tab', { name: 'Original conversation', exact: true })
-    ).toHaveAttribute('aria-selected', 'true')
   }
   await replay.evaluate((element) => {
     element.style.removeProperty('width')
   })
 
-  await askReplayStep(replay)
-  await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
+  await replay.getByRole('button', { name: 'Exit full screen', exact: true }).click()
+  await replay.getByRole('button', { name: 'Ask about this step', exact: true }).click()
   await expect(page.locator('[data-session-discussion-source]')).toBeVisible()
   await expect(editor).not.toContainText('Archived analysis')
   await expect(replay.getByRole('button', { name: 'Watch again', exact: true })).toBeVisible()
@@ -321,28 +262,29 @@ test('opens imported research, asks about a recorded step and restores the ordin
   await editor.focus()
   await page.keyboard.press('ControlOrMeta+End')
   await page.keyboard.insertText('Explain this saved result.')
-  // The chosen evidence stays fixed while the reader scrubs and edits the question.
+  // The explicit Ask remains selected while the user browses elsewhere.
   const discussionBar = page.getByTestId('session-discussion-bar')
   await discussionBar.evaluate((element) => {
     element.style.width = '320px'
   })
   await replay.getByRole('slider', { name: 'Replay progress', exact: true }).focus()
   await page.keyboard.press('Home')
+  await expect(replay.getByRole('slider', { name: 'Replay progress' })).toHaveAttribute(
+    'aria-valuenow',
+    '0'
+  )
   await expect(page.locator('[data-session-discussion-source]')).toContainText('Step 2')
   await expect(discussionBar.getByRole('button', { name: /^Use step / })).toHaveCount(0)
   await expect(editor).toContainText('Explain this saved result.')
   await editor.fill('Explain this saved result for a beginner.')
-  await expect(conversation).toContainText('The archived result is forty-two.')
-  await expect(sourceHeader).toContainText('Original record · Read-only')
   await discussionBar.evaluate((element) => {
     element.style.removeProperty('width')
   })
   await page.screenshot({ path: testInfo.outputPath('discussion-send-focus.png') })
   expect(await app.readFakeAgentPrompts()).toEqual(prompts)
   await editor.fill('Explain this saved result.')
-  await expect(
-    replay.getByRole('slider', { name: 'Replay progress', exact: true })
-  ).toHaveAttribute('aria-valuenow', '0')
+  await replay.getByRole('slider', { name: 'Replay progress', exact: true }).focus()
+  await page.keyboard.press('End')
   await expect(page.locator('[data-session-discussion-source]')).toContainText('Step 2')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   try {
@@ -374,25 +316,12 @@ test('opens imported research, asks about a recorded step and restores the ordin
       ),
     projectId
   )
+  expect(target?.parentSessionId).toBe(source.id)
+  const firstQuestion = target!.messages.find((message) => message.role === 'user')!
+  expect(firstQuestion.annotations).toHaveLength(1)
+  expect(firstQuestion.annotations![0]).toMatchObject({ quote: expect.stringContaining('[2]') })
   expect(target?.id).toBeTruthy()
   expect(target!.id).not.toBe(source.id)
-  await expect(
-    page.locator(
-      `[data-research-id="${source.id}"] [data-session-id="${target!.id}"] [data-slot="session-open-button"]`
-    )
-  ).toHaveAttribute('aria-current', 'page')
-  await expect(sourceHeader).not.toContainText('Original record · Read-only')
-  const sourceAfterFirstSend = await page.evaluate(
-    (request) => window.api.sessions.loadOne(request),
-    { projectId, sessionId: source.id }
-  )
-  expect(sourceAfterFirstSend).toEqual(before)
-  expect(target!.researchMembership).toEqual({
-    sourceProjectId: projectId,
-    sourceSessionId: source.id,
-    sourceImportId: source.packageOrigin!.importId,
-    sourceTitle: source.title
-  })
   // New ordinary conversations also generate metadata through a separate provider request.
   const conversationPrompts = async (): ReturnType<typeof app.readFakeAgentPrompts> =>
     (await app.readFakeAgentPrompts()).filter(
@@ -408,8 +337,6 @@ test('opens imported research, asks about a recorded step and restores the ordin
   )
   expect((await conversationPrompts()).at(-1)?.prompt).not.toContain('"excerpt":')
   await expect(page.getByTestId('session-discussion-source')).toContainText('Archived analysis')
-  await replay.getByRole('slider', { name: 'Replay progress', exact: true }).focus()
-  await page.keyboard.press('End')
   await expect
     .poll(async () =>
       page.evaluate(
@@ -424,13 +351,6 @@ test('opens imported research, asks about a recorded step and restores the ordin
     .getByRole('region', { name: 'Projects', exact: true })
     .getByRole('button', { name: 'Replay research', exact: true })
     .click()
-  // Project entry restores the last location, including a discussion created by first send.
-  // This is independent from clicking the research title, which always opens the source.
-  await expect(
-    page.locator(
-      `[data-research-id="${source.id}"] [data-session-id="${target!.id}"] [data-slot="session-open-button"]`
-    )
-  ).toHaveAttribute('aria-current', 'page')
   await page
     .getByRole('region', { name: 'Conversation', exact: true })
     .getByRole('button', { name: 'Show annotation source', exact: true })
@@ -452,6 +372,10 @@ test('opens imported research, asks about a recorded step and restores the ordin
     projectId,
     sessionId: target!.id
   })
+  await expect(
+    page.locator(`[data-session-id="${target!.id}"][data-parent-session-id="${source.id}"]`)
+  ).toBeVisible()
+  expect(retainedTarget?.parentSessionId).toBe(source.id)
   expect(retainedTarget?.messages.filter((message) => message.role === 'user')).toHaveLength(1)
   expect(await conversationPrompts()).toEqual(recordedPrompts)
   const retained = await page.evaluate(
@@ -467,7 +391,7 @@ test('opens imported research, asks about a recorded step and restores the ordin
   const linked = page.getByTestId('session-discussion-source')
   await expect(linked).toContainText('Archived analysis')
   const followUp = page.getByRole('textbox', { name: 'Ask anything', exact: true })
-  await followUp.fill('What led to that result?')
+  await followUp.fill('Why?')
   await page
     .getByTestId('replay-panel')
     .getByRole('slider', { name: 'Replay progress', exact: true })
@@ -475,7 +399,7 @@ test('opens imported research, asks about a recorded step and restores the ordin
   await page.keyboard.press('Home')
   await expect(page.getByTestId('session-discussion-draft')).toHaveCount(0)
   await expect(linked).toContainText('Step 2')
-  await expect(followUp).toContainText('What led to that result?')
+  await expect(followUp).toContainText('Why?')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   await expect
     .poll(async () => (await conversationPrompts()).length)
@@ -485,37 +409,41 @@ test('opens imported research, asks about a recorded step and restores the ordin
   expect((await conversationPrompts()).at(-1)?.prompt).toContain(
     '"selectedSteps":[{"branchNumber":1,"stepNumber":2,"title":"The archived result is forty-two."}]'
   )
-  const switched = await page.evaluate((request) => window.api.sessions.loadOne(request), {
+  const afterFollowUp = await page.evaluate((request) => window.api.sessions.loadOne(request), {
     projectId,
     sessionId: target!.id
   })
-  expect(switched!.runtimeContext!.sessionContext!.bindings[0].positions).toHaveLength(1)
-  expect(switched!.runtimeContext!.sessionContext!.bindings[0].positions![0].stepNumber).toBe(2)
-  expect(
-    switched!.messages.filter((message) => message.role === 'user').at(-1)?.annotations ?? []
-  ).toEqual([])
-  expect(
-    retainedTarget?.runtimeContext?.sessionContext?.bindings[0].positions?.[0].stepNumber
-  ).toBe(2)
-  // Repeated direct Ask reuses the current discussion and commits each selection before the next.
-  for (const endpoint of ['Home', 'End']) {
-    const activeReplay = page.getByTestId('replay-panel')
-    const progress = activeReplay.getByRole('slider', { name: 'Replay progress', exact: true })
-    await progress.focus()
-    await page.keyboard.press(endpoint)
-    await expect(progress).toHaveAttribute('aria-valuenow', endpoint === 'Home' ? '0' : '5000')
-    await askReplayStep(activeReplay)
-    await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
-    await expect(
-      page.locator(
-        `[data-session-preview][data-session-id="${target!.id}"] [data-slot="session-open-button"]`
-      )
-    ).toHaveAttribute('aria-current', 'page')
-    await expect(page.locator('[data-session-discussion-source]')).toHaveCount(1)
-    await expect(page.locator('[data-session-discussion-source]')).toContainText(
-      endpoint === 'Home' ? 'Step 1' : '2 steps'
+  expect(afterFollowUp!.runtimeContext!.sessionContext).toEqual(
+    retainedTarget!.runtimeContext!.sessionContext
+  )
+  expect(afterFollowUp!.messages.find((m) => m.content === 'Why?')?.annotations ?? []).toHaveLength(
+    0
+  )
+  await expect(linked.getByRole('button', { name: 'Unlink Session' })).toHaveCount(0)
+  await expect(
+    page.evaluate(
+      async ({ projectId, sessionId, sourceSessionId }) => {
+        const session = await window.api.sessions.loadOne({ projectId, sessionId })
+        return window.api.sessionReplay.unlinkSession({
+          projectId,
+          sessionId,
+          sourceSessionId,
+          expectedRevision: session!.runtimeContext!.revision
+        })
+      },
+      { projectId, sessionId: target!.id, sourceSessionId: source.id }
     )
-  }
+  ).rejects.toThrow(/parent research/)
+  // A new Ask on the parent stages step 1 in this same child; seeking to step 2 cannot replace it.
+  const parentReplay = page.getByTestId('replay-panel')
+  const progress = parentReplay.getByRole('slider', { name: 'Replay progress', exact: true })
+  await expect(progress).toHaveAttribute('aria-valuenow', '0')
+  await parentReplay.getByRole('button', { name: 'Ask about this step', exact: true }).click()
+  await expect(page.getByTestId('session-discussion-draft')).toContainText('Step 1')
+  await progress.focus()
+  await page.keyboard.press('End')
+  await expect(progress).toHaveAttribute('aria-valuenow', '5000')
+  await expect(page.getByTestId('session-discussion-draft')).toContainText('Step 1')
   await followUp.fill('Explain the latest step.')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   await expect
@@ -523,47 +451,69 @@ test('opens imported research, asks about a recorded step and restores the ordin
     .toBe(recordedPrompts.length + 2)
   await expect(page.getByRole('button', { name: 'Stop generating' })).toHaveCount(0)
   const compared = await page.evaluate(
-    ({ projectId, sessionId }) => window.api.sessions.loadOne({ projectId, sessionId }),
-    { projectId, sessionId: target!.id }
+    async (id) =>
+      (await window.api.sessions.loadAll()).sessions.find(
+        (row) =>
+          row.parentSessionId === id &&
+          row.messages.some((m) => m.content === 'Explain the latest step.')
+      ),
+    source.id
+  )
+  expect(compared!.id).toBe(target!.id)
+  expect(compared!.parentSessionId).toBe(source.id)
+  expect(compared!.runtimeContext!.sessionContext!.bindings[0].positions?.[0].stepNumber).toBe(1)
+  expect((await conversationPrompts()).at(-1)?.prompt).toContain(
+    '"stepNumber":1,"title":"What does the saved experiment show?"'
+  )
+  expect(compared!.messages.find((m) => m.id === firstQuestion.id)?.annotations).toEqual(
+    firstQuestion.annotations
   )
   expect(compared!.runtimeContext!.sessionContext!.bindings).toHaveLength(1)
-  expect(compared!.runtimeContext!.sessionContext!.bindings[0].positions).toHaveLength(2)
+  expect(compared!.runtimeContext!.sessionContext!.bindings[0].positions).toHaveLength(1)
+  await page.getByRole('button', { name: `Close preview of ${source.title}`, exact: true }).click()
+  await expect(page.getByTestId('replay-panel')).toHaveCount(0)
   await page
     .getByTestId('session-discussion-source')
-    .getByRole('button', { name: 'View referenced evidence', exact: true })
+    .getByRole('button', { name: /View replay:/ })
     .click()
-  const choices = page.getByRole('dialog').filter({ hasText: 'Selected steps' })
-  await choices.getByRole('button', { name: /The archived result is forty-two/ }).click()
+  await expect(page.getByTestId('replay-panel')).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(
     page.getByTestId('replay-panel').getByRole('slider', { name: 'Replay progress', exact: true })
-  ).not.toHaveAttribute('aria-valuenow', '0')
+  ).toHaveAttribute('aria-valuenow', '0')
   await page.screenshot({ path: testInfo.outputPath('session-reading-current-step.png') })
   // A learner can ask about the imported study without selecting a playback step.
   await page
     .getByTestId('replay-panel')
-    .getByRole('button', { name: 'Question options', exact: true })
-    .click()
-  await expect(
-    page.getByRole('button', { name: 'Discuss the entire research', exact: true })
-  ).toBeVisible()
-  await page.keyboard.press('Escape')
+    .getByRole('button', { name: 'Ask about this research', exact: true })
+    .hover()
+  await expect(page.getByRole('tooltip', { name: 'Ask about this research' })).toBeVisible()
   await page
     .getByTestId('replay-panel')
     .screenshot({ path: testInfo.outputPath('discussion-research-entry.png') })
-  await discussReplayResearch(page.getByTestId('replay-panel'))
-  await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
-  await expect(page.locator('[data-session-discussion-source]')).toContainText('Entire research')
+  await page
+    .getByTestId('replay-panel')
+    .getByRole('button', { name: 'Ask about this research', exact: true })
+    .click()
+  await expect(page.getByTestId('session-discussion-draft')).toContainText(source.title)
   await page.screenshot({
-    path: testInfo.outputPath('discussion-entire-research.png'),
+    path: testInfo.outputPath('discussion-entire-research-draft.png'),
     animations: 'disabled'
   })
-  // Repeated Ask keeps the same conversation and one whole-research selection.
+  // Repeated Ask must update the source, not accumulate snapshot IDs as steps.
   for (let repeat = 0; repeat < 2; repeat += 1) {
-    await discussReplayResearch(page.getByTestId('replay-panel'))
-    await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
-    await expect(page.locator('[data-session-discussion-source]')).toContainText('Entire research')
+    await expect(page.locator('[data-session-discussion-source]')).not.toContainText(
+      'Entire research'
+    )
+    await page
+      .getByTestId('replay-panel')
+      .getByRole('button', { name: 'Ask about this research', exact: true })
+      .click()
   }
   await expect(page.locator('[data-session-discussion-source]')).toHaveCount(1)
+  await expect(page.locator('[data-session-discussion-source]')).not.toContainText(
+    'Entire research'
+  )
   await expect(page.locator('[data-session-discussion-source]')).not.toContainText('steps')
   // Pointer dragging, including release, does not mutate the draft or save its focus.
   const wholeBar = page.getByTestId('session-discussion-bar')
@@ -588,8 +538,10 @@ test('opens imported research, asks about a recorded step and restores the ordin
   })
   // An explicit whole-research Ask still restores broad scope; merely opening its source must
   // not immediately switch back to the old playhead.
-  await discussReplayResearch(page.getByTestId('replay-panel'))
-  await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
+  await page
+    .getByTestId('replay-panel')
+    .getByRole('button', { name: 'Ask about this research', exact: true })
+    .click()
   await expect(page.locator('[data-session-discussion-source]')).not.toContainText('Step')
   await followUp.fill('I am new to this. Explain the research goal and where to start.')
   await page.screenshot({ path: testInfo.outputPath('discussion-learning-draft.png') })
@@ -598,87 +550,15 @@ test('opens imported research, asks about a recorded step and restores the ordin
     .poll(async () => (await conversationPrompts()).at(-1)?.prompt)
     .toContain('"scope":"session"')
   const learning = await page.evaluate(
-    ({ projectId, sessionId }) => window.api.sessions.loadOne({ projectId, sessionId }),
-    { projectId, sessionId: target!.id }
+    async (id) =>
+      (await window.api.sessions.loadAll()).sessions.find(
+        (row) =>
+          row.parentSessionId === id &&
+          row.messages.some((m) => m.content.includes('research goal'))
+      ),
+    source.id
   )
   expect(learning!.runtimeContext!.sessionContext!.bindings[0].scope).toBe('session')
-  expect((await conversationPrompts()).at(-1)?.prompt).not.toContain('"selectedSteps"')
-  expect(learning!.runtimeContext!.sessionContext!.bindings[0].positions).toHaveLength(1)
-  await expect(page.getByRole('button', { name: 'Stop generating' })).toHaveCount(0)
-
-  // The research title always returns to the original record, even after discussions exist.
-  // Its saved child explicitly resumes the discussion after restart without changing the source.
-  const promptsBeforeReturn = await conversationPrompts()
-  page = await app.restart()
-  await page
-    .getByRole('region', { name: 'Projects', exact: true })
-    .getByRole('button', { name: 'Replay research', exact: true })
-    .click()
-  const sourceRow = page
-    .locator(`[data-research-id="${source.id}"] [data-slot="session-open-button"]`)
-    .first()
-  await sourceRow.click()
-  await expect(page.getByRole('dialog', { name: 'Ask in a conversation' })).toHaveCount(0)
-  await expect(sourceRow).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByTestId('research-workspace-header')).toContainText(
-    'Original record · Read-only'
-  )
-  await expect(page.getByRole('region', { name: 'Conversation', exact: true })).toContainText(
-    'The archived result is forty-two.'
-  )
-  await expect(page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeEmpty()
-  const savedDiscussion = page.locator(
-    `[data-research-id="${source.id}"] [data-session-id="${target!.id}"] [data-slot="session-open-button"]`
-  )
-  await expect(savedDiscussion).not.toHaveAttribute('aria-current', 'page')
-  await savedDiscussion.click()
-  await expect(savedDiscussion).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByTestId('replay-panel')).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Conversation', exact: true })).toContainText(
-    'I am new to this. Explain the research goal and where to start.'
-  )
-  const resumedEditor = page.getByRole('textbox', { name: 'Ask anything', exact: true })
-  await expect(resumedEditor).toBeEditable()
-  await expect(page.getByTestId('session-discussion-draft')).toHaveCount(0)
-  await expect(page.getByTestId('research-workspace-header')).toContainText(source.title)
-  expect(await conversationPrompts()).toEqual(promptsBeforeReturn)
-  await resumedEditor.fill('Continue our earlier discussion of the same research.')
-  await page.getByRole('button', { name: 'Send message', exact: true }).click()
-  await expect
-    .poll(async () => (await conversationPrompts()).length)
-    .toBe(promptsBeforeReturn.length + 1)
-  await expect(page.getByRole('button', { name: 'Stop generating' })).toHaveCount(0)
-  const sessionsAfterReturn = await page.evaluate(
-    async (projectId) =>
-      (await window.api.sessions.loadAll()).sessions.filter((row) => row.projectId === projectId),
-    projectId
-  )
-  expect(sessionsAfterReturn.filter((row) => !row.packageOrigin).map((row) => row.id)).toEqual([
-    target!.id
-  ])
-  expect(
-    sessionsAfterReturn
-      .find((row) => row.id === target!.id)!
-      .messages.filter((message) => message.role === 'user')
-  ).toHaveLength(5)
-  const originalAfterReturn = await page.evaluate(
-    (request) => window.api.sessions.loadOne(request),
-    { projectId, sessionId: source.id }
-  )
-  expect(originalAfterReturn?.messages).toEqual(before?.messages)
-  expect(originalAfterReturn?.packageOrigin).toEqual(before?.packageOrigin)
-
-  const resumedSource = page.getByTestId('session-discussion-source')
-  await resumedSource.getByRole('button', { name: 'Unlink Session', exact: true }).click()
-  await expect(resumedSource).toHaveCount(0)
-  await resumedEditor.fill('Now discuss something unrelated.')
-  await page.getByRole('button', { name: 'Send message', exact: true }).click()
-  await expect
-    .poll(async () => (await conversationPrompts()).length)
-    .toBe(promptsBeforeReturn.length + 2)
-  expect((await conversationPrompts()).at(-1)?.prompt).not.toContain(
-    'Current discussion focus for this turn; this replaces any earlier focus.'
-  )
 })
 
 test('previews recorded DOCX inside replay and routes its iframe menu at non-default zoom', async ({
@@ -696,10 +576,9 @@ test('previews recorded DOCX inside replay and routes its iframe menu at non-def
   await page.getByRole('menuitem', { name: 'View replay', exact: true }).click()
   const replay = page.getByTestId('replay-panel')
   await expect(replay).toBeVisible()
-  await replay.getByRole('button', { name: 'Expand preview', exact: true }).click()
+  await replay.getByRole('button', { name: 'Enter full screen', exact: true }).click()
   await replay.getByRole('slider', { name: 'Replay progress' }).focus()
   await page.keyboard.press('End')
-  await openReplayFiles(replay)
   const files = replay.getByRole('complementary', { name: 'Files' })
   await files.getByRole('button', { name: /context-menu.docx/ }).click()
   await expect(replay.locator('[data-office-preview-state="ready"]')).toBeVisible({
@@ -709,42 +588,12 @@ test('previews recorded DOCX inside replay and routes its iframe menu at non-def
   await expect(office.locator('.docx-review-counter')).toHaveText('1 / 1')
   await expect(office.locator('.docx-review-toolbar')).toHaveCSS('font-size', '14px')
   await expect(office.locator('.docx-review-toolbar')).toHaveCSS('height', '36px')
-  const initialPixelRatio = await page.evaluate(() => window.devicePixelRatio)
+  const documentText = office.getByText('Preview context menu Office fixture', { exact: true })
+  const initialPixelRatio = await documentText.evaluate(() => window.devicePixelRatio)
   await app.setMainWindowZoomFactor(1.25)
   await expect
-    .poll(() => page.evaluate(() => window.devicePixelRatio))
-    .toBe(initialPixelRatio * 1.25)
-  // Click saved document content, not a body offset that can land on the Office toolbar
-  // after the expanded research pane is reflowed by Electron's non-default zoom.
-  const documentText = office.getByText('Preview context menu Office fixture', { exact: true })
-  await expect(documentText).toBeVisible()
-  // The isolated Office frame applies zoom separately from its parent. Locator stability inside
-  // that frame does not guarantee the containing expanded pane has finished reflowing.
-  let previousGeometry = ''
-  let geometryStableSince = 0
-  await expect
-    .poll(
-      async () => {
-        const [frameBounds, textBounds, framePixelRatio] = await Promise.all([
-          replay.locator('iframe[data-office-preview-frame]').boundingBox(),
-          documentText.boundingBox(),
-          office.locator('body').evaluate(() => window.devicePixelRatio)
-        ])
-        const geometry = JSON.stringify([frameBounds, textBounds, framePixelRatio])
-        if (geometry !== previousGeometry) {
-          previousGeometry = geometry
-          geometryStableSince = Date.now()
-        }
-        return (
-          frameBounds !== null &&
-          textBounds !== null &&
-          framePixelRatio === initialPixelRatio * 1.25 &&
-          Date.now() - geometryStableSince >= 100
-        )
-      },
-      { intervals: [50] }
-    )
-    .toBe(true)
+    .poll(() => documentText.evaluate(() => window.devicePixelRatio))
+    .toBeCloseTo(initialPixelRatio * 1.25)
   await documentText.click({ button: 'right' })
   const menu = page.getByTestId('replay-preview-context-menu')
   await expect(menu).toBeVisible()

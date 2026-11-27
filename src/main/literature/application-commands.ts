@@ -1,3 +1,8 @@
+import type { OverviewBatchRequest, OverviewBatch } from '../../shared/literature-overview-batch'
+import type {
+  LiteratureOverviewRequest,
+  LiteratureOverviewResult
+} from '../../shared/literature-overview'
 import { type JournalRequest, type JournalResult } from '@aipoch/journal-catalog/contracts'
 import {
   type LiteraturePublicationCheckRequest,
@@ -46,6 +51,11 @@ import {
   type LiteraturePdfImportRequest
 } from '../../shared/literature'
 import {
+  literatureCollectorContract,
+  type CollectorRequest,
+  type CollectorResult
+} from '../../shared/literature-collector'
+import {
   literatureExportRecordContract,
   type LiteratureExportRecordRequest,
   type LiteratureExportRecordResult
@@ -56,11 +66,17 @@ import {
   defineApplicationCommand,
   defineApplicationCommandGroup,
   type ApplicationCommandInstallation,
+  type ApplicationCallerLease,
   type ApplicationCommandRegistrar
 } from '../application-command-router'
 import { withDataRootWrite } from '../storage/migration-state'
 
 type LiteratureCommandOwner = Readonly<{
+  overviewBatch(request: OverviewBatchRequest, signal?: AbortSignal): Promise<OverviewBatch | null>
+  studySnapshot(
+    request: LiteratureOverviewRequest,
+    signal?: AbortSignal
+  ): Promise<LiteratureOverviewResult>
   getCandidateStates(
     request: LiteratureCandidateStatesRequest
   ): Promise<LiteratureCandidateStatesResult>
@@ -69,6 +85,7 @@ type LiteratureCommandOwner = Readonly<{
     signal?: AbortSignal
   ): Promise<LiteraturePdfImportReceipt>
   journals(request: JournalRequest): Promise<JournalResult>
+  collect(request: CollectorRequest, signal?: AbortSignal): Promise<CollectorResult>
   exportRecord(request: LiteratureExportRecordRequest): Promise<LiteratureExportRecordResult>
   jobs(request: LiteratureJobRequest): Promise<LiteratureJobsResult>
   supplementAttachmentProgress(
@@ -88,7 +105,7 @@ type LiteratureCommandOwner = Readonly<{
     signal?: AbortSignal
   ): Promise<LiteraturePublicationCheckResult>
   fullText(request: LiteratureFullTextRequest): Promise<LiteratureFullTextResult>
-  lookupMetadata(doi: string): Promise<LiteratureItemInput>
+  lookupMetadata(reference: string, signal?: AbortSignal): Promise<LiteratureItemInput>
   completeMetadata(
     request: LiteratureMetadataCompletionRequest
   ): Promise<LiteratureMetadataCompletionResult>
@@ -125,6 +142,11 @@ const literatureApplicationCommands = Object.freeze({
     readonly [JournalRequest],
     JournalResult
   >('literature:journals', journalAttributesContract),
+  collect: defineApplicationCommand<
+    'literature:collect',
+    readonly [CollectorRequest],
+    CollectorResult
+  >('literature:collect', literatureCollectorContract),
   exportRecord: defineApplicationCommand<
     'literature:export-record',
     readonly [LiteratureExportRecordRequest],
@@ -153,6 +175,11 @@ const literatureApplicationCommands = Object.freeze({
     readonly [LiteraturePublicationCheckRequest],
     LiteraturePublicationCheckResult
   >('literature:publication-check', literatureApplicationCommandContracts.publicationCheck),
+  cancelRelated: defineApplicationCommand<
+    'literature:cancel-related',
+    readonly [{ requestId: string }],
+    void
+  >('literature:cancel-related', literatureApplicationCommandContracts.cancelRelated),
   related: defineApplicationCommand<
     'literature:related',
     readonly [LiteratureRelatedRequest],
@@ -170,9 +197,19 @@ const literatureApplicationCommands = Object.freeze({
   >('literature:full-text', literatureApplicationCommandContracts.fullText),
   lookupMetadata: defineApplicationCommand<
     'literature:lookup-metadata',
-    readonly [string],
+    readonly [string, string?],
     LiteratureItemInput
   >('literature:lookup-metadata', literatureApplicationCommandContracts.lookupMetadata),
+  overviewBatch: defineApplicationCommand<
+    'literature:overview-batch',
+    readonly [OverviewBatchRequest],
+    OverviewBatch | null
+  >('literature:overview-batch', literatureApplicationCommandContracts.overviewBatch),
+  studySnapshot: defineApplicationCommand<
+    'literature:study-snapshot',
+    readonly [LiteratureOverviewRequest],
+    LiteratureOverviewResult
+  >('literature:study-snapshot', literatureApplicationCommandContracts.studySnapshot),
   completeMetadata: defineApplicationCommand<
     'literature:complete-metadata',
     readonly [LiteratureMetadataCompletionRequest],
@@ -233,16 +270,20 @@ const literatureApplicationCommands = Object.freeze({
 const literatureApplicationCommandGroup = defineApplicationCommandGroup('literature', [
   literatureApplicationCommands.getCandidateStates,
   literatureApplicationCommands.journals,
+  literatureApplicationCommands.collect,
   literatureApplicationCommands.exportRecord,
   literatureApplicationCommands.jobs,
   literatureApplicationCommands.fullText,
   literatureApplicationCommands.related,
+  literatureApplicationCommands.cancelRelated,
   literatureApplicationCommands.publicationCheck,
   literatureApplicationCommands.supplements,
   literatureApplicationCommands.supplementAttachment,
   literatureApplicationCommands.supplementAttachmentProgress,
   literatureApplicationCommands.lookupMetadata,
   literatureApplicationCommands.completeMetadata,
+  literatureApplicationCommands.studySnapshot,
+  literatureApplicationCommands.overviewBatch,
   literatureApplicationCommands.citationStyles,
   literatureApplicationCommands.formatReferences,
   literatureApplicationCommands.formatDocument,
@@ -267,6 +308,14 @@ const registerLiteratureApplicationCommands = (
   const scope = registrar.createScope()
   const lifetime = new AbortController()
   const pending = new Set<Promise<unknown>>()
+  const lookups = new Map<string, AbortController>()
+  // A cancellation can overtake its HTTP lookup. Retain bounded, short-lived tombstones.
+  const cancelled = new Map<string, number>()
+  const requestKey = (lease: { leaseId: string; generation: number }, requestId: string): string =>
+    JSON.stringify([lease.leaseId, lease.generation, requestId])
+  const pruneCancelled = (): void => {
+    for (const [key, until] of cancelled) if (until <= Date.now()) cancelled.delete(key)
+  }
   const run = <Result>(
     operation: () => Promise<Result> | Result,
     write = true
@@ -282,8 +331,30 @@ const registerLiteratureApplicationCommands = (
     )
     return task
   }
+  const runLookup = <T>(
+    callerLease: ApplicationCallerLease,
+    requestId: string | undefined,
+    operation: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> => {
+    const key = requestId ? requestKey(callerLease, requestId) : crypto.randomUUID()
+    pruneCancelled()
+    if (lookups.has(key)) throw new Error('Citation request is already active.')
+    if (lookups.size >= 200) throw new Error('Too many active citation requests.')
+    const cancellation = new AbortController()
+    if (cancelled.has(key)) cancellation.abort()
+    lookups.set(key, cancellation)
+    const signal = AbortSignal.any([callerLease.signal, lifetime.signal, cancellation.signal])
+    return run(() => {
+      signal.throwIfAborted()
+      return operation(signal)
+    }, false).finally(() => {
+      lookups.delete(key)
+    })
+  }
   try {
     scope.registerGroup(literatureApplicationCommandGroup, {
+      'literature:collect': ({ args, callerLease }) =>
+        run(() => owner.collect(args[0], AbortSignal.any([callerLease.signal, lifetime.signal]))),
       'literature:get-candidate-states': ({ args }) => run(() => owner.getCandidateStates(args[0])),
       'literature:journals': ({ args }) => run(() => owner.journals(args[0])),
       'literature:export-record': ({ args }) => run(() => owner.exportRecord(args[0])),
@@ -297,11 +368,20 @@ const registerLiteratureApplicationCommands = (
             AbortSignal.any([callerLease.signal, lifetime.signal])
           )
         ),
-      'literature:related': ({ args, callerLease }) =>
-        run(
-          () => owner.related(args[0], AbortSignal.any([callerLease.signal, lifetime.signal])),
-          false
-        ),
+      'literature:cancel-related': ({ args, callerLease }) => {
+        const key = requestKey(callerLease, args[0].requestId)
+        const active = lookups.get(key)
+        if (active) active.abort()
+        else {
+          pruneCancelled()
+          if (cancelled.size >= 200) cancelled.delete(cancelled.keys().next().value!)
+          cancelled.set(key, Date.now() + 30_000)
+        }
+      },
+      'literature:related': ({ args, callerLease }) => {
+        const request = args[0]
+        return runLookup(callerLease, request.requestId, (signal) => owner.related(request, signal))
+      },
       'literature:supplements': ({ args, callerLease }) =>
         run(
           () => owner.supplements(args[0], AbortSignal.any([callerLease.signal, lifetime.signal])),
@@ -314,7 +394,20 @@ const registerLiteratureApplicationCommands = (
           false
         ),
       'literature:full-text': ({ args }) => run(() => owner.fullText(args[0])),
-      'literature:lookup-metadata': ({ args }) => run(() => owner.lookupMetadata(args[0])),
+      'literature:lookup-metadata': ({ args, callerLease }) =>
+        runLookup(callerLease, args[1], (signal) => owner.lookupMetadata(args[0], signal)),
+      'literature:study-snapshot': ({ args, callerLease }) =>
+        run(
+          () =>
+            owner.studySnapshot(args[0], AbortSignal.any([callerLease.signal, lifetime.signal])),
+          false
+        ),
+      'literature:overview-batch': ({ args, callerLease }) =>
+        run(
+          () =>
+            owner.overviewBatch(args[0], AbortSignal.any([callerLease.signal, lifetime.signal])),
+          false
+        ),
       'literature:complete-metadata': ({ args }) => run(() => owner.completeMetadata(args[0])),
       'literature:citation-styles': ({ args }) => run(() => owner.citationStyles(args[0])),
       'literature:format-references': ({ args }) => run(() => owner.formatReferences(args[0])),

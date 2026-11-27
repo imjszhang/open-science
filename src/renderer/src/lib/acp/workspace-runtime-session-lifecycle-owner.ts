@@ -11,12 +11,12 @@ import {
 } from './workspace-operation-error'
 import type { AcpRuntimeEvent, AcpSessionAgentTarget } from '../../../../shared/acp'
 import { reportHandledRendererFailure } from '../handled-failure-diagnostics'
+import { scheduleCommittedRuntimeTranscriptAutoReview } from './workspace-events'
 import { i18next } from '../../i18n'
 import { DEFAULT_PERMISSION_PROFILE } from '../../../../shared/permission-profiles'
 import { isHiddenControlMessage } from '../../../../shared/session-persistence'
 import { toRuntimeUploadedAttachment } from '../../../../shared/uploads'
-import { isMediaOverflowError } from '../../../../shared/media-overflow'
-import { RESUME_WORKSPACE_MISSING_MESSAGE } from '../../../../shared/run-error-classification'
+import { RESUME_WORKSPACE_MISSING_MESSAGE } from '../../../../shared/failure/messages'
 import { toPersistedSession, useSessionStore } from '../../stores/session-store'
 import type { ChatMessage, ChatSession } from '../../stores/session-store-contract'
 import {
@@ -25,6 +25,7 @@ import {
   loadPersistedSession
 } from '../session-persistence/session-persistence'
 import type { useAcpRuntime } from './useAcpRuntime'
+import { ensureSessionContentLoaded } from '../session-persistence/session-history'
 import { resolveHistoryReplayTarget, type HistoryReplayDescriptor } from './history-preamble'
 import { getResumeFailureMessage } from './workspace-runtime-prompt-preparation-owner'
 import {
@@ -83,6 +84,9 @@ const ensureWorkspaceSessionReady = async (
   sessionId: string,
   agentTarget?: AcpSessionAgentTarget
 ): Promise<boolean> => {
+  const source = workspaceSession(sessionId)
+  if (source?.contentLoaded === false)
+    await ensureSessionContentLoaded({ projectId: source.projectId, sessionId })
   if (runtime.state.sessionIds.includes(sessionId) && !agentTarget) return false
   clearWorkspaceOperationError(sessionId)
   const session = workspaceSession(sessionId)
@@ -166,7 +170,7 @@ const continueInterruptedWorkspaceTurn = async (
         promptMessageId,
         update,
         contextReset,
-        preparation.id
+        preparation
       )
     if (!prepared) {
       const { failure } = await attemptWorkspacePromptRollback(preparation)
@@ -215,12 +219,17 @@ const continueInterruptedWorkspaceTurn = async (
     // Main admitted the continuation. A failed refresh is display lag, never a Resume failure.
     try {
       const authority = await loadPersistedSession({ projectId: session.projectId, sessionId })
-      if (authority)
+      if (authority) {
+        const previous = workspaceSession(sessionId)
         useSessionStore.getState().applyDurableSessionProjection({
           source: session,
           session: authority,
           mode: 'runtime-transcript-authority'
         })
+        // The refresh can precede the terminal lifecycle event. Both paths must offer the
+        // completed turn to the same review gate before its projection becomes the baseline.
+        scheduleCommittedRuntimeTranscriptAutoReview(previous, authority)
+      }
     } catch (error) {
       reportHandledRendererFailure(
         'Session refresh after an admitted Resume failed',
@@ -257,9 +266,61 @@ const resumeInterruptedWorkspaceSession = async (
       return
     }
   }
-  const session = workspaceSession(sessionId)
+  let session = workspaceSession(sessionId)
 
-  if (!session) return
+  if (session?.contentLoaded === false) {
+    const source = session
+    const sourceBranchId = source.historyPage?.messageBranchId
+    const currentRecoverySource = (): ChatSession | undefined => {
+      const current = workspaceSession(sessionId)
+      const branchId =
+        current?.historyPage?.messageBranchId ??
+        current?.conversationGraph?.frames.find(
+          (frame) => frame.id === current.conversationGraph?.activeFrameId
+        )?.activeBranchId
+      return current?.projectId === source.projectId &&
+        current.createdAt === source.createdAt &&
+        (source.resumeRecovery?.promptMessageId === undefined ||
+          current.resumeRecovery?.promptMessageId === source.resumeRecovery.promptMessageId) &&
+        (sourceBranchId === undefined || branchId === sourceBranchId)
+        ? current
+        : undefined
+    }
+    // Indexed pages omit the graph. Load its authority before capturing the recovery identity,
+    // so attachment cannot turn an absent frame/branch into a false user selection change.
+    // Remember invalidation even if a shared in-flight history read later restores an old snapshot.
+    let invalidated = false
+    const unsubscribe = useSessionStore.subscribe(() => {
+      if (!currentRecoverySource()) invalidated = true
+    })
+    try {
+      await ensureSessionContentLoaded(
+        { projectId: source.projectId, sessionId },
+        {
+          loadOne: async (request) => {
+            // Recovery needs a fresh authority read even when a cached revision matches.
+            const authority = await loadPersistedSession(request, window.api.sessions, {
+              bypassCache: true
+            })
+            return !invalidated &&
+              currentRecoverySource() &&
+              authority?.createdAt === source.createdAt
+              ? authority
+              : undefined
+          }
+        }
+      )
+    } catch (error) {
+      if (!invalidated && currentRecoverySource())
+        reportWorkspaceOperationError(sessionId, resumeOperationMessage(error))
+      return
+    } finally {
+      unsubscribe()
+    }
+    session = invalidated ? undefined : currentRecoverySource()
+  }
+
+  if (!session || session.contentLoaded === false) return
   if (session.delegationPolicyAuthorityPending) {
     try {
       await confirmPendingDelegationPolicyAuthority(session)
@@ -726,13 +787,12 @@ const cancelWorkspaceRun = async (
   cancelledSessionIds?: Set<string>
 ): Promise<void> => {
   clearWorkspaceOperationError(sessionId)
-  if (await cancelPreparingWorkspacePrompt(sessionId)) return
+  if (cancelPreparingWorkspacePrompt(sessionId)) return
   // A run that only exists because a failed rollback kept its preparation was never admitted, so
   // there is nothing for the provider to cancel; releasing the exact preparation is the stop.
   if (hasPendingWorkspacePromptRollback(sessionId)) {
     const retained = await retryPendingWorkspacePromptRollback(sessionId)
     if (retained.failure !== undefined) {
-      reportWorkspaceOperationError(sessionId, retained.failure)
       throw new Error(retained.failure)
     }
     if (retained.rolledBack) return
@@ -747,11 +807,16 @@ const cancelWorkspaceRun = async (
 
   const wasCompacting = session?.compacting === true
   if (wasCompacting) cancelledSessionIds?.add(sessionId)
-  const snapshot = await runtime.cancel(sessionId)
+  let snapshot
+  try {
+    snapshot = await runtime.cancel(sessionId)
+  } catch (error) {
+    cancelledSessionIds?.delete(sessionId)
+    throw error
+  }
 
   if (!snapshot) {
     cancelledSessionIds?.delete(sessionId)
-    reportWorkspaceOperationError(sessionId, 'Agent cancellation failed')
     throw new Error('Agent cancellation failed')
   }
 }
@@ -781,12 +846,9 @@ const processContextOverflowRecovery = (
     if (handledEventIds.has(event.id)) continue
     if (event.kind !== 'error' || !event.sessionId) continue
 
-    // Prefer the runtime's explicit marker; fall back to matching the message so an unmarked overflow
-    // (older event, or a path that didn't tag it) is still recovered.
+    // Accept the runtime's recovery marker or its classified overflow reason.
     const isOverflow =
-      event.recoverable === 'context-overflow' ||
-      isMediaOverflowError(event.text) ||
-      isMediaOverflowError(event.title)
+      event.recoverable === 'context-overflow' || event.failure?.reason === 'input/context-overflow'
     const isSessionLost = event.recoverable === 'session-lost'
 
     if (!isOverflow && !isSessionLost) continue

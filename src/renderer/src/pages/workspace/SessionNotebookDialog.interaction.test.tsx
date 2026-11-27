@@ -1,16 +1,11 @@
 // @vitest-environment jsdom
 import { act, createRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { fireEvent, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { NotebookRunRecord } from '../../../../shared/notebook'
-import { createLinearConversationGraph } from '../../../../shared/conversation-graph'
-import type { ChatSession } from '@/stores/session-store'
+import { summarizeNotebookHistory, type NotebookRunRecord } from '../../../../shared/notebook'
 import { SessionNotebookContent, SessionNotebookDialog } from './SessionNotebookDialog'
-import { loadSessionNotebookData, type SessionNotebookData } from './session-notebook-data'
-
-vi.mock('./session-notebook-data', () => ({ loadSessionNotebookData: vi.fn() }))
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 if (!Element.prototype.scrollIntoView) {
@@ -56,134 +51,100 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('SessionNotebookDialog initial load recovery', () => {
-  const session = (id: string): ChatSession => ({
-    id,
-    projectId: 'project',
-    title: id,
-    cwd: '',
-    status: 'idle',
-    messages: [],
-    conversationGraph: createLinearConversationGraph({
-      sessionId: id,
-      messages: [],
-      createdAt: 1,
-      updatedAt: 1
-    }),
-    createdAt: 1,
-    updatedAt: 1
-  })
-  const loaded = (runId: string, sessionId = 'session-1'): SessionNotebookData => ({
-    runs: [
-      {
-        ...run,
-        runId,
-        rootFrameId: `root-frame-${sessionId}`,
-        agentFrameId: `root-frame-${sessionId}`
-      }
-    ],
-    runCount: 1,
-    historyPage: { hasEarlierRuns: false }
-  })
-  const load = vi.mocked(loadSessionNotebookData)
-
-  beforeEach(() => {
-    load.mockReset()
-    vi.stubGlobal('api', { notebook: { state: vi.fn().mockResolvedValue({}) } })
-  })
-
-  it('retries in place, keeps close available while loading and restores history and export', async () => {
-    let resolveRetry!: (value: SessionNotebookData) => void
-    load.mockRejectedValueOnce(new Error('Read failed')).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveRetry = resolve
-        })
-    )
-    const close = vi.fn()
-    await act(async () => {
-      root.render(<SessionNotebookDialog session={session('session-1')} onClose={close} />)
-    })
-    await waitFor(() =>
-      expect(screen.getByRole('alert').textContent).toContain('Failed to load notebook.')
-    )
-    expect(
-      document.querySelector('[data-testid="session-notebook-export"]')?.hasAttribute('disabled')
-    ).toBe(true)
-    const retry = screen.getByRole('button', { name: 'Retry' })
-    await act(async () => {
-      retry.click()
-      retry.click()
-    })
-    await waitFor(() => expect(load).toHaveBeenCalledTimes(2))
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(screen.getByText('Loading notebook…').getAttribute('role')).toBe('status')
-    expect(
-      document
-        .querySelector('[data-testid="session-notebook-scroll-viewport"]')
-        ?.getAttribute('aria-busy')
-    ).toBe('true')
-    await act(async () => screen.getByRole('button', { name: 'Close' }).click())
-    expect(close).toHaveBeenCalledOnce()
-    const viewport = document.querySelector<HTMLDivElement>(
-      '[data-testid="session-notebook-scroll-viewport"]'
-    )!
-    Object.defineProperties(viewport, {
-      scrollHeight: { value: 1000 },
-      clientHeight: { value: 300 }
-    })
-    await act(async () => resolveRetry(loaded('recovered')))
-    expect(document.querySelector('[data-notebook-run-id="recovered"]')).not.toBeNull()
-    expect(
-      document.querySelector('[data-testid="session-notebook-export"]')?.hasAttribute('disabled')
-    ).toBe(false)
-    expect(viewport.scrollTop).toBe(700)
-    expect(load).toHaveBeenNthCalledWith(2, window.api.notebook, {
-      sessionId: 'session-1',
-      projectId: 'project',
-      workspaceCwd: ''
-    })
-  })
-
-  it.each(['resolve', 'reject'] as const)(
-    'ignores a retry that %ss after switching sessions',
-    async (outcome) => {
-      let resolveRetry!: (value: SessionNotebookData) => void
-      let rejectRetry!: (reason: Error) => void
-      load
-        .mockRejectedValueOnce(new Error('Read failed'))
-        .mockImplementationOnce(
-          () =>
-            new Promise((resolve, reject) => {
-              resolveRetry = resolve
-              rejectRetry = reject
-            })
-        )
-        .mockResolvedValueOnce(loaded('current', 'session-2'))
-      await act(async () => {
-        root.render(<SessionNotebookDialog session={session('session-1')} onClose={vi.fn()} />)
-      })
-      await waitFor(() => expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy())
-      await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
-      await waitFor(() => expect(load).toHaveBeenCalledTimes(2))
-      await act(async () => {
-        root.render(<SessionNotebookDialog session={session('session-2')} onClose={vi.fn()} />)
-      })
-      await waitFor(() =>
-        expect(document.querySelector('[data-notebook-run-id="current"]')).not.toBeNull()
-      )
-      await act(async () => {
-        if (outcome === 'resolve') resolveRetry(loaded('stale'))
-        else rejectRetry(new Error('Stale failure'))
-      })
-      expect(document.querySelector('[data-notebook-run-id="current"]')).not.toBeNull()
-      expect(document.querySelector('[data-notebook-run-id="stale"]')).toBeNull()
-      expect(screen.queryByRole('alert')).toBeNull()
-      expect(
-        document.querySelector('[data-testid="session-notebook-export"]')?.hasAttribute('disabled')
-      ).toBe(false)
+it.each([false, true])('opens mixed-root history with a canonical graph: %s', async (withGraph) => {
+  const sessionId = `paged-dialog-session-${withGraph}`
+  const runs = [
+    {
+      ...run,
+      runId: 'manual',
+      agentFrameId: `root-frame-${sessionId}`,
+      rootFrameId: `root-frame-${sessionId}`,
+      script: 'print("manual-history")'
+    },
+    {
+      ...run,
+      runId: 'agent',
+      agentFrameId: 'root-frame-pending-dialog',
+      rootFrameId: 'root-frame-pending-dialog',
+      script: 'print("agent-history")'
+    },
+    {
+      ...run,
+      runId: 'child',
+      agentFrameId: 'child-frame',
+      rootFrameId: 'root-frame-pending-dialog',
+      script: 'print("child-history")'
     }
+  ]
+  vi.stubGlobal('api', {
+    notebook: {
+      getReference: vi.fn().mockResolvedValue({ sessionId }),
+      state: vi.fn().mockResolvedValue({
+        runs,
+        runCount: runs.length,
+        agentSummaries: summarizeNotebookHistory(sessionId, runs)
+      }),
+      exportIpynb: vi.fn()
+    }
+  })
+  await act(async () => {
+    root.render(
+      <SessionNotebookDialog
+        session={
+          {
+            id: sessionId,
+            projectId: 'project-1',
+            contentLoaded: withGraph,
+            ...(withGraph
+              ? {
+                  conversationGraph: {
+                    rootFrameId: `root-frame-${sessionId}`,
+                    frames: [
+                      { id: `root-frame-${sessionId}`, kind: 'root' },
+                      { id: 'child-frame', kind: 'delegate', delegateName: 'Child' }
+                    ]
+                  }
+                }
+              : {})
+          } as never
+        }
+        onClose={vi.fn()}
+      />
+    )
+  })
+  await waitFor(() => {
+    expect(document.body.textContent).toContain('manual-history')
+    expect(document.body.textContent).toContain('agent-history')
+    expect(document.body.textContent).not.toContain('child-history')
+  })
+})
+
+it('uses complete Agent summaries without a second summary request', async () => {
+  const sessionId = 'session-summary'
+  const frameId = `root-frame-${sessionId}`
+  const recent = { ...run, agentFrameId: frameId, rootFrameId: frameId }
+  const earlier = { ...recent, runId: 'earlier-r', kernelKind: 'r' as const, startedAt: 0 }
+  const state = vi.fn().mockResolvedValue({
+    runs: [recent],
+    runCount: 2,
+    agentSummaries: summarizeNotebookHistory(sessionId, [earlier, recent])
+  })
+  vi.stubGlobal('api', {
+    notebook: { getReference: vi.fn().mockResolvedValue({ sessionId }), state }
+  })
+  await act(async () =>
+    root.render(<SessionNotebookDialog session={{ id: sessionId } as never} onClose={vi.fn()} />)
   )
+  await waitFor(() => {
+    expect(
+      document.body.querySelector('button[aria-label="Download separate notebooks by kernel (2)"]')
+    ).not.toBeNull()
+  })
+  expect(state).toHaveBeenCalledExactlyOnceWith({
+    sessionId,
+    projectId: undefined,
+    workspaceCwd: ''
+  })
 })
 
 describe('SessionNotebookContent export', () => {
@@ -269,21 +230,16 @@ describe('SessionNotebookContent export', () => {
 
   it('discovers and exports a kernel that exists only outside the recent window', async () => {
     const onExport = vi.fn().mockResolvedValue(undefined)
-    const onLoadHistorySummary = vi.fn(async (agentFrameId: string) =>
-      agentFrameId === 'frame-child'
-        ? {
-            agentFrameId,
-            runCount: 12,
-            kernelCounts: { python: 0, r: 12, repl: 0, bash: 0 },
-            latestDataKernel: 'r' as const
-          }
-        : {
-            agentFrameId,
-            runCount: 1,
-            kernelCounts: { python: 1, r: 0, repl: 0, bash: 0 },
-            latestDataKernel: 'python' as const
-          }
-    )
+    const agentSummaries = summarizeNotebookHistory('session-1', [
+      run,
+      {
+        ...run,
+        runId: 'earlier-child-r',
+        agentFrameId: 'frame-child',
+        kernelKind: 'r',
+        startedAt: 0
+      }
+    ])
     await act(async () => {
       root.render(
         <SessionNotebookContent
@@ -291,7 +247,7 @@ describe('SessionNotebookContent export', () => {
           frameLabels={frameLabels}
           runs={[run]}
           status="ready"
-          onLoadHistorySummary={onLoadHistorySummary}
+          agentSummaries={agentSummaries}
           onClose={vi.fn()}
           onExport={onExport}
           onExportAll={vi.fn()}
@@ -315,7 +271,6 @@ describe('SessionNotebookContent export', () => {
       await Promise.resolve()
     })
 
-    expect(onLoadHistorySummary).toHaveBeenCalledWith('frame-child')
     expect(container.querySelector('[data-testid="session-notebook-tab-r"]')).not.toBeNull()
     expect(container.textContent).toContain(
       'No runs from this kernel are in the recent window. Downloads include the complete history.'

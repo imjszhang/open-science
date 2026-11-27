@@ -7,6 +7,8 @@ import { createLogger } from '@aipoch/diagnostics/node'
 import type { ApplicationCommandComposition } from '../application-command-composition-contract'
 import type { ApplicationEventSource } from '../application-events'
 import type { PermissionApprovalPresence } from '../permission-approval-presence'
+import type { ManagedNotebookSetup } from '../notebook/environment-lifecycle-workflows'
+import type { NotebookRuntimeService } from '../notebook/runtime-service'
 import { resolveConfigRoot } from '../storage-root'
 import type { TaskControlPorts } from '../tasks/task-control-ports'
 import { FileTaskRunJournal, type TaskRunJournal } from '../tasks/task-run-journal'
@@ -41,6 +43,8 @@ export type WebServiceController = {
   isRunning: () => boolean
   // The live port when serving, else undefined (used to build the tray's "Open Web" URL).
   runningPort: () => number | undefined
+  listenExternal?: (host: string, port: number) => Promise<number>
+  stopExternal?: () => Promise<void>
 }
 
 // The I/O the controller depends on, injectable so the idempotency/attached logic is unit-testable
@@ -79,6 +83,9 @@ const createWebServiceController = (
     applicationEvents,
     permissionApprovalPresence,
     taskAgent,
+    taskNotebook,
+    taskNotebookEnvironment,
+    taskNotebookRuntimes,
     taskControls,
     managedExecution,
     sessionPackageTransfer,
@@ -92,6 +99,9 @@ const createWebServiceController = (
     applicationEvents: ApplicationEventSource
     permissionApprovalPresence?: PermissionApprovalPresence
     taskAgent: TaskAgentPort
+    taskNotebook?: Pick<NotebookRuntimeService, 'inspectTaskExecution'>
+    taskNotebookEnvironment?: ManagedNotebookSetup
+    taskNotebookRuntimes?: import('./task-api').TaskNotebookRuntimes
     taskControls?: TaskControlPorts
     managedExecution?: import('../managed-execution-external-port').ManagedExecutionExternalPort
     sessionPackageTransfer?: import('../session-package-external-port').SessionPackageExternalPort
@@ -123,6 +133,9 @@ const createWebServiceController = (
     {
       commands: applicationCommands.task,
       agent: taskAgent,
+      notebook: taskNotebook,
+      notebookEnvironment: taskNotebookEnvironment,
+      notebookRuntimes: taskNotebookRuntimes,
       controls: taskControls,
       managedExecution,
       sessionPackages: sessionPackageTransfer,
@@ -131,6 +144,7 @@ const createWebServiceController = (
     },
     {
       runJournal: createTaskRunJournal(getConfigRoot()),
+      submissionRoot: getConfigRoot(),
       subscribeEvents: (listener) =>
         applicationEvents.subscribe((event) => {
           for (const runtimeEvent of projectTaskRuntimeEvents(event)) listener(runtimeEvent)
@@ -141,6 +155,8 @@ const createWebServiceController = (
     | {
         close: () => Promise<void>
         closeExternalConnections: (principalId?: string) => void
+        listenExternal?: (host: string, port: number) => Promise<number>
+        stopExternal?: () => Promise<void>
         port: number
         configRoot: string
       }
@@ -224,6 +240,8 @@ const createWebServiceController = (
       port: server.port,
       configRoot,
       closeExternalConnections: server.closeExternalConnections,
+      listenExternal: server.listenExternal,
+      stopExternal: server.stopExternal,
       close: async () => {
         try {
           await server.close()
@@ -288,7 +306,14 @@ const createWebServiceController = (
       return () => stoppedListeners.delete(listener)
     },
     isRunning: () => running !== undefined,
-    runningPort: () => running?.port
+    runningPort: () => running?.port,
+    listenExternal: (host, port) => {
+      if (!running?.listenExternal) throw new Error('Web service is not running.')
+      return running.listenExternal(host, port)
+    },
+    stopExternal: async () => {
+      await running?.stopExternal?.()
+    }
   }
 }
 

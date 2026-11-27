@@ -1,6 +1,5 @@
+import { reportWorkspaceOperationError } from '@/lib/acp/workspace-operation-error'
 import { i18next } from '@/i18n'
-import { useNavigationStore } from '@/stores/navigation-store'
-import { useSessionReplayStore } from '@/stores/session-replay-store'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { WorkspaceAgentRuntime } from '@/lib/acp/useWorkspaceAgentRuntime'
@@ -9,21 +8,20 @@ import {
   type SessionActionabilityProjection
 } from '@/stores/session-actionability'
 import type { ChatMessage, ChatSession } from '@/stores/session-store-contract'
+import type { Annotation } from '../../../../shared/annotation-contract'
 import {
   annotationRequiresImageInput,
-  sideChatAnnotationText,
-  type Annotation
+  sideChatAnnotationText
 } from '../../../../shared/annotations'
 import type { PermissionProfileId } from '../../../../shared/permission-profiles'
-import { VISION_MODEL_NOT_CONFIGURED_MESSAGE } from '../../../../shared/run-error-classification'
+import { VISION_MODEL_NOT_CONFIGURED_MESSAGE } from '../../../../shared/failure/messages'
 import {
   normalizeDelegationPolicy,
-  type DelegationPolicy,
-  type ResearchMembership
+  type DelegationPolicy
 } from '../../../../shared/session-persistence'
 import type { ActivePlanProjection } from '../../../../shared/session-plan/contract'
 import type { SessionAgentConfiguration } from '../../../../shared/settings'
-import { imageAttachmentMimeType } from '../../../../shared/uploads'
+import { imageAttachmentMimeType, type UploadedAttachment } from '../../../../shared/uploads'
 
 import {
   docIsEmpty,
@@ -33,7 +31,6 @@ import {
   docToText,
   type ComposerDoc
 } from './composer/composer-doc'
-import { researchDraftKey, sameResearch } from './research-draft-identity'
 import { selectActiveBranchPlan } from './session-plan/active-branch-plan'
 import { respondToSessionPlan } from './session-plan/respond-to-session-plan'
 import { sideChatBlock } from './side-chat-availability'
@@ -57,16 +54,8 @@ type WorkspaceConversationRuntime = Pick<
 
 type DraftSubmitIntent = {
   forcedSkillIds: string[]
+  onAccepted?: () => void
   mode?: 'continue' | 'branch' | 'plan-first' | 'retry-reconfigure'
-}
-
-type ResearchRunSubmitIntent = {
-  requestId: string
-  source: ResearchMembership
-  text: string
-  onMessageAppended: (message: { sessionId: string; messageId: string }) => void
-  onSettled: (result: { sessionId: string; messageId?: string }) => void
-  onRejected: () => void
 }
 
 type RestoredPlanResponse = { decision: 'approved' | 'rejected' } | { feedback: string }
@@ -127,6 +116,7 @@ type WorkspaceConversationControllerOptions = {
   permissionProfile: PermissionProfileId
   isReviewing: boolean
   isTurnAdmissionBlocked: boolean
+  cancelInFlightRun?: boolean
   promptInFlightSessionIds: string[]
   sendPreparationInFlightSessionIds: string[]
   saveAsSkillInFlightSessionIds: string[]
@@ -152,11 +142,11 @@ type WorkspaceConversationControllerOptions = {
 }
 
 type WorkspaceConversationController = {
+  runtimeInteractionInFlight: boolean
   optimisticMessage: ChatMessage | undefined
   planProjectionRecoveryError: boolean
   availability: {
     submit: boolean
-    researchRun: boolean
     submitMode: 'send' | 'queue' | undefined
     revise: boolean
     resume: boolean
@@ -166,7 +156,6 @@ type WorkspaceConversationController = {
   actions: {
     submit: {
       draft: (intent: DraftSubmitIntent) => void
-      researchRun: (intent: ResearchRunSubmitIntent) => Promise<void>
       restoredPlan: (response: RestoredPlanResponse) => Promise<void>
     }
     revise: (
@@ -175,7 +164,7 @@ type WorkspaceConversationController = {
       annotations: Annotation[]
     ) => Promise<EditedMessageSendResult>
     branch: (messageId: string) => void
-    sideChat: { start: () => void }
+    sideChat: { start: (onAccepted?: () => void) => void }
     reportSessionSizeLimit: (sessionId: string) => void
     resume: () => Promise<void>
     cancel: () => Promise<void>
@@ -281,33 +270,14 @@ const hasRuntimeInteraction = (options: WorkspaceConversationControllerOptions):
   )
 }
 
-const isDiscussionStaging = (options: WorkspaceConversationControllerOptions): boolean => {
-  const { pendingDiscussion, discussionDestination } = useSessionReplayStore.getState()
-  return Boolean(
-    pendingDiscussion &&
-    discussionDestination &&
-    discussionDestination.projectId === options.projectId &&
-    (discussionDestination.sessionId ??
-      discussionDestination.draftKey ??
-      `new:${discussionDestination.projectId}`) === options.currentDraftKey &&
-    discussionDestination.navigationRevision ===
-      useNavigationStore.getState().explicitNavigationRevision
-  )
-}
-
-const canSubmitImmediately = (
-  options: WorkspaceConversationControllerOptions,
-  preparedContent = false
-): boolean => {
+const canSubmitImmediately = (options: WorkspaceConversationControllerOptions): boolean => {
   const { activeSession, composer, session } = options
   return (
     options.isPersistenceReady &&
     options.agentConfigurationReady &&
     composer.view.transfers.length === 0 &&
     !composer.view.readingContext.isPending &&
-    !isDiscussionStaging(options) &&
-    (preparedContent ||
-      !docIsEmpty(composer.view.doc) ||
+    (!docIsEmpty(composer.view.doc) ||
       composer.view.attachments.length > 0 ||
       composer.view.annotations.length > 0) &&
     (options.actionability?.actions.startTurn.allowed ?? true) &&
@@ -344,7 +314,6 @@ const canQueueDraft = (options: WorkspaceConversationControllerOptions): boolean
     projectSessionActionability(activeSession).activity === 'running' &&
     composer.view.transfers.length === 0 &&
     !composer.view.readingContext.isPending &&
-    !isDiscussionStaging(options) &&
     (!docIsEmpty(composer.view.doc) ||
       composer.view.attachments.length > 0 ||
       composer.view.annotations.length > 0) &&
@@ -430,15 +399,34 @@ const canStartSideChat = (options: WorkspaceConversationControllerOptions): bool
 const useWorkspaceConversationController = (
   options: WorkspaceConversationControllerOptions
 ): WorkspaceConversationController => {
-  // Keep button availability in sync with reference persistence, while action admission rechecks
-  // the destination identity. A's pending snapshot must never block an unrelated B draft.
-  useSessionReplayStore((state) => state.pendingDiscussion)
   const optionsRef = useRef(options)
   useLayoutEffect(() => {
     optionsRef.current = options
   }, [options])
   const inFlightDraftKeysRef = useRef(new Set<string>())
-  const researchAdmissionDraftKeysRef = useRef(new Set<string>())
+  const cancelledInFlightSessionRef = useRef<string | undefined>(undefined)
+  const { activeSession, cancelInFlightRun, promptInFlightSessionIds, runtime } = options
+  const activeSessionId = activeSession?.id
+  useEffect(() => {
+    if (!cancelInFlightRun) {
+      cancelledInFlightSessionRef.current = undefined
+      return
+    }
+    if (
+      !activeSessionId ||
+      !promptInFlightSessionIds.includes(activeSessionId) ||
+      cancelledInFlightSessionRef.current === activeSessionId
+    )
+      return
+    // Main stopped using the expired credential. End the visible turn immediately instead of
+    // leaving the runtime retrying a 5xx until its own timeout.
+    cancelledInFlightSessionRef.current = activeSessionId
+    void runtime
+      .cancelRun(activeSessionId)
+      .catch((error: unknown) =>
+        reportWorkspaceOperationError(activeSessionId, errorMessage(error))
+      )
+  }, [activeSessionId, cancelInFlightRun, promptInFlightSessionIds, runtime])
   const [optimisticMessages, setOptimisticMessages] = useState<Record<string, ChatMessage>>({})
   const planProjectionRecoveryError = usePlanProjectionRecovery(
     options.activeSession,
@@ -471,14 +459,14 @@ const useWorkspaceConversationController = (
     subscribeSessionChanges: options.subscribeSessionChanges
   })
   const [actions] = useState<WorkspaceConversationController['actions']>(() => {
-    const submitDraft = ({ forcedSkillIds, mode = 'continue' }: DraftSubmitIntent): void => {
+    const submitDraft = ({
+      forcedSkillIds,
+      mode = 'continue',
+      onAccepted
+    }: DraftSubmitIntent): void => {
       const current = optionsRef.current
       const { activeSession, composer, session, runtime } = current
-      if (
-        !current.agentConfiguration ||
-        researchAdmissionDraftKeysRef.current.has(current.currentDraftKey)
-      )
-        return
+      if (!current.agentConfiguration) return
       const reconfigureRetry = mode === 'retry-reconfigure'
       if (reconfigureRetry && !session.actions.beginReconfigureRetry()) return
       const queueDraft = mode === 'continue' && canQueueDraft(current)
@@ -531,6 +519,7 @@ const useWorkspaceConversationController = (
             specialistId: activeSession.specialistId
           })
         ) {
+          onAccepted?.()
           composer.lifecycle.consumePdfProseReading(snapshot)
           composer.lifecycle.clearDraft(snapshot.draftKey, snapshot.version)
         }
@@ -538,26 +527,6 @@ const useWorkspaceConversationController = (
       }
 
       const snapshot = composer.lifecycle.captureSend(!branchInNewSession)
-      const navigationRevision = useNavigationStore.getState().explicitNavigationRevision
-      const originFrame = activeSession?.conversationGraph?.activeFrameId
-      const originBranch = activeSession?.conversationGraph?.frames.find(
-        (frame) => frame.id === originFrame
-      )?.activeBranchId
-      const isOriginCurrent = (): boolean => {
-        const latest = optionsRef.current
-        const frame = latest.activeSession?.conversationGraph?.activeFrameId
-        const branch = latest.activeSession?.conversationGraph?.frames.find(
-          (row) => row.id === frame
-        )?.activeBranchId
-        return (
-          latest.currentDraftKey === snapshot.draftKey &&
-          latest.projectId === current.projectId &&
-          latest.activeSession?.id === activeSession?.id &&
-          frame === originFrame &&
-          branch === originBranch &&
-          useNavigationStore.getState().explicitNavigationRevision === navigationRevision
-        )
-      }
       const retryOwner = snapshot.retrySessionOwner
         ? current.getSession(snapshot.retrySessionOwner.sessionId)
         : undefined
@@ -603,6 +572,13 @@ const useWorkspaceConversationController = (
         session.lifecycle.captureSendIntent(branchInNewSession)
 
       const dispatch = (sessionId: string | undefined): void => {
+        // Only Main admission consumes optimizer undo; optimistic append and preparation can fail.
+        let accepted = false
+        const acceptDraft = (): void => {
+          if (accepted) return
+          accepted = true
+          onAccepted?.()
+        }
         let preparationRejected = false
         let proseReadingConsumed = false
         const consumePdfProseReading = (): void => {
@@ -637,10 +613,48 @@ const useWorkspaceConversationController = (
         if (sessionId && optimisticMessage) {
           setOptimisticMessages((current) => ({ ...current, [sessionId]: optimisticMessage }))
         }
+        const restorePreparation = (
+          rejectedSessionId?: string,
+          finalizedAttachments?: UploadedAttachment[],
+          message?: string
+        ): void => {
+          preparationRejected = true
+          clearOptimisticMessage()
+          // Rejection is asynchronous: act on the composer as it is now, not as it was at submit.
+          const latest = optionsRef.current
+          const targetDraftKey =
+            wasNewConversation || branchInNewSession
+              ? (rejectedSessionId ?? snapshot.draftKey)
+              : snapshot.draftKey
+          if (message && latest.currentDraftKey === targetDraftKey)
+            latest.composer.actions.setError(message)
+          const rejectedOwner = rejectedSessionId ? latest.getSession(rejectedSessionId) : undefined
+          const retrySessionOwner =
+            rejectedOwner && !rejectedOwner.isPending
+              ? { sessionId: rejectedOwner.id, projectId: rejectedOwner.projectId }
+              : snapshot.retrySessionOwner
+          const byId = new Map(
+            finalizedAttachments?.map((attachment) => [attachment.id, attachment])
+          )
+          latest.composer.lifecycle.restoreFailedSend(
+            {
+              ...snapshot,
+              retrySessionOwner,
+              // Native setup authority has already been bound to the retry Session.
+              ...(retrySessionOwner ? { setupSessionToken: undefined } : {}),
+              attachments: snapshot.attachments.map(
+                (attachment) => byId.get(attachment.id) ?? attachment
+              )
+            },
+            true,
+            wasNewConversation || branchInNewSession ? rejectedSessionId : undefined,
+            true
+          )
+        }
         void runtime
           .sendMessage({
             sessionId,
-            isOriginCurrent,
+            onPromptAccepted: acceptDraft,
             onMessageAppended: (message) => {
               consumePdfProseReading()
               clearOptimisticMessage()
@@ -649,52 +663,16 @@ const useWorkspaceConversationController = (
                 current.onNewSessionAppended?.(message)
               }
             },
-            onPreparationRejected: (message, rejectedSessionId, finalizedAttachments) => {
-              preparationRejected = true
-              clearOptimisticMessage()
-              // Rejection is asynchronous: act on the composer as it is now, not as it was at submit.
-              const latest = optionsRef.current
-              const targetDraftKey =
-                wasNewConversation || branchInNewSession
-                  ? (rejectedSessionId ?? snapshot.draftKey)
-                  : snapshot.draftKey
-              if (latest.currentDraftKey === targetDraftKey)
-                latest.composer.actions.setError(message)
-              const rejectedOwner = rejectedSessionId
-                ? latest.getSession(rejectedSessionId)
-                : undefined
-              const retrySessionOwner =
-                rejectedOwner && !rejectedOwner.isPending
-                  ? { sessionId: rejectedOwner.id, projectId: rejectedOwner.projectId }
-                  : snapshot.retrySessionOwner
-              const byId = new Map(
-                finalizedAttachments?.map((attachment) => [attachment.id, attachment])
-              )
-              latest.composer.lifecycle.restoreFailedSend(
-                {
-                  ...snapshot,
-                  retrySessionOwner,
-                  // Native setup authority has already been bound to the retry Session.
-                  ...(retrySessionOwner ? { setupSessionToken: undefined } : {}),
-                  attachments: snapshot.attachments.map(
-                    (attachment) => byId.get(attachment.id) ?? attachment
-                  )
-                },
-                true,
-                wasNewConversation || branchInNewSession ? rejectedSessionId : undefined,
-                true
-              )
-            },
+            onPreparationRejected: (message, rejectedSessionId, finalizedAttachments) =>
+              restorePreparation(rejectedSessionId, finalizedAttachments, message),
+            onPreparationCancelled: (cancelledSessionId, finalizedAttachments) =>
+              restorePreparation(cancelledSessionId, finalizedAttachments),
             ...(branchInNewSession && activeSession
               ? { branchSourceSessionId: activeSession.id }
               : {}),
             text: docToText(snapshot.doc),
             attachments: snapshot.attachments,
             annotations: snapshot.annotations,
-            discussionFocus: snapshot.discussionFocus,
-            ...(wasNewConversation && !branchInNewSession && snapshot.researchMembership
-              ? { researchMembership: snapshot.researchMembership }
-              : {}),
             referencedArtifacts: docToArtifactRefs(snapshot.doc),
             parts: docToMessageParts(snapshot.doc),
             pdfContext: snapshot.pdfContext,
@@ -728,8 +706,7 @@ const useWorkspaceConversationController = (
               : {})
           })
           .catch((error: unknown) => {
-            if (optionsRef.current.currentDraftKey === snapshot.draftKey)
-              optionsRef.current.composer.actions.setError(errorMessage(error))
+            composer.actions.setError(errorMessage(error))
             return undefined
           })
           .then((result) => {
@@ -741,15 +718,8 @@ const useWorkspaceConversationController = (
             if (snapshot.annotations.length > 0) {
               composer.lifecycle.clearDraft(snapshot.draftKey, snapshot.version)
             }
-            const latest = optionsRef.current
-            const promotedOrigin =
-              latest.projectId === current.projectId &&
-              latest.activeSession?.id === result.sessionId &&
-              useNavigationStore.getState().explicitNavigationRevision === navigationRevision
-            if (isOriginCurrent() || promotedOrigin) {
-              current.resetNewConversationSettings()
-              session.actions.resetNewConversationSpecialist()
-            }
+            current.resetNewConversationSettings()
+            session.actions.resetNewConversationSpecialist()
           })
           .finally(() => {
             inFlightDraftKeysRef.current.delete(submissionKey)
@@ -777,151 +747,6 @@ const useWorkspaceConversationController = (
       dispatch(branchInNewSession ? undefined : (retryOwner?.id ?? activeSession?.id))
     }
 
-    // A prepared research request uses the normal Agent admission/runtime, but owns no composer
-    // draft. In particular, uploads, annotations and failed-send recovery belong to the user's
-    // unrelated draft and must not be captured, cleared or rebound by this action.
-    const submitResearchRun = (intent: ResearchRunSubmitIntent): Promise<void> => {
-      const current = optionsRef.current
-      const { activeSession, session, runtime } = current
-      const destinationMatches = (): boolean => {
-        const latest = optionsRef.current
-        return (
-          latest.projectId === intent.source.sourceProjectId &&
-          (latest.activeSession
-            ? !latest.activeSession.packageOrigin &&
-              !latest.activeSession.importedResearch &&
-              sameResearch(latest.activeSession.researchMembership, intent.source)
-            : latest.currentDraftKey === researchDraftKey(intent.source))
-        )
-      }
-      const key = `research-run:${current.currentDraftKey}`
-      if (
-        !intent.text.trim() ||
-        !destinationMatches() ||
-        !current.agentConfiguration ||
-        !canSubmitImmediately(current, true) ||
-        !session.lifecycle.canStartSend() ||
-        (activeSession &&
-          (messageQueue.lifecycle.blocksImmediateSend(activeSession.id) ||
-            session.lifecycle.isBarrierInFlight(activeSession.id) ||
-            current.persistenceBlockedSessionIds.includes(activeSession.id) ||
-            current.hasPendingPermissionRequest(activeSession.id) ||
-            session.view.deletingIds.has(activeSession.id))) ||
-        inFlightDraftKeysRef.current.has(key) ||
-        [...inFlightDraftKeysRef.current].some(
-          (entry) =>
-            entry === current.currentDraftKey || entry.startsWith(`${current.currentDraftKey}:`)
-        )
-      ) {
-        return Promise.reject(
-          new Error(
-            i18next.t(
-              'This discussion cannot start a run yet. Finish the current task or check the Agent configuration.'
-            )
-          )
-        )
-      }
-      inFlightDraftKeysRef.current.add(key)
-      researchAdmissionDraftKeysRef.current.add(current.currentDraftKey)
-      const navigationRevision = useNavigationStore.getState().explicitNavigationRevision
-      const originFrame = activeSession?.conversationGraph?.activeFrameId
-      const originBranch = activeSession?.conversationGraph?.frames.find(
-        (frame) => frame.id === originFrame
-      )?.activeBranchId
-      const isOriginCurrent = (): boolean => {
-        const latest = optionsRef.current
-        const frame = latest.activeSession?.conversationGraph?.activeFrameId
-        return (
-          destinationMatches() &&
-          latest.currentDraftKey === current.currentDraftKey &&
-          latest.activeSession?.id === activeSession?.id &&
-          frame === originFrame &&
-          latest.activeSession?.conversationGraph?.frames.find((row) => row.id === frame)
-            ?.activeBranchId === originBranch &&
-          useNavigationStore.getState().explicitNavigationRevision === navigationRevision
-        )
-      }
-      const { draftSpecialistId, hasPendingSwitch, pendingSpecialistId } =
-        session.lifecycle.captureSendIntent(false)
-      return new Promise<void>((resolve, reject) => {
-        let admitted = false
-        let rejected = false
-        const fail = (): void => {
-          if (rejected) return
-          rejected = true
-          researchAdmissionDraftKeysRef.current.delete(current.currentDraftKey)
-          intent.onRejected()
-          reject(new Error(i18next.t('The run request could not be started. Try again.')))
-        }
-        const append = (message: { sessionId: string; messageId: string }): void => {
-          if (admitted || rejected) return
-          admitted = true
-          researchAdmissionDraftKeysRef.current.delete(current.currentDraftKey)
-          if (!activeSession) current.onNewSessionAppended?.(message)
-          intent.onMessageAppended(message)
-          resolve()
-        }
-        void (async (): Promise<void> => {
-          if (hasPendingSwitch && activeSession) {
-            const ready = await session.lifecycle.prepareSpecialistSend(
-              activeSession.id,
-              pendingSpecialistId
-            )
-            if (!ready || !isOriginCurrent()) {
-              fail()
-              return
-            }
-          }
-          if (!isOriginCurrent()) {
-            fail()
-            return
-          }
-          const result = await runtime.sendMessage({
-            sessionId: activeSession?.id,
-            isOriginCurrent,
-            text: intent.text,
-            attachments: [],
-            annotations: [],
-            ...(activeSession ? {} : { researchMembership: intent.source }),
-            projectId: current.projectId,
-            cwd: activeSession?.cwd,
-            agentConfiguration: current.agentConfiguration!,
-            permissionProfile: current.permissionProfile,
-            specialistId: draftSpecialistId,
-            memoryEnabled: activeSession
-              ? activeSession.memoryEnabled !== false
-              : current.newConversationMemoryEnabled !== false,
-            ...(!activeSession
-              ? {
-                  autoReviewEnabled: current.newConversationAutoReviewEnabled,
-                  enabledComputeHosts: current.newConversationEnabledComputeHosts,
-                  selectedComputeHosts: current.newConversationSelectedComputeHosts ?? []
-                }
-              : {}),
-            delegationPolicy: resolveDelegationPolicyForSend(
-              false,
-              activeSession,
-              current.newConversationDelegationPolicyOverride
-            ),
-            onMessageAppended: append,
-            onPreparationRejected: fail
-          })
-          if (!result) {
-            fail()
-            return
-          }
-          if (rejected) return
-          append(result)
-          intent.onSettled(result)
-        })()
-          .catch(fail)
-          .finally(() => {
-            inFlightDraftKeysRef.current.delete(key)
-            researchAdmissionDraftKeysRef.current.delete(current.currentDraftKey)
-          })
-      })
-    }
-
     const submitRestoredPlan = async (response: RestoredPlanResponse): Promise<void> => {
       const { activeSession, agentConfigurationReady, isPersistenceReady, runtime } =
         optionsRef.current
@@ -945,13 +770,18 @@ const useWorkspaceConversationController = (
     return {
       submit: {
         draft: submitDraft,
-        researchRun: submitResearchRun,
         restoredPlan: submitRestoredPlan
       },
       revise: async (messageId, doc, annotations = []): Promise<EditedMessageSendResult> => {
         const current = optionsRef.current
         const sessionId = current.activeSession?.id
-        if (!sessionId || (docIsEmpty(doc) && annotations.length === 0)) return { ok: false }
+        if (
+          !sessionId ||
+          (docIsEmpty(doc) &&
+            annotations.length === 0 &&
+            !current.activeSession?.messages.find(({ id }) => id === messageId)?.uploads?.length)
+        )
+          return { ok: false }
         if (current.supportsImageInput !== true && annotations.some(annotationRequiresImageInput)) {
           current.composer.actions.setError(VISION_MODEL_NOT_CONFIGURED_MESSAGE)
           return { ok: false, displayMessage: VISION_MODEL_NOT_CONFIGURED_MESSAGE }
@@ -1019,7 +849,7 @@ const useWorkspaceConversationController = (
           .catch((error: unknown) => current.composer.actions.setError(errorMessage(error)))
       },
       sideChat: {
-        start: (): void => {
+        start: (onAccepted): void => {
           const current = optionsRef.current
           if (!canStartSideChat(current) || !current.sideChat) return
           const snapshot = current.composer.lifecycle.captureSend()
@@ -1029,6 +859,7 @@ const useWorkspaceConversationController = (
             .start(sideChatAnnotationText(docToText(snapshot.doc), snapshot.annotations))
             .then((admitted) => {
               if (admitted) {
+                onAccepted?.()
                 current.composer.lifecycle.clearDraft(snapshot.draftKey, snapshot.version)
               }
             })
@@ -1047,11 +878,13 @@ const useWorkspaceConversationController = (
         const session = current.activeSession
         if (!session) return
         const fixLoopCancellation = session.fixLoopActive
-          ? current
-              .abortFixLoop({ projectId: session.projectId, appSessionId: session.id })
-              .catch((error: unknown) => console.warn('Failed to abort fix loop:', error))
+          ? current.abortFixLoop({ projectId: session.projectId, appSessionId: session.id })
           : Promise.resolve()
-        await Promise.all([fixLoopCancellation, current.runtime.cancelRun(session.id)])
+        const results = await Promise.allSettled([
+          fixLoopCancellation,
+          current.runtime.cancelRun(session.id)
+        ])
+        for (const result of results) if (result.status === 'rejected') throw result.reason
       },
       delete: (): void => optionsRef.current.session.actions.confirmDelete()
     }
@@ -1064,6 +897,9 @@ const useWorkspaceConversationController = (
   const queueDraft = canQueueDraft(options)
 
   return {
+    runtimeInteractionInFlight: Boolean(
+      options.activeSession && options.promptInFlightSessionIds.includes(options.activeSession.id)
+    ),
     admitApplicationMessage: messageQueue.lifecycle.enqueueApplication,
     optimisticMessage: options.activeSession
       ? optimisticMessages[options.activeSession.id]
@@ -1071,10 +907,6 @@ const useWorkspaceConversationController = (
     planProjectionRecoveryError,
     availability: {
       submit: submitImmediately || queueDraft,
-      researchRun:
-        !queueBlocksActiveSession &&
-        canSubmitImmediately(options, true) &&
-        Boolean(options.agentConfiguration),
       submitMode: submitImmediately ? 'send' : queueDraft ? 'queue' : undefined,
       revise: canRevise(options) || canQueueRevision(options),
       resume: canResume(options),
@@ -1094,7 +926,6 @@ const useWorkspaceConversationController = (
 export { useWorkspaceConversationController }
 export type {
   DraftSubmitIntent,
-  ResearchRunSubmitIntent,
   RestoredPlanResponse,
   WorkspaceConversationController,
   WorkspaceConversationControllerOptions

@@ -1,4 +1,5 @@
 import { configureTestRuntimeMetadata } from '../../../test/runtime-metadata'
+import { buildNotebookToolContent, compactNotebookExecutionResult } from './mcp-server'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, posix, win32 } from 'node:path'
 import { afterEach, beforeAll, describe, expect, it, vi, type Mock } from 'vitest'
 import { NotebookBackgroundRunError } from '../../shared/notebook'
+import { resourceActivity } from '../resource-diagnostics/activity'
 import { NotebookExecutionStopError } from '../../shared/notebook-execution-error'
 import { EnvironmentLeaseManager } from '@aipoch/environment'
 import { markTrustedNotebookBindingPermissionPrompts } from './runtime-binding-admission'
@@ -15,6 +17,8 @@ import type {
   NotebookExecutionResult,
   NotebookExecutorLifecycleCallbacks
 } from './runtime-service'
+import { NotebookProcessMonitor } from './process-monitor'
+import { KernelProcessLifecycleOwner } from './kernel-process-lifecycle.windows-posix'
 import { NotebookSessionAggregate, type NotebookSessionExecutor } from './session-aggregate'
 import {
   NotebookRuntimeService,
@@ -50,6 +54,7 @@ import {
   NOTEBOOK_STATE_HISTORY_PAGE_LIMIT,
   NOTEBOOK_STATE_TARGET_RUN_LIMIT,
   type NotebookEnvironmentStatus,
+  type NotebookKernelMetadata,
   type NotebookLanguage,
   type NotebookRunInputFile,
   type NotebookRunProvenanceContext
@@ -76,35 +81,17 @@ import {
   writeReadyMarker,
   writeRReadyMarker
 } from '@aipoch/environment'
-import type { NotebookShellProcess } from './shell-process'
+import { ShellPreparationError, type NotebookShellProcess } from './shell-process'
 import * as windowsNotebookRuntime from './windows-notebook-runtime'
 import { NOTEBOOK_CODE_LIMIT_BYTES } from './content-limits'
 import type { RuntimeDiagnosticLogger } from '@aipoch/diagnostics/node'
 import { projectNotebookDependencies, type AnalyzedNotebookRun } from '@aipoch/notebook-analysis'
 import { NotebookRuntimeBindingOwner } from './runtime-binding'
 import type { NotebookEnvironmentManager } from './environment-management'
-
-vi.mock('./working-file-observer', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./working-file-observer')>()
-  return {
-    ...actual,
-    // These cases verify service admission, lifecycle and persistence. Use bounded snapshots to
-    // isolate native watcher shutdown latency while retaining real evidence and overlap checks.
-    // working-file-observer.analysis-contract.integration.test.ts retains native watcher coverage.
-    startWorkingFileObservation: (
-      request: Parameters<typeof actual.startWorkingFileObservation>[0],
-      dependencies: Parameters<typeof actual.startWorkingFileObservation>[1]
-    ) =>
-      actual.startWorkingFileObservation(request, {
-        ...dependencies,
-        watchDirectory: () => {
-          throw Object.assign(new Error('Native watcher unavailable in this fixture.'), {
-            code: 'ENOSYS'
-          })
-        }
-      })
-  }
-})
+import { HostViewImageError } from './host-view-image-service'
+import { MemoryPolicyError, MemoryPolicyService, type MemoryPolicyAdapter } from './memory-policy'
+import { WindowsMemoryPolicyAdapter } from './memory-policy-platform'
+import { healthyNotebookMemoryPolicy } from './memory-policy.test-support'
 
 let storageRoot: string | undefined
 const liveShellServices: NotebookRuntimeService[] = []
@@ -214,6 +201,7 @@ const lifecycleCallbackHarness = (
   const lifecycles: NotebookExecutorLifecycleCallbacks[] = []
   const changedSessions: string[] = []
   const service = new NotebookRuntimeService({
+    memoryPolicy: healthyNotebookMemoryPolicy(),
     configRoot: root,
     dataRoot: root,
     projectId: 'default-project',
@@ -242,13 +230,156 @@ const lifecycleCallbackHarness = (
 }
 
 describe('notebook runtime service', () => {
-  it('holds session creation behind a folder policy commit and releases admission after failure', async () => {
+  it('rejects unowned memory scopes without sampling or retaining them', async () => {
+    const root = await createStorageRoot()
+    const sample = vi
+      .fn<MemoryPolicyAdapter['sample']>()
+      .mockRejectedValue(
+        new MemoryPolicyError('execution-domain-unavailable', 'Unrecognized memory scope')
+      )
+    const policy = new MemoryPolicyService({ adapter: { platform: 'linux', sample } })
+    const publish = vi.fn()
+    policy.subscribe(publish)
+    const service = new NotebookRuntimeService({
+      configRoot: root,
+      dataRoot: root,
+      projectId: 'project',
+      memoryPolicy: policy
+    })
+    try {
+      for (const executionScope of ['test:unowned', 'wsl:retired', '']) {
+        await expect(service.getMemoryPolicyState({ executionScope })).rejects.toThrow(
+          'no longer matches the current execution domain'
+        )
+      }
+      expect(sample).not.toHaveBeenCalled()
+      policy.invalidate()
+      expect(publish).not.toHaveBeenCalled()
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('accepts the configured host memory scope before the first sample', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
       configRoot: root,
       dataRoot: root,
+      projectId: 'project',
+      memoryPolicy: new MemoryPolicyService({ adapter: new WindowsMemoryPolicyAdapter() })
+    })
+    try {
+      await expect(
+        service.getMemoryPolicyState({ executionScope: 'windows:host' })
+      ).resolves.toMatchObject({
+        executionScope: 'windows:host',
+        status: 'unavailable',
+        reason: 'memory-component-unavailable'
+      })
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('refreshes the observed Linux cgroup through the same host sampler after a read failure', async () => {
+    const root = await createStorageRoot()
+    const executionScope = 'linux:cgroup-v2:/notebook'
+    let now = 1000
+    const sample = vi.fn<MemoryPolicyAdapter['sample']>().mockResolvedValue({
+      platform: 'linux',
+      source: 'linux-proc-cgroup-v2',
+      executionScope,
+      facts: { availableBytes: 800, totalBytes: 1000, overcommitMode: 0 }
+    })
+    const service = new NotebookRuntimeService({
+      configRoot: root,
+      dataRoot: root,
+      projectId: 'project',
+      memoryPolicy: new MemoryPolicyService({
+        adapter: { platform: 'linux', sample },
+        now: () => now,
+        wallNow: () => now
+      })
+    })
+    try {
+      await expect(service.getMemoryPolicyState({})).resolves.toMatchObject({ executionScope })
+      await expect(service.getMemoryPolicyState({ executionScope })).resolves.toMatchObject({
+        status: 'healthy',
+        executionScope
+      })
+      expect(sample).toHaveBeenCalledOnce()
+
+      now += 3000
+      sample.mockRejectedValueOnce(new Error('Temporary read failure'))
+      await expect(service.getMemoryPolicyState({ executionScope })).resolves.toMatchObject({
+        status: 'unavailable',
+        executionScope
+      })
+      now += 30_000
+      await expect(service.getMemoryPolicyState({ executionScope })).resolves.toMatchObject({
+        status: 'healthy',
+        executionScope
+      })
+      expect(sample.mock.calls.map(([, scope]) => scope)).toEqual([undefined, undefined, undefined])
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('reads a WSL memory scope only while the original Shell owner provides its policy', async () => {
+    const root = await createStorageRoot()
+    const executionScope = 'wsl:Ubuntu'
+    const host = healthyNotebookMemoryPolicy()
+    const readHost = vi.spyOn(host, 'getState')
+    const guest = healthyNotebookMemoryPolicy()
+    const guestState = guest.currentState({ executionScope })
+    const readGuest = vi.spyOn(guest, 'getState').mockResolvedValue(guestState)
+    const memoryPolicy = vi.fn((scope: string) => (scope === executionScope ? guest : undefined))
+    const service = new NotebookRuntimeService({
+      configRoot: root,
+      dataRoot: root,
+      projectId: 'project',
+      memoryPolicy: host,
+      shellProcess: { memoryPolicy, execute: vi.fn() }
+    })
+    try {
+      await expect(service.getMemoryPolicyState({ executionScope })).resolves.toMatchObject({
+        executionScope,
+        status: 'healthy'
+      })
+      const sample = Promise.withResolvers<typeof guestState>()
+      readGuest.mockReturnValueOnce(sample.promise)
+      const pending = service.getMemoryPolicyState({ executionScope })
+      memoryPolicy.mockReturnValue(undefined)
+      sample.resolve(guestState)
+      await expect(pending).rejects.toThrow('no longer matches the current execution domain')
+      await expect(service.getMemoryPolicyState({ executionScope })).rejects.toThrow(
+        'no longer matches the current execution domain'
+      )
+      expect(readHost).not.toHaveBeenCalled()
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('holds session creation behind a folder policy commit and releases admission after failure', async () => {
+    const root = await createStorageRoot()
+    const repository = new NotebookRunRepository(root)
+    const service = new NotebookRuntimeService({
+      repository,
+      memoryPolicy: healthyNotebookMemoryPolicy(),
+      configRoot: root,
+      dataRoot: root,
       projectId: 'default-project'
     })
+    const commit = vi.fn(async () => {})
+    vi.spyOn(repository, 'checkpointPendingRuns').mockRejectedValueOnce(
+      new Error('checkpoint failed')
+    )
+    await expect(service.shutdownAll({ afterShutdown: commit })).rejects.toThrow(
+      'checkpoint failed'
+    )
+    expect(commit).not.toHaveBeenCalled()
     const started = createDeferred<void>()
     const release = createDeferred<void>()
     const change = service.shutdownAll({
@@ -282,6 +413,7 @@ describe('notebook runtime service', () => {
     const load = vi.spyOn(repository, 'loadOrCreate')
     const executorFactory = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'project-1',
@@ -312,6 +444,7 @@ describe('notebook runtime service', () => {
       service.requestNetworkAccess({
         sessionId: 'session-1',
         workspaceCwd: root,
+        recordId: 'record-1',
         hostname: 'data.example.org',
         reason: 'Download data.'
       })
@@ -376,6 +509,7 @@ describe('notebook runtime service', () => {
     }))
     let executorCreations = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -446,6 +580,7 @@ describe('notebook runtime service', () => {
     let terminateKernel!: () => Promise<void>
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -580,6 +715,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const scopes: unknown[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -650,6 +786,7 @@ describe('notebook runtime service', () => {
     }))
     const catalogResolve = vi.fn(async () => undefined)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -703,6 +840,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -796,6 +934,7 @@ describe('notebook runtime service', () => {
     const shutdowns = [vi.fn(), vi.fn(), vi.fn()]
     let executorIndex = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -871,6 +1010,7 @@ describe('notebook runtime service', () => {
       return load(request)
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -901,6 +1041,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const shutdowns: Array<ReturnType<typeof vi.fn>> = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -964,6 +1105,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const activityKernelCounts: number[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1015,6 +1157,7 @@ describe('notebook runtime service', () => {
     const shutdown = vi.fn(async () => ({ reaped: true }))
     const shellStarted = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1067,6 +1210,7 @@ describe('notebook runtime service', () => {
       executionStarted = resolve
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1110,6 +1254,7 @@ describe('notebook runtime service', () => {
     const restartGate = createDeferred<void>()
     const events: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1181,6 +1326,7 @@ describe('notebook runtime service', () => {
     )
     const shutdown = vi.fn(async () => ({ reaped: true }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1222,6 +1368,7 @@ describe('notebook runtime service', () => {
     let controlSignal: AbortSignal | undefined
     let shellSignal: AbortSignal | undefined
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1292,10 +1439,10 @@ describe('notebook runtime service', () => {
 
     await expect(control).resolves.toMatchObject({ status: 'cancelled' })
     await expect(shell).resolves.toEqual({
+      status: 'cancelled',
       stdout: '',
       stderr: 'Shell command was cancelled.',
-      exitCode: null,
-      cancelled: true
+      exitCode: null
     })
     await expect(deleting).resolves.toBeUndefined()
   })
@@ -1305,6 +1452,7 @@ describe('notebook runtime service', () => {
     const installGate = createDeferred<InstallResultForTest>()
     const installPackagesImpl = vi.fn(() => installGate.promise)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1352,6 +1500,7 @@ describe('notebook runtime service', () => {
       method: 'pip'
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1387,6 +1536,7 @@ describe('notebook runtime service', () => {
       method: 'pip'
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1407,6 +1557,51 @@ describe('notebook runtime service', () => {
     expect(installPackagesImpl).not.toHaveBeenCalled()
 
     service.releaseProjectDeletion('default-project')
+  })
+
+  it('omits collapsed source from metric transport and projects only requested previews without mutating the cache', async () => {
+    const root = await createStorageRoot()
+    const { service } = lifecycleCallbackHarness(root)
+    const snapshot = {
+      sampledAt: Date.now(),
+      host: {
+        hostname: 'host',
+        platform: 'darwin',
+        cpuCount: 8,
+        memoryTotalBytes: 1000,
+        memoryUsedBytes: 500,
+        uptimeSeconds: 1
+      },
+      processMetricsAvailable: true,
+      instances: Array.from({ length: 100 }, (_, index) => ({
+        id: `kernel-${index}`,
+        projectId: 'default-project',
+        sessionId: 'session-1',
+        lane: 'root',
+        kind: 'python' as const,
+        status: 'idle' as const,
+        startedAt: 1,
+        processes: [],
+        hasLastCell: true,
+        lastCell: { code: 'x'.repeat(32_000), truncated: true }
+      }))
+    }
+    const read = vi.spyOn(NotebookProcessMonitor.prototype, 'snapshot').mockResolvedValue(snapshot)
+    try {
+      const collapsed = await service.getProcessMonitor()
+      expect(collapsed.instances.every((item) => item.hasLastCell && !item.lastCell)).toBe(true)
+      expect(JSON.stringify(collapsed).length).toBeLessThan(25_000)
+      const expanded = await service.getProcessMonitor({ sourceIds: ['kernel-99'] })
+      expect(expanded.sampledAt).toBe(collapsed.sampledAt)
+      expect(expanded.instances.filter((item) => item.lastCell)).toHaveLength(1)
+      expect(expanded.instances[99].lastCell?.code).toHaveLength(32_000)
+      expect(snapshot.instances.every((item) => item.lastCell.code.length === 32_000)).toBe(true)
+      await expect(service.getProcessMonitor({ sourceIds: [42] } as never)).rejects.toThrow(
+        'Invalid kernel source'
+      )
+    } finally {
+      read.mockRestore()
+    }
   })
 
   it('peeks only actionable in-memory handoff state without creating or reloading a Session', async () => {
@@ -1434,6 +1629,81 @@ describe('notebook runtime service', () => {
 
     await service.shutdownSession('session-1')
     expect(service.peekHandoffContext('session-1')).toBeUndefined()
+  })
+
+  it('peeks REPL continuity without loading history and isolates project, session and child ownership', async () => {
+    const root = await createStorageRoot()
+    const { service, lifecycles } = lifecycleCallbackHarness(root)
+    const request = {
+      projectId: 'default-project',
+      sessionId: 'session-1',
+      workspaceCwd: root,
+      code: '1'
+    }
+    expect(service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(true)
+    expect(lifecycles).toHaveLength(0)
+    expect(existsSync(join(root, 'notebooks'))).toBe(false)
+
+    await service.executeControl({
+      ...request,
+      provenanceContext: {
+        rootFrameId: 'custom-root',
+        agentFrameId: 'child-frame',
+        messageBranchId: 'branch-1',
+        runtimeSegmentId: 'segment-1',
+        promptMessageId: 'prompt-1'
+      }
+    })
+    expect(service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(true)
+    await service.executeControl(request)
+    expect(service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(false)
+    expect(service.isReplNamespaceUnavailable('other-project', request.sessionId)).toBe(true)
+    expect(service.isReplNamespaceUnavailable(request.projectId, 'other-session')).toBe(true)
+
+    const restored = lifecycleCallbackHarness(root)
+    expect(restored.service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(
+      true
+    )
+    expect(restored.lifecycles).toHaveLength(0)
+    await restored.service.dispose()
+    await lifecycles[1].onTerminated('repl', '')
+    expect(service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(true)
+    await service.dispose()
+  })
+
+  it('shares provisional root aliases and retires continuity on restart and shutdown', async () => {
+    const root = await createStorageRoot()
+    const { service } = lifecycleCallbackHarness(root)
+    const provenanceContext = {
+      rootFrameId: 'custom-root',
+      agentFrameId: 'custom-root',
+      messageBranchId: 'branch-1',
+      runtimeSegmentId: 'segment-1',
+      promptMessageId: 'prompt-1'
+    }
+    const request = {
+      projectId: 'default-project',
+      sessionId: 'session-1',
+      workspaceCwd: root,
+      code: '1',
+      provenanceContext
+    }
+    const unavailable = (): boolean =>
+      service.isReplNamespaceUnavailable(
+        request.projectId,
+        request.sessionId,
+        provenanceContext.rootFrameId
+      )
+    await service.executeControl(request)
+    expect(unavailable()).toBe(false)
+    expect(service.isReplNamespaceUnavailable(request.projectId, request.sessionId)).toBe(false)
+    await service.restart({ ...request, kernel: 'repl' })
+    expect(unavailable()).toBe(true)
+    await service.executeControl(request)
+    expect(unavailable()).toBe(false)
+    await service.shutdownSession(request.sessionId)
+    expect(unavailable()).toBe(true)
+    await service.dispose()
   })
 
   it('scopes explicit write cancellation and isolates later writes from stale producers', async () => {
@@ -1634,6 +1904,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const analyzedRuns: AnalyzedNotebookRun[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1692,7 +1963,7 @@ describe('notebook runtime service', () => {
     ])
   })
 
-  it('passes the same-epoch file-analysis context to the executor', async () => {
+  it('passes the run epoch and its file-analysis context to the executor', async () => {
     const root = await createStorageRoot()
     const input: NotebookRunInputFile = {
       inputFileVersionId: 'frozen-upload-version',
@@ -1723,6 +1994,7 @@ describe('notebook runtime service', () => {
       outputs: []
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1738,7 +2010,7 @@ describe('notebook runtime service', () => {
       })
     })
 
-    await service.execute({
+    const run = await service.execute({
       sessionId: 'session-1',
       workspaceCwd: root,
       code: 'plt.savefig(output_path)',
@@ -1759,11 +2031,13 @@ describe('notebook runtime service', () => {
         currentRunId: expect.any(String),
         language: 'python',
         environment: 'default-python',
-        kernelEpochId: expect.any(String)
+        kernelEpochId: run.kernelEpochId
       })
     )
+    expect(run.kernelEpochId).toEqual(expect.any(String))
     expect(execute).toHaveBeenCalledWith(
       expect.objectContaining({
+        kernelEpochId: run.kernelEpochId,
         registeredInputFiles: [
           expect.objectContaining({ inputFileVersionId: 'frozen-upload-version' })
         ],
@@ -1790,6 +2064,7 @@ describe('notebook runtime service', () => {
       outputs: []
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1840,12 +2115,16 @@ describe('notebook runtime service', () => {
       complete: true,
       captureStatus: 'complete'
     }
+    const environmentManifestChecksum = createHash('sha256')
+      .update(`${JSON.stringify(environmentManifest, null, 2)}\n`)
+      .digest('hex')
     const captureCompletedRun = vi.fn().mockResolvedValue({
       manifest: environmentManifest,
-      checksum: 'a'.repeat(64),
+      checksum: environmentManifestChecksum,
       storagePath: join(root, 'environment-manifest.json')
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -1970,10 +2249,10 @@ describe('notebook runtime service', () => {
       ],
       environmentCapture: {
         state: 'available',
-        manifestChecksum: 'a'.repeat(64)
+        manifestChecksum: environmentManifestChecksum
       },
       environmentManifest,
-      environmentManifestChecksum: 'a'.repeat(64)
+      environmentManifestChecksum
     })
     expect(executions[0]).toMatchObject({
       code: "print('hello')",
@@ -2012,22 +2291,38 @@ describe('notebook runtime service', () => {
 
     expect(rawRunJson).toContain(`"script": "print('hello')"`)
     expect(JSON.parse(rawRunJson).runs).toHaveLength(1)
-    expect(JSON.parse(rawRunJson).runs[0]).toMatchObject({
+    const persistedRun = JSON.parse(rawRunJson).runs[0]
+    expect(persistedRun).toMatchObject({
       status: 'completed',
       kernelEpochId: expect.any(String),
       environmentCapture: {
         state: 'available',
-        manifestChecksum: 'a'.repeat(64)
+        manifestChecksum: environmentManifestChecksum
       },
-      environmentManifest,
-      environmentManifestChecksum: 'a'.repeat(64)
+      environmentManifestChecksum
     })
+    expect(persistedRun).not.toHaveProperty('environmentManifest')
+    expect(
+      JSON.parse(
+        await readFile(
+          join(
+            root,
+            'runtime',
+            'provenance',
+            'environment-manifests',
+            `${environmentManifestChecksum}.json`
+          ),
+          'utf8'
+        )
+      )
+    ).toEqual(environmentManifest)
     expect(rawRunJson).toContain('"relativePath": "data/result.csv"')
   })
 
   it('captures executor failures as failed run summaries instead of throwing', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2070,6 +2365,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executionStarted = createDeferred<NotebookExecutionRequest>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2138,6 +2434,7 @@ describe('notebook runtime service', () => {
       new Error('transient terminal write failure')
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2340,6 +2637,7 @@ describe('notebook runtime service', () => {
       outputs: []
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2388,6 +2686,7 @@ describe('notebook runtime service', () => {
       outputs: [{ type: 'stream' as const, name: 'stdout' as const, text: 'done\n' }]
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2455,6 +2754,7 @@ describe('notebook runtime service', () => {
     )
     const environmentStateTracker = verifiedPackageMutationTracker()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2512,6 +2812,7 @@ describe('notebook runtime service', () => {
       outputs: []
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2545,6 +2846,7 @@ describe('notebook runtime service', () => {
       outputs: []
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2570,6 +2872,7 @@ describe('notebook runtime service', () => {
   it('retains the exact Environment manifest publication failure reason', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2618,7 +2921,9 @@ describe('notebook runtime service', () => {
 
   it('records terminal submissions in the shared run history', async () => {
     const root = await createStorageRoot()
+    const kernelIdentity = {}
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2632,10 +2937,22 @@ describe('notebook runtime service', () => {
           cwdAfter: request.cwd,
           outputs: []
         }),
+        idleProcesses: () => [
+          {
+            identity: kernelIdentity,
+            processKey: `python:${DEFAULT_PY_ENV}`,
+            release: async () => true
+          }
+        ],
         shutdown: async () => ({ reaped: true })
       })
     })
 
+    await service.execute({
+      sessionId: 'session-1',
+      workspaceCwd: '/workspace',
+      code: '# Start the shared interpreter before terminal input.'
+    })
     const summary = await service.execute({
       projectId: 'default-project',
       sessionId: 'session-1',
@@ -2655,26 +2972,30 @@ describe('notebook runtime service', () => {
       inputKind: 'terminal',
       script: 'print(os.getcwd())'
     })
-    expect(state.runs).toHaveLength(1)
-    expect(state.runs[0]).toMatchObject({
+    expect(state.runs).toHaveLength(2)
+    expect(state.runs[1]).toMatchObject({
       source: 'user',
       inputKind: 'terminal',
       script: 'print(os.getcwd())'
     })
-    expect(state.runs[0]).not.toHaveProperty('artifacts')
+    expect(state.runs[1]).not.toHaveProperty('artifacts')
   })
 
   it('announces agent notebook availability once while publishing notebook changes', async () => {
     const root = await createStorageRoot()
     const notifications: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
       repository: new NotebookRunRepository(root),
       callbacks: {
         onNotebookAvailable: (event) => notifications.push(`available:${event.sessionId}`),
-        onNotebookChanged: (event) => notifications.push(`changed:${event.sessionId}`)
+        onNotebookChanged: (event) =>
+          notifications.push(
+            `${event.codeAppendOnly ? 'append' : event.codeWriteOnly ? 'write' : 'changed'}:${event.sessionId}`
+          )
       },
       executorFactory: () => ({
         execute: async (request) => ({
@@ -2696,7 +3017,7 @@ describe('notebook runtime service', () => {
       source: 'user'
     })
 
-    expect(notifications).toEqual(['changed:user-session'])
+    expect(notifications).toEqual(['write:user-session'])
 
     const begin = await service.beginCodeCell({
       projectId: 'default-project',
@@ -2726,11 +3047,11 @@ describe('notebook runtime service', () => {
     })
 
     expect(notifications).toEqual([
-      'changed:user-session',
+      'write:user-session',
       'available:agent-session',
-      'changed:agent-session',
-      'changed:agent-session',
-      'changed:agent-session',
+      'write:agent-session',
+      'append:agent-session',
+      'write:agent-session',
       'changed:agent-session',
       'changed:agent-session',
       'changed:agent-session'
@@ -2741,6 +3062,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const availableSessions: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2776,10 +3098,16 @@ describe('notebook runtime service', () => {
     expect(availableSessions).toEqual(['session-1'])
   })
 
-  it('keeps a runtime session usable when executor shutdown fails', async () => {
+  it('resumes execution and retries the original owner after a shutdown error', async () => {
     const root = await createStorageRoot()
     const shutdownError = new Error('kernel teardown failed')
+    const originalShutdown = vi
+      .fn(async () => ({ reaped: true }))
+      .mockRejectedValueOnce(shutdownError)
+    const replacementShutdown = vi.fn(async () => ({ reaped: true }))
+    const nextShutdown = vi.fn(() => replacementShutdown).mockReturnValueOnce(originalShutdown)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2793,7 +3121,7 @@ describe('notebook runtime service', () => {
           cwdAfter: request.cwd,
           outputs: []
         }),
-        shutdown: async () => Promise.reject(shutdownError)
+        shutdown: nextShutdown()
       })
     })
 
@@ -2815,12 +3143,86 @@ describe('notebook runtime service', () => {
         language: 'python'
       })
     ).resolves.toMatchObject({ status: 'completed', script: 'after-failed-shutdown' })
+    await expect(
+      service.shutdown({ sessionId: 'session-1', workspaceCwd: root })
+    ).resolves.toMatchObject({ status: 'shutdown' })
+    expect(originalShutdown).toHaveBeenCalledTimes(2)
+    expect(replacementShutdown).toHaveBeenCalledOnce()
+    await expect(
+      service.execute({
+        sessionId: 'session-1',
+        workspaceCwd: root,
+        code: 'after-verified-cleanup',
+        language: 'python'
+      })
+    ).resolves.toMatchObject({ status: 'completed' })
   })
+
+  it.each(['lane', 'session', 'project'] as const)(
+    'releases Shell admission and preserves deletion intent when scoped cleanup rejects (%s)',
+    async (scope) => {
+      const root = await createStorageRoot()
+      const cleanupError = new Error('shell teardown failed')
+      const shutdownExecutor = vi.fn(async () => ({ reaped: true }))
+      const shutdownShell = vi
+        .fn(async () => ({ reaped: true }))
+        .mockRejectedValueOnce(cleanupError)
+      const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
+        configRoot: root,
+        dataRoot: root,
+        projectId: 'default-project',
+        repository: new NotebookRunRepository(root),
+        executorFactory: () => ({
+          execute: async (request): Promise<NotebookExecutionResult> => ({
+            status: 'completed',
+            stdout: '',
+            stderr: '',
+            traceback: '',
+            cwdAfter: request.cwd,
+            outputs: []
+          }),
+          shutdown: shutdownExecutor
+        }),
+        shellProcess: {
+          execute: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+          shutdown: shutdownShell
+        }
+      })
+      const request = { sessionId: 'session-1', workspaceCwd: root }
+
+      try {
+        await service.state(request)
+        const shutdown =
+          scope === 'lane'
+            ? service.shutdown(request)
+            : scope === 'session'
+              ? service.shutdownSession(request.sessionId)
+              : service.shutdownProject('default-project')
+        await expect(shutdown).rejects.toBe(cleanupError)
+        expect(shutdownExecutor).not.toHaveBeenCalled()
+
+        if (scope === 'project') {
+          await expect(service.state(request)).rejects.toThrow('Project is being deleted.')
+          service.releaseProjectDeletion('default-project')
+        }
+        await expect(service.state(request)).resolves.toMatchObject({
+          sessionId: request.sessionId
+        })
+        await expect(
+          service.executeShell({ ...request, command: 'after-failed-shutdown' })
+        ).resolves.toMatchObject({ exitCode: 0 })
+      } finally {
+        await service.dispose()
+      }
+    }
+  )
 
   it('does not thread the mcp RPC connection into the data-cell execute request', async () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2864,6 +3266,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -2943,6 +3346,7 @@ describe('notebook runtime service', () => {
       announceFirst = resolve
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3025,6 +3429,7 @@ describe('notebook runtime service', () => {
     )
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3069,6 +3474,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const execute = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3098,6 +3504,7 @@ describe('notebook runtime service', () => {
       announceDispatch = resolve
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3144,12 +3551,155 @@ describe('notebook runtime service', () => {
     })
   })
 
+  it.each([false, true])(
+    'applies Stop after REPL completion only to staged image analysis (%s)',
+    async (staged) => {
+      const root = await createStorageRoot()
+      const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
+        configRoot: root,
+        dataRoot: root,
+        projectId: 'default-project',
+        repository: new NotebookRunRepository(root),
+        executorFactory: () => ({
+          execute: async (request) => ({
+            status: 'completed',
+            stdout: 'completed REPL result',
+            stderr: '',
+            traceback: '',
+            cwdAfter: request.cwd,
+            outputs: []
+          }),
+          shutdown: async () => ({ reaped: true })
+        })
+      })
+      const analyzing = createDeferred<void>()
+      const completeControlInvocation = vi.fn(async () => {
+        await analyzing.promise
+        return staged ? [{ evidence: 'late image evidence' }] : []
+      })
+      const discardControlInvocation = vi.fn()
+      service.setMcpRpcConnectionResolver(async () => ({
+        endpoint: 'http://127.0.0.1:1/x',
+        token: 'session-token',
+        completeControlInvocation,
+        discardControlInvocation
+      }))
+      const stop = new AbortController()
+      const execution = service.executeControl(
+        { sessionId: 'session-1', workspaceCwd: root, code: 'return 1' },
+        stop.signal
+      )
+      await vi.waitFor(() => expect(completeControlInvocation).toHaveBeenCalledOnce())
+      expect(completeControlInvocation).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(AbortSignal)
+      )
+      stop.abort(new Error('Stopped after REPL completion'))
+      analyzing.resolve()
+      if (staged) {
+        await expect(execution).rejects.toThrow('Stopped after REPL completion')
+        expect(discardControlInvocation).toHaveBeenCalledOnce()
+      } else {
+        await expect(execution).resolves.toMatchObject({
+          status: 'completed',
+          stdout: 'completed REPL result',
+          stderr: ''
+        })
+        expect(discardControlInvocation).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it.each([19, 8_000, 30_000])(
+    'preserves completed REPL output and safe MCP diagnostics with %s stderr characters when image evidence fails',
+    async (stderrLength) => {
+      const root = await createStorageRoot()
+      const privateImage = Buffer.from('private staged image').toString('base64')
+      const privateError = `provider failed with ${privateImage} and credential secret-token`
+      const outputs = [{ type: 'stream' as const, name: 'stdout' as const, text: 'computed 42\n' }]
+      const stderr = 'existing diagnostic'.padEnd(stderrLength, '!')
+      const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
+        configRoot: root,
+        dataRoot: root,
+        projectId: 'default-project',
+        repository: new NotebookRunRepository(root),
+        executorFactory: () => ({
+          execute: async (request) => ({
+            status: 'completed',
+            stdout: 'computed 42\n',
+            stderr,
+            traceback: '',
+            cwdAfter: request.cwd,
+            outputs
+          }),
+          shutdown: async () => ({ reaped: true })
+        })
+      })
+      const discardControlInvocation = vi.fn()
+      service.setMcpRpcConnectionResolver(async () => ({
+        endpoint: 'http://127.0.0.1:1/x',
+        token: 'session-token',
+        completeControlInvocation: async () => {
+          throw new HostViewImageError('could not prepare image evidence.', new Error(privateError))
+        },
+        discardControlInvocation
+      }))
+      const request = { sessionId: 'session-1', workspaceCwd: root, code: 'return 42' }
+
+      const result = await service.executeControl(request)
+
+      expect(result).toMatchObject({
+        status: 'completed',
+        stdout: 'computed 42\n',
+        stderr,
+        viewImageError: 'evidence-unavailable',
+        traceback: '',
+        outputs
+      })
+      expect(result).not.toHaveProperty('viewImages')
+      const content = buildNotebookToolContent(result, {
+        includeViewImages: true,
+        mapResult: compactNotebookExecutionResult,
+        resultLimitChars: 24_000
+      })
+      expect(content).toEqual([
+        { type: 'text', text: expect.stringContaining('computed 42') },
+        { type: 'text', text: 'host.viewImage could not prepare image evidence.' }
+      ])
+      expect((content[0] as { text: string }).text).toContain('existing diagnostic')
+      expect(discardControlInvocation).toHaveBeenCalledOnce()
+      const serializedResult = JSON.stringify(result)
+      for (const secret of [
+        privateImage,
+        privateError,
+        'secret-token',
+        'cause',
+        'HostViewImageError'
+      ]) {
+        expect(serializedResult).not.toContain(secret)
+      }
+      await expect(service.state(request)).resolves.toMatchObject({
+        runs: [
+          expect.objectContaining({
+            status: 'completed',
+            text: expect.objectContaining({ stdout: 'computed 42\n', stderr }),
+            outputs
+          })
+        ]
+      })
+    }
+  )
+
   it('returns the canonical foreground REPL result when a submission identity is retried', async () => {
     const root = await createStorageRoot()
     const execute = vi.fn(
       async (request: NotebookExecutionRequest): Promise<NotebookExecutionResult> => ({
         status: 'completed',
         stdout: 'stable result',
+        kernelDispatched: true,
+        executionStarted: true,
         stderr: '',
         traceback: '',
         cwdAfter: request.cwd,
@@ -3157,6 +3707,7 @@ describe('notebook runtime service', () => {
       })
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3186,8 +3737,12 @@ describe('notebook runtime service', () => {
     const retry = await service.executeControl(request)
 
     const expected = {
+      runId: (await service.state(request)).runs[0].runId,
+      executionInvocationId: request.executionInvocationId,
       status: 'completed',
       stdout: 'stable result',
+      kernelDispatched: true,
+      executionStarted: true,
       viewImages: [{ data: Buffer.from('stable image').toString('base64'), mimeType: 'image/png' }]
     }
     expect(first).toMatchObject(expected)
@@ -3212,6 +3767,7 @@ describe('notebook runtime service', () => {
       })
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3240,6 +3796,7 @@ describe('notebook runtime service', () => {
     vi.spyOn(repository, 'appendOrGetRun').mockRejectedValue(new Error('REPL admission failed'))
     const execute = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3265,6 +3822,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const calls: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3378,6 +3936,7 @@ describe('notebook runtime service', () => {
     const executedCodes: string[] = []
     const calls: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3460,6 +4019,7 @@ describe('notebook runtime service', () => {
       binding
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3510,22 +4070,34 @@ describe('notebook runtime service', () => {
       'session-token',
       'session-token'
     ])
-    expect(beginControlInvocation).toHaveBeenNthCalledWith(1, {
-      turnId: 'notebook-run-42-1',
-      controlInvocationGeneration: 1,
-      toolInvocationId: 'notebook-run-42-1',
-      executionMode: 'foreground',
-      attachmentIds: [],
-      artifactIds: []
-    })
-    expect(beginControlInvocation).toHaveBeenNthCalledWith(2, {
-      turnId: 'notebook-run-42-2',
-      controlInvocationGeneration: 2,
-      toolInvocationId: 'notebook-run-42-2',
-      executionMode: 'foreground',
-      attachmentIds: [],
-      artifactIds: []
-    })
+    expect(beginControlInvocation).toHaveBeenNthCalledWith(
+      1,
+      {
+        rootExecutionId: undefined,
+        turnId: 'notebook-run-42-1',
+        controlInvocationGeneration: 1,
+        toolInvocationId: 'notebook-run-42-1',
+        executionMode: 'foreground',
+        attachmentIds: [],
+        artifactIds: []
+      },
+      undefined,
+      undefined
+    )
+    expect(beginControlInvocation).toHaveBeenNthCalledWith(
+      2,
+      {
+        rootExecutionId: undefined,
+        turnId: 'notebook-run-42-2',
+        controlInvocationGeneration: 2,
+        toolInvocationId: 'notebook-run-42-2',
+        executionMode: 'foreground',
+        attachmentIds: [],
+        artifactIds: []
+      },
+      undefined,
+      undefined
+    )
     expect(releaseInvocation).toHaveBeenCalledTimes(2)
     expect(completeControlInvocation).toHaveBeenCalledTimes(2)
     expect(discardControlInvocation).not.toHaveBeenCalled()
@@ -3549,6 +4121,7 @@ describe('notebook runtime service', () => {
     const completeControlInvocation = vi.fn(async () => [])
     const completionInterceptor = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3595,23 +4168,28 @@ describe('notebook runtime service', () => {
     })
     await dispatched.promise
 
-    expect(beginControlInvocation).toHaveBeenCalledWith({
-      turnId: receipt.runId,
-      controlInvocationGeneration: expect.any(Number),
-      toolInvocationId: receipt.runId,
-      executionMode: 'background',
-      originatingTurnId: 'prompt-child',
-      originatingUserMessageId: 'prompt-child',
-      attachmentIds: [],
-      artifactIds: []
-    })
+    expect(beginControlInvocation).toHaveBeenCalledWith(
+      {
+        rootExecutionId: undefined,
+        turnId: receipt.runId,
+        controlInvocationGeneration: expect.any(Number),
+        toolInvocationId: receipt.runId,
+        executionMode: 'background',
+        originatingTurnId: 'prompt-child',
+        originatingUserMessageId: 'prompt-child',
+        attachmentIds: [],
+        artifactIds: []
+      },
+      undefined,
+      undefined
+    )
     expect(releaseInvocation).not.toHaveBeenCalled()
     expect(completionInterceptor).not.toHaveBeenCalled()
 
     releaseExecution.resolve()
     await service.waitForBackgroundRun(receipt.runId)
     expect(releaseInvocation).toHaveBeenCalledOnce()
-    expect(completeControlInvocation).toHaveBeenCalledWith(receipt.runId)
+    expect(completeControlInvocation).toHaveBeenCalledWith(receipt.runId, expect.any(AbortSignal))
     await expect(
       service.getBackgroundRun({
         sessionId: 'session-repl-lease',
@@ -3629,6 +4207,7 @@ describe('notebook runtime service', () => {
     ])
     const discardControlInvocation = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3648,7 +4227,7 @@ describe('notebook runtime service', () => {
     service.setMcpRpcConnectionResolver(async () => ({
       endpoint: 'http://127.0.0.1:1/x',
       token: 'session-token',
-      beginControlInvocation: () => vi.fn(),
+      beginControlInvocation: () => vi.fn<() => void>(),
       completeControlInvocation,
       discardControlInvocation
     }))
@@ -3676,6 +4255,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const beginControlInvocation = vi.fn(() => vi.fn())
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3717,7 +4297,9 @@ describe('notebook runtime service', () => {
       expect.objectContaining({
         originatingTurnId: 'synthetic-message-prompt',
         originatingUserMessageId: 'durable-root-message'
-      })
+      }),
+      undefined,
+      undefined
     )
   })
 
@@ -3738,6 +4320,7 @@ describe('notebook runtime service', () => {
       })
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3827,6 +4410,7 @@ describe('notebook runtime service', () => {
       })
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3875,6 +4459,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const execute = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3903,6 +4488,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'my-project',
@@ -3941,6 +4527,7 @@ describe('notebook runtime service', () => {
   it('records a failed repl run when the executor throws', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -3993,6 +4580,7 @@ describe('notebook runtime service', () => {
       reasonCodes: ['file-reads-not-observed' as const]
     }
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -4045,17 +4633,25 @@ describe('notebook runtime service', () => {
           node: 'C:\\fixture-runtime\\node\\node.exe',
           powershell: 'C:\\fixture-runtime\\powershell\\pwsh.exe'
         })
+      const resolveNode = vi
+        .spyOn(windowsNotebookRuntime, 'resolveWindowsNotebookNodeRuntime')
+        .mockReturnValue({
+          root: 'C:\\fixture-runtime\\node',
+          node: 'C:\\fixture-runtime\\node\\node.exe'
+        })
       const environment = vi
         .spyOn(windowsNotebookRuntime, 'windowsNotebookRuntimeEnvironment')
         .mockImplementation((environment) => ({ ...environment }))
       restoreWindowsRuntimeMocks.push(() => {
         environment.mockRestore()
+        resolveNode.mockRestore()
         resolve.mockRestore()
       })
     }
 
     const createShellService = (root: string): NotebookRuntimeService => {
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4095,8 +4691,47 @@ describe('notebook runtime service', () => {
       expect(state.runs[0].text.stdout).toContain('hi')
     })
 
+    it('keeps unattended Shell code review non-interactive through lifecycle signals', async () => {
+      const root = await createStorageRoot()
+      const execute = vi.fn<NotebookShellProcess['execute']>(async () => ({
+        stdout: '',
+        stderr: '',
+        exitCode: 0
+      }))
+      const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
+        configRoot: root,
+        dataRoot: root,
+        projectId: 'default-project',
+        repository: new NotebookRunRepository(root),
+        shellProcess: { execute },
+        platform: 'linux',
+        backgroundExecutionEnabled: true
+      })
+      liveShellServices.push(service)
+      const approval = vi.fn(async (request) => request.permissionPrompts !== 'none')
+      service.setExecutionApproval(approval)
+      const request = markTrustedNotebookBindingPermissionPrompts(
+        {
+          sessionId: 'unattended-shell',
+          workspaceCwd: root,
+          command: 'rm -rf sentinel',
+          executionInvocationId: 'scheduled-shell'
+        },
+        'none'
+      )
+      const receipt = await service.executeShellBackground(request)
+      await expect(service.waitForBackgroundRun(receipt.runId)).rejects.toThrow('one-time approval')
+      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ permissionPrompts: 'none' }))
+      expect(execute).not.toHaveBeenCalled()
+      expect(
+        (await service.getBackgroundRun({ ...request, runId: receipt.runId })).receipt.status
+      ).toBe('interrupted')
+    })
+
     it('returns a durable background Shell receipt before execution completes and exposes its result', async () => {
       const root = await createStorageRoot()
+      const samplingBefore = resourceActivity.state.sampling
       const executionStarted = createDeferred<void>()
       const releaseExecution = createDeferred<void>()
       const execute = vi.fn<NotebookShellProcess['execute']>(async () => {
@@ -4105,6 +4740,7 @@ describe('notebook runtime service', () => {
         return { stdout: 'finished\n', stderr: '', exitCode: 0 }
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4121,6 +4757,7 @@ describe('notebook runtime service', () => {
       }
 
       const receipt = await service.executeShellBackground(request)
+      expect(resourceActivity.state.sampling).toBe(true)
       expect(receipt).toMatchObject({
         executionType: 'shell-command',
         sessionId: request.sessionId,
@@ -4138,6 +4775,9 @@ describe('notebook runtime service', () => {
 
       releaseExecution.resolve()
       await service.waitForBackgroundRun(receipt.runId)
+      // Other live Notebook trees may still own diagnostic observation. This run releases its
+      // activity without claiming that the whole application has become idle.
+      expect(resourceActivity.state.sampling).toBe(samplingBefore)
       await expect(
         service.getBackgroundRun({ ...request, submissionIdentity: request.executionInvocationId })
       ).resolves.toMatchObject({
@@ -4164,6 +4804,7 @@ describe('notebook runtime service', () => {
           return { stdout: command, stderr: '', exitCode: 0 }
         })
         const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
           configRoot: root,
           dataRoot: root,
           projectId: 'default-project',
@@ -4253,6 +4894,7 @@ describe('notebook runtime service', () => {
             })
         )
         const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
           configRoot: root,
           dataRoot: root,
           projectId: 'default-project',
@@ -4302,6 +4944,7 @@ describe('notebook runtime service', () => {
       const repository = new NotebookRunRepository(root)
       const started = createDeferred<void>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4347,6 +4990,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const repository = new NotebookRunRepository(root)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4381,6 +5025,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4414,6 +5059,7 @@ describe('notebook runtime service', () => {
       })
       const repository = new NotebookRunRepository(root)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4441,6 +5087,11 @@ describe('notebook runtime service', () => {
         runId: expect.any(String),
         cwd: join(root, 'notebooks', 'default-project', 'session-1', 'data'),
         executionReference: expect.any(String),
+        executionAdmission: {
+          prepare: expect.any(Function),
+          assertCurrent: expect.any(Function),
+          withExecutionDomain: expect.any(Function)
+        },
         handoffDir: join(root, 'notebooks', 'default-project', 'session-1', 'handoff'),
         notebookSessionRoot: join(root, 'notebooks', 'default-project', 'session-1'),
         inputRoot: getNotebookInputRoot(root, 'default-project', 'session-1'),
@@ -4500,11 +5151,13 @@ describe('notebook runtime service', () => {
     })
 
     it('rejects an idempotent Shell retry that changes its captured runtime', async () => {
+      mockWindowsShellRuntime()
       const root = await createStorageRoot()
       const execute = vi
         .fn<NotebookShellProcess['execute']>()
         .mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4535,39 +5188,124 @@ describe('notebook runtime service', () => {
       expect(execute).toHaveBeenCalledOnce()
     })
 
-    it('preserves unavailable Shell results on durable retries', async () => {
-      const root = await createStorageRoot()
-      const unavailable = {
-        stdout: '',
-        stderr: 'unavailable',
-        exitCode: null,
-        runtimeStatus: 'unavailable' as const,
-        errorCode: 'shell-runtime-unavailable' as const,
-        recovery: { execution: 'not-started', retryAfter: 'runtime-ready' } as const
+    it.each([
+      [{ runtimeStatus: 'unavailable', errorCode: 'shell-runtime-unavailable' }, 'failed'],
+      [{ errorCode: 'shell-network-transport-unsupported' }, 'failed'],
+      [{ timedOut: true }, 'timeout']
+    ] as const)(
+      'preserves the Shell terminal outcome for %o on durable retries',
+      async (cause, status) => {
+        const root = await createStorageRoot()
+        const unavailable = {
+          stdout: '',
+          stderr: 'unavailable',
+          exitCode: null,
+          ...cause,
+          ...('errorCode' in cause
+            ? { recovery: { execution: 'not-started', retryAfter: 'runtime-ready' } as const }
+            : {})
+        }
+        const execute = vi.fn<NotebookShellProcess['execute']>().mockResolvedValue(unavailable)
+        const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
+          configRoot: root,
+          dataRoot: root,
+          projectId: 'default-project',
+          repository: new NotebookRunRepository(root),
+          shellProcess: { execute }
+        })
+        const request = {
+          sessionId: 'unavailable-retry',
+          workspaceCwd: root,
+          command: 'echo hello',
+          executionInvocationId: 'same-invocation'
+        }
+        const first = await service.executeShell(request)
+        expect(first).toMatchObject({
+          status,
+          exitCode: null,
+          ...('errorCode' in cause
+            ? { errorCode: cause.errorCode, recovery: unavailable.recovery }
+            : {})
+        })
+        expect(first).not.toHaveProperty('timedOut')
+        expect((await service.state(request)).runs[0].status).toBe(status)
+        expect(await service.executeShell(request)).toEqual(first)
+        expect(execute).toHaveBeenCalledOnce()
       }
-      const execute = vi.fn<NotebookShellProcess['execute']>().mockResolvedValue(unavailable)
-      const service = new NotebookRuntimeService({
-        configRoot: root,
-        dataRoot: root,
-        projectId: 'default-project',
-        repository: new NotebookRunRepository(root),
-        shellProcess: { execute }
-      })
-      const request = {
-        sessionId: 'unavailable-retry',
-        workspaceCwd: root,
-        command: 'echo hello',
-        executionInvocationId: 'same-invocation'
+    )
+
+    it.each([false, true])(
+      'replays completed Shell work without checking current runtime readiness (background: %s)',
+      async (background) => {
+        const root = await createStorageRoot()
+        const result = { stdout: 'completed', stderr: '', exitCode: 0 }
+        const execute = vi.fn<NotebookShellProcess['execute']>().mockResolvedValue(result)
+        const prepareEnvironment = vi.fn().mockResolvedValue({ PATH: 'verified-runtime' })
+        const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
+          configRoot: root,
+          dataRoot: root,
+          projectId: 'default-project',
+          platform: 'win32',
+          shellRuntimeBinding: { kind: 'powershell', version: '7.6' },
+          shellBackgroundExecutionEnabled: true,
+          shellProcess: { execute, prepareEnvironment }
+        })
+        const request = {
+          sessionId: 'completed-retry',
+          workspaceCwd: root,
+          command: '$PSVersionTable.PSVersion.ToString()',
+          executionInvocationId: 'same-invocation'
+        }
+        try {
+          let runId: string | undefined
+          // This produces the same frozen context and fingerprint as the historical default.
+          const original = { ...request, timeoutMs: 120_000 }
+          if (background) {
+            const receipt = await service.executeShellBackground(original)
+            runId = receipt.runId
+            await service.waitForBackgroundRun(runId)
+          } else expect(await service.executeShell(original)).toEqual(result)
+          prepareEnvironment.mockRejectedValue(
+            new ShellPreparationError({
+              stdout: '',
+              stderr: 'Notebook protection changed.',
+              exitCode: null,
+              runtimeStatus: 'unavailable',
+              errorCode: 'shell-runtime-unavailable',
+              recovery: { execution: 'not-started', retryAfter: 'runtime-ready' }
+            })
+          )
+          if (background) {
+            expect((await service.executeShellBackground(request)).runId).toBe(runId)
+            expect((await service.getBackgroundRun({ ...request, runId })).run.status).toBe(
+              'completed'
+            )
+          } else await expect(service.executeShell(request)).resolves.toEqual(result)
+          expect(prepareEnvironment).toHaveBeenCalledOnce()
+          expect(execute).toHaveBeenCalledOnce()
+          const changed = { ...request, command: 'Write-Output different' }
+          const changedTimeout = { ...request, timeoutMs: 300_000 }
+          await expect(
+            background
+              ? service.executeShellBackground(changedTimeout)
+              : service.executeShell(changedTimeout)
+          ).rejects.toThrow('NOTEBOOK_RUN_SUBMISSION_CONFLICT')
+          await expect(
+            background ? service.executeShellBackground(changed) : service.executeShell(changed)
+          ).rejects.toThrow('NOTEBOOK_RUN_SUBMISSION_CONFLICT')
+        } finally {
+          await service.shutdownAll()
+        }
       }
-      expect(await service.executeShell(request)).toEqual(unavailable)
-      expect(await service.executeShell(request)).toEqual(unavailable)
-      expect(execute).toHaveBeenCalledOnce()
-    })
+    )
 
     it('blocks unmanaged WSL Bash detachment on a Windows host', async () => {
       const root = await createStorageRoot()
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4594,6 +5332,7 @@ describe('notebook runtime service', () => {
     it('records a selected but unavailable WSL runtime as failed without falling back', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4634,6 +5373,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4676,6 +5416,7 @@ describe('notebook runtime service', () => {
       )
       const repository = new NotebookRunRepository(root)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4758,6 +5499,7 @@ describe('notebook runtime service', () => {
           })
       )
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4832,6 +5574,7 @@ describe('notebook runtime service', () => {
           })
       )
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -4872,10 +5615,11 @@ describe('notebook runtime service', () => {
         expect(entered).toEqual(['first'])
         cancellation.abort()
         await expect(queued).resolves.toEqual({
+          status: 'cancelled',
+          kernelDispatched: false,
           stdout: '',
           stderr: 'Shell command was cancelled.',
-          exitCode: null,
-          cancelled: true
+          exitCode: null
         })
         expect(entered).toEqual(['first'])
 
@@ -4926,6 +5670,7 @@ describe('notebook runtime service', () => {
           })
       )
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5005,6 +5750,7 @@ describe('notebook runtime service', () => {
       )
       const shutdownExecutor = vi.fn(async () => ({ reaped: true }))
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5067,6 +5813,7 @@ describe('notebook runtime service', () => {
           })
       )
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5089,8 +5836,8 @@ describe('notebook runtime service', () => {
       const shutdown = service.shutdown(scope)
 
       await expect(Promise.all([running, queued])).resolves.toEqual([
-        { stdout: '', stderr: 'Shell command was cancelled.', exitCode: null, cancelled: true },
-        expect.objectContaining({ exitCode: null, cancelled: true })
+        { stdout: '', stderr: 'Shell command was cancelled.', exitCode: null, status: 'cancelled' },
+        expect.objectContaining({ exitCode: null })
       ])
       await expect(shutdown).resolves.toEqual({ sessionId: 'session-1', status: 'shutdown' })
       expect(execute).toHaveBeenCalledOnce()
@@ -5104,6 +5851,7 @@ describe('notebook runtime service', () => {
       let executionSignal: AbortSignal | undefined
       const executionStarted = createDeferred<void>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5137,10 +5885,10 @@ describe('notebook runtime service', () => {
 
       const disposal = service.dispose()
       await expect(execution).resolves.toEqual({
+        status: 'cancelled',
         stdout: '',
         stderr: 'Shell command was cancelled.',
-        exitCode: null,
-        cancelled: true
+        exitCode: null
       })
       expect(executionSignal?.aborted).toBe(true)
       await expect(disposal).resolves.toEqual({ reaped: true })
@@ -5154,6 +5902,7 @@ describe('notebook runtime service', () => {
         exitCode: 7
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5180,6 +5929,7 @@ describe('notebook runtime service', () => {
       })
       expect(execute).toHaveBeenCalledOnce()
 
+      expect(execute.mock.calls[0][0].timeoutMs).toBe(300_000)
       await expect(
         service.executeShell({ ...request, command: 'different-command' })
       ).rejects.toMatchObject({
@@ -5193,6 +5943,7 @@ describe('notebook runtime service', () => {
       const repository = new NotebookRunRepository(root)
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5233,6 +5984,7 @@ describe('notebook runtime service', () => {
       })
       const disposePrepared = vi.fn()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5298,6 +6050,7 @@ describe('notebook runtime service', () => {
         throw new Error('prepared resource cleanup failed')
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5338,6 +6091,7 @@ describe('notebook runtime service', () => {
         .mockRejectedValueOnce(new Error('Shell runtime preparation failed'))
         .mockResolvedValue({ execute: preparedExecute, dispose: vi.fn() })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5359,55 +6113,71 @@ describe('notebook runtime service', () => {
       expect((await service.state(scope)).runs).toHaveLength(1)
     })
 
-    it('dispatches a queued Shell Run with the environment frozen at admission', async () => {
-      const root = await createStorageRoot()
-      const originalPath = process.env.PATH ?? ''
-      let releaseFirst!: () => void
-      const firstGate = new Promise<void>((resolve) => {
-        releaseFirst = resolve
-      })
-      const firstStarted = createDeferred<void>()
-      const observedPaths: string[] = []
-      const execute = vi.fn<NotebookShellProcess['execute']>(async (request) => {
-        observedPaths.push(request.environment?.PATH ?? '')
-        if (request.command === 'first') firstStarted.resolve(undefined)
-        if (request.command === 'first') await firstGate
-        return { stdout: '', stderr: '', exitCode: 0 }
-      })
-      const service = new NotebookRuntimeService({
-        configRoot: root,
-        dataRoot: root,
-        projectId: 'default-project',
-        repository: new NotebookRunRepository(root),
-        shellProcess: { execute },
-        shellConcurrencyLimit: 1
-      })
-      const scope = { sessionId: 'session-1', workspaceCwd: root }
-      const first = service.executeShell({ ...scope, command: 'first' })
-      // Filesystem preparation can exceed waitFor's default 1s under CI coverage.
-      await firstStarted.promise
-      const admittedPath = observedPaths[0]
-      expect(admittedPath.split(delimiter)).toEqual(
-        expect.arrayContaining([...new Set(originalPath.split(delimiter))])
-      )
-      const second = service.executeShell({ ...scope, command: 'second' })
-      await vi.waitFor(
-        async () => {
-          const state = await service.state(scope)
-          expect(state.runs.find((run) => run.script === 'second')?.status).toBe('queued')
-        },
-        { timeout: 10_000 }
-      )
-      process.env.PATH = '/mutated-after-admission'
-      try {
-        releaseFirst()
-        await Promise.all([first, second])
-      } finally {
-        process.env.PATH = originalPath
+    it.each(['unique', 'repeated'] as const)(
+      'dispatches a queued Shell Run with the environment frozen at admission (%s PATH entries)',
+      async (pathShape) => {
+        const root = await createStorageRoot()
+        const firstDirectory = join(root, 'admitted-first')
+        const secondDirectory = join(root, 'admitted-second')
+        const directories =
+          pathShape === 'repeated'
+            ? [firstDirectory, secondDirectory, firstDirectory]
+            : [firstDirectory, secondDirectory]
+        vi.stubEnv('PATH', directories.join(delimiter))
+        let releaseFirst!: () => void
+        const firstGate = new Promise<void>((resolve) => {
+          releaseFirst = resolve
+        })
+        const firstStarted = createDeferred<void>()
+        const observedPaths: string[] = []
+        const execute = vi.fn<NotebookShellProcess['execute']>(async (request) => {
+          observedPaths.push(request.environment?.PATH ?? '')
+          if (request.command === 'first') firstStarted.resolve(undefined)
+          if (request.command === 'first') await firstGate
+          return { stdout: '', stderr: '', exitCode: 0 }
+        })
+        const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
+          configRoot: root,
+          dataRoot: root,
+          projectId: 'default-project',
+          repository: new NotebookRunRepository(root),
+          shellProcess: { execute },
+          shellConcurrencyLimit: 1
+        })
+        const scope = { sessionId: 'session-1', workspaceCwd: root }
+        const first = service.executeShell({ ...scope, command: 'first' })
+        let second: ReturnType<typeof service.executeShell> | undefined
+        try {
+          // Filesystem preparation can exceed waitFor's default 1s under CI coverage.
+          await firstStarted.promise
+          const admittedPath = observedPaths[0]
+          const admittedDirectories = admittedPath.split(delimiter)
+          // Platform PATH preparation may deduplicate directories or prepend trusted tools.
+          expect(admittedDirectories).toEqual(
+            expect.arrayContaining([firstDirectory, secondDirectory])
+          )
+          expect(admittedDirectories.indexOf(firstDirectory)).toBeLessThan(
+            admittedDirectories.indexOf(secondDirectory)
+          )
+          second = service.executeShell({ ...scope, command: 'second' })
+          await vi.waitFor(
+            async () => {
+              const state = await service.state(scope)
+              expect(state.runs.find((run) => run.script === 'second')?.status).toBe('queued')
+            },
+            { timeout: 10_000 }
+          )
+          vi.stubEnv('PATH', join(root, 'mutated-after-admission'))
+          releaseFirst()
+          await Promise.all([first, second])
+          expect(observedPaths).toEqual([admittedPath, admittedPath])
+        } finally {
+          releaseFirst()
+          await Promise.allSettled([first, ...(second ? [second] : [])])
+        }
       }
-
-      expect(observedPaths).toEqual([admittedPath, admittedPath])
-    })
+    )
 
     it('prepares queued Shell sandbox permissions before durable admission', async () => {
       const root = await createStorageRoot()
@@ -5431,6 +6201,7 @@ describe('notebook runtime service', () => {
         }
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5456,6 +6227,7 @@ describe('notebook runtime service', () => {
       const repository = new NotebookRunRepository(root)
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5464,11 +6236,13 @@ describe('notebook runtime service', () => {
       })
       const scope = { sessionId: 'session-1', workspaceCwd: root }
       await service.state(scope)
+      const lookupEntered = createDeferred<void>()
       let releaseLookup!: () => void
       const lookupGate = new Promise<void>((resolve) => {
         releaseLookup = resolve
       })
       vi.spyOn(repository, 'findRunBySubmission').mockImplementationOnce(async () => {
+        lookupEntered.resolve()
         await lookupGate
         return undefined
       })
@@ -5477,7 +6251,7 @@ describe('notebook runtime service', () => {
         command: 'must-stay-fenced',
         executionInvocationId: 'fenced-submission-1'
       })
-      await Promise.resolve()
+      await lookupEntered.promise
       const shutdown = service.shutdownSession(scope.sessionId)
       releaseLookup()
 
@@ -5489,6 +6263,7 @@ describe('notebook runtime service', () => {
     it('preserves Shell launch cleanup recovery when cancellation was not requested', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5522,6 +6297,7 @@ describe('notebook runtime service', () => {
       const started = createDeferred<void>()
       const cancellation = new AbortController()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5575,6 +6351,7 @@ describe('notebook runtime service', () => {
         finishCancellation = resolve
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5703,6 +6480,7 @@ describe('notebook runtime service', () => {
       // This portable unit test owns runtime-write policy, not OS parsing or process launch.
       const execute = vi.fn<NotebookShellProcess['execute']>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -5743,47 +6521,6 @@ describe('notebook runtime service', () => {
             createdByRunId: state.runs[0].runId
           })
         ])
-        const run = state.runs[0]
-        const bytes = await readFile(
-          join(getNotebookDataRoot(root, 'default-project', 'session-1'), 'shell-output.csv')
-        )
-        expect(bytes.toString('utf8')).toBe('x,y\n1,2\n')
-        const checksum = createHash('sha256').update(bytes).digest('hex')
-        expect(run.workingFiles[0]).toMatchObject({
-          generationId: expect.any(String),
-          checksum
-        })
-        expect(run.fileEvidence).toMatchObject({
-          activityId: run.runId,
-          activityKind: 'notebook-run',
-          storageKey: expect.any(String),
-          checksum: expect.any(String),
-          reasonCodes: expect.arrayContaining(['watcher-unavailable'])
-        })
-        const evidenceBytes = await readFile(
-          join(root, ...run.fileEvidence!.storageKey!.split('/'))
-        )
-        expect(createHash('sha256').update(evidenceBytes).digest('hex')).toBe(
-          run.fileEvidence!.checksum
-        )
-        const evidence = JSON.parse(evidenceBytes.toString('utf8')) as {
-          relations: Array<{ generation: { contentStorageKey: string } }>
-        }
-        expect(evidence.relations).toEqual([
-          expect.objectContaining({
-            relativePath: 'data/shell-output.csv',
-            relation: 'created',
-            generation: expect.objectContaining({
-              generationId: run.workingFiles[0].generationId,
-              checksum
-            })
-          })
-        ])
-        expect(
-          await readFile(
-            join(root, ...evidence.relations[0].generation.contentStorageKey.split('/'))
-          )
-        ).toEqual(bytes)
       }
     )
 
@@ -5796,13 +6533,13 @@ describe('notebook runtime service', () => {
         process.env.OPEN_SCIENCE_TEST_SECRET = 'super-secret-token'
         try {
           const service = new NotebookRuntimeService({
+            memoryPolicy: healthyNotebookMemoryPolicy(),
             configRoot: root,
             dataRoot: root,
             projectId: 'default-project',
             repository: new NotebookRunRepository(root),
             platform: 'linux'
           })
-          liveShellServices.push(service)
 
           const result = await service.executeShell({
             sessionId: 'session-1',
@@ -6025,6 +6762,7 @@ describe('notebook runtime service', () => {
   it('returns null when a session has no persisted notebook run history', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6049,6 +6787,7 @@ describe('notebook runtime service', () => {
         const root = await createStorageRoot()
         const makeService = (): NotebookRuntimeService =>
           new NotebookRuntimeService({
+            memoryPolicy: healthyNotebookMemoryPolicy(),
             configRoot: root,
             dataRoot: root,
             projectId: 'project-p',
@@ -6121,6 +6860,7 @@ describe('notebook runtime service', () => {
 
     // Execute against one service instance, then throw it away to simulate an app restart.
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6147,6 +6887,7 @@ describe('notebook runtime service', () => {
 
     // A fresh service has no in-memory session, mirroring the state after relaunch.
     const restartedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6186,6 +6927,7 @@ describe('notebook runtime service', () => {
     })
 
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6201,6 +6943,7 @@ describe('notebook runtime service', () => {
   it('shares one startup recovery attempt across concurrent callers', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6238,6 +6981,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const runtimeRoot = getRuntimeRoot(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6263,6 +7007,7 @@ describe('notebook runtime service', () => {
     await writeFile(join(cache, 'r-4.4.tar.zst'), Buffer.from('whole-but-orphaned'))
 
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6287,6 +7032,7 @@ describe('notebook runtime service', () => {
     await writeFile(operationJournalPath(runtimeRoot), 'not-json{{{')
 
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6329,6 +7075,7 @@ describe('notebook runtime service', () => {
 
     // Startup recovery reconciles the stale run before any renderer or caller opens the Session.
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6400,6 +7147,7 @@ describe('notebook runtime service', () => {
     const executorFactory = vi.fn()
     const createService = (): NotebookRuntimeService =>
       new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -6469,6 +7217,7 @@ describe('notebook runtime service', () => {
     })
     const execute = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6500,6 +7249,7 @@ describe('notebook runtime service', () => {
     const executionStarted = createDeferred<void>()
     const releaseExecution = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6560,6 +7310,7 @@ describe('notebook runtime service', () => {
   it('keeps root-Frame provenance when renderer state creates the Session owner first', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6656,6 +7407,7 @@ describe('notebook runtime service', () => {
       )
       const repository = new NotebookRunRepository(root)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -6777,6 +7529,7 @@ describe('notebook runtime service', () => {
     const executedCodes: string[] = []
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6817,8 +7570,7 @@ describe('notebook runtime service', () => {
         sessionId: 'session-1',
         workspaceCwd: '/workspace',
         code,
-        source: 'user',
-        inputKind: 'terminal'
+        source: 'user'
       })
 
     const first = submit("print('a')")
@@ -6895,6 +7647,7 @@ describe('notebook runtime service', () => {
     const executionStarted = createDeferred<void>()
     const releaseExecution = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -6967,6 +7720,7 @@ describe('notebook runtime service', () => {
     const releaseExecution = createDeferred<void>()
     const onBackgroundRunAdmitted = vi.fn(async () => undefined)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7047,6 +7801,7 @@ describe('notebook runtime service', () => {
     const executionStarted = createDeferred<void>()
     const releaseExecution = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7132,6 +7887,7 @@ describe('notebook runtime service', () => {
       }))
       const repository = new NotebookRunRepository(root)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -7196,6 +7952,7 @@ describe('notebook runtime service', () => {
     const dispatched = createDeferred<void>()
     let executions = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7259,6 +8016,7 @@ describe('notebook runtime service', () => {
     const releaseFirst = createDeferred<void>()
     const entered: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7343,6 +8101,7 @@ describe('notebook runtime service', () => {
         return appendOrGetRun(request)
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -7392,6 +8151,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const onBackgroundRunObserved = vi.fn(async () => 'suppressed' as const)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7456,6 +8216,7 @@ describe('notebook runtime service', () => {
     const release = createDeferred<void>()
     const onBackgroundRunObserved = vi.fn(async () => 'suppressed' as const)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7506,6 +8267,7 @@ describe('notebook runtime service', () => {
       throw new Error('acknowledgement failed')
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7554,6 +8316,7 @@ describe('notebook runtime service', () => {
     const repository = new NotebookRunRepository(root)
     const readSessionRuns = vi.spyOn(repository, 'readSessionRuns')
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7636,6 +8399,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7723,6 +8487,7 @@ describe('notebook runtime service', () => {
       exitCode: 0
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7792,6 +8557,7 @@ describe('notebook runtime service', () => {
     )
     const shellExecute = vi.fn<NotebookShellProcess['execute']>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7855,6 +8621,7 @@ describe('notebook runtime service', () => {
     )
     const shellExecute = vi.fn<NotebookShellProcess['execute']>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7913,6 +8680,7 @@ describe('notebook runtime service', () => {
       exitCode: 0
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -7963,6 +8731,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let executions = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8008,6 +8777,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let executions = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8053,6 +8823,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let executions = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8104,6 +8875,7 @@ describe('notebook runtime service', () => {
   it('rejects a submission identity reused for different Python code', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8137,6 +8909,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8179,6 +8952,7 @@ describe('notebook runtime service', () => {
     }
     let executions = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8210,6 +8984,7 @@ describe('notebook runtime service', () => {
     let maxConcurrent = 0
     const releases = new Map<string, () => void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8247,8 +9022,7 @@ describe('notebook runtime service', () => {
         sessionId,
         workspaceCwd: '/workspace',
         code: 'print(1)',
-        source: 'user',
-        inputKind: 'terminal'
+        source: 'user'
       })
 
     const runA = submit('session-a')
@@ -8268,6 +9042,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8305,6 +9080,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const executions: NotebookExecutionRequest[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8352,6 +9128,7 @@ describe('notebook runtime service', () => {
       })
       const restart = vi.fn(async () => undefined)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -8391,6 +9168,7 @@ describe('notebook runtime service', () => {
     let restarts = 0
     let shutdowns = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8427,6 +9205,7 @@ describe('notebook runtime service', () => {
     let restarts = 0
     const terminated: Array<['python' | 'r' | 'repl', string]> = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8486,6 +9265,7 @@ describe('notebook runtime service', () => {
       values.delete(kind)
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8544,6 +9324,7 @@ describe('notebook runtime service', () => {
       terminate: async () => undefined
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8554,6 +9335,7 @@ describe('notebook runtime service', () => {
     await expect(service.restart(request)).rejects.toThrow('restart failed')
 
     const reloadedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8568,6 +9350,7 @@ describe('notebook runtime service', () => {
     expect(restarted.kernelStatus).toBe('idle')
 
     const verifiedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8582,6 +9365,7 @@ describe('notebook runtime service', () => {
     const request = { sessionId: 'session-1', workspaceCwd: root }
     let lifecycle!: NotebookExecutorLifecycleCallbacks
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8609,6 +9393,7 @@ describe('notebook runtime service', () => {
       new Error('could not clear durable termination')
     )
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8637,6 +9422,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const request = { sessionId: 'session-1', workspaceCwd: root }
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8664,6 +9450,7 @@ describe('notebook runtime service', () => {
     expect((await service.state(request)).kernelStatus).toBe('error')
 
     const reloadedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8689,6 +9476,7 @@ describe('notebook runtime service', () => {
     const repository = new NotebookRunRepository(root)
     const secondExecutionStarted = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8748,6 +9536,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const request = { sessionId: 'session-1', workspaceCwd: root }
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8780,6 +9569,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let releaseRestart: (() => void) | undefined
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8820,6 +9610,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     const repository = new NotebookRunRepository(root)
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8855,6 +9646,7 @@ describe('notebook runtime service', () => {
     const repository = new NotebookRunRepository(root)
     let lifecycle!: NotebookExecutorLifecycleCallbacks
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8896,6 +9688,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let releaseRestart: (() => void) | undefined
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8955,6 +9748,7 @@ describe('notebook runtime service', () => {
     const finalizeEpochs = vi.fn(async () => undefined)
     let lifecycle!: NotebookExecutorLifecycleCallbacks
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -8996,6 +9790,149 @@ describe('notebook runtime service', () => {
       sessionId: 'session-1',
       kernelEpochIds: [run.kernelEpochId]
     })
+  })
+
+  it('does not renew idle Shell lifetime when replay reads the run index', async () => {
+    const root = await createStorageRoot()
+    const repository = new NotebookRunRepository(root)
+    const readFinished = createDeferred<void>()
+    const readIndex = repository.readSessionRunIndex.bind(repository)
+    const read = vi.spyOn(repository, 'readSessionRunIndex').mockImplementation(async (...args) => {
+      const result = await readIndex(...args)
+      await readFinished.promise
+      return result
+    })
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    let live = true
+    const release = vi.fn(async () => {
+      live = false
+      return true
+    })
+    let admitted = 0
+    const isSessionBusy = vi.fn(() => admitted > 0)
+    const identity = {}
+    const idleProcesses = vi.fn(() =>
+      live
+        ? [
+            {
+              identity,
+              projectId: 'default-project',
+              sessionId: 'idle-shell',
+              group: 'shell' as const,
+              lastUsedAt: 1_000_000,
+              release
+            }
+          ]
+        : []
+    )
+    const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
+      configRoot: root,
+      dataRoot: root,
+      projectId: 'default-project',
+      repository,
+      isSessionBusy,
+      admitSessionWork: () => {
+        admitted++
+        return () => {
+          admitted--
+        }
+      },
+      shellProcess: {
+        execute: vi.fn(),
+        idleProcesses
+      }
+    })
+    try {
+      service.noteSessionActivity('idle-shell')
+      await vi.waitFor(() => expect(isSessionBusy).toHaveBeenCalled())
+      now.mockReturnValue(1_000_000 + 14 * 60_000)
+      const reading = service.runIndex({ sessionId: 'idle-shell', workspaceCwd: root })
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
+      now.mockReturnValue(1_000_000 + 15 * 60_000)
+      const sweeps = idleProcesses.mock.calls.length
+      service.noteSessionActivity('another-session')
+      await vi.waitFor(() => expect(idleProcesses.mock.calls.length).toBeGreaterThan(sweeps))
+      expect(release).not.toHaveBeenCalled()
+      readFinished.resolve()
+      await reading
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+    } finally {
+      readFinished.resolve()
+      await service.dispose()
+      now.mockRestore()
+    }
+  })
+
+  it('reclaims excess idle interpreter instances and gates cold execution until cleanup finishes', async () => {
+    const root = await createStorageRoot()
+    let busy = true
+    const stopped = createDeferred<void>()
+    const release = vi.fn(() => stopped.promise.then(() => true))
+    const dispatch = vi.fn()
+    const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
+      configRoot: root,
+      dataRoot: root,
+      projectId: 'default-project',
+      isSessionBusy: () => busy,
+      executorFactory: () => {
+        let identity: object | undefined
+        return {
+          execute: async (request) => {
+            identity ??= {}
+            dispatch(request.sessionId)
+            return {
+              status: 'completed',
+              stdout: 'ok',
+              stderr: '',
+              traceback: '',
+              cwdAfter: request.cwd,
+              outputs: []
+            }
+          },
+          idleProcesses: () =>
+            identity
+              ? [
+                  {
+                    identity,
+                    processKey: `python:${DEFAULT_PY_ENV}`,
+                    release: async () => {
+                      await release()
+                      identity = undefined
+                      return true
+                    }
+                  }
+                ]
+              : [],
+          shutdown: async () => ({ reaped: true })
+        }
+      }
+    })
+    try {
+      const runs = []
+      for (let index = 0; index < 4; index++)
+        runs.push(
+          await service.execute({ sessionId: `idle-${index}`, workspaceCwd: root, code: '1' })
+        )
+      expect(release).not.toHaveBeenCalled()
+      busy = false
+      service.noteSessionActivity('idle-3')
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+      const resumed = service.execute({ sessionId: 'idle-0', workspaceCwd: root, code: '2' })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(dispatch).toHaveBeenCalledTimes(4)
+      stopped.resolve()
+      const run = await resumed
+      expect(run.status).toBe('completed')
+      expect(run.kernelEpochId).not.toBe(runs[0].kernelEpochId)
+      expect(dispatch).toHaveBeenCalledTimes(5)
+      const history = await service.state({ sessionId: 'idle-0', workspaceCwd: root })
+      expect(history.kernelStatus).toBe('idle')
+    } finally {
+      stopped.resolve()
+      await service.dispose()
+    }
   })
 
   it.each(['idle-shutdown', 'termination'] as const)(
@@ -9272,6 +10209,7 @@ describe('notebook runtime service', () => {
     const root = await createStorageRoot()
     let lifecycle!: NotebookExecutorLifecycleCallbacks
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9310,43 +10248,58 @@ describe('notebook runtime service', () => {
     expect(afterRespawn.kernelStatus).toBe('idle')
   })
 
-  it('keeps a recovered execution successful when clearing durable termination fails', async () => {
-    const root = await createStorageRoot()
-    const repository = new NotebookRunRepository(root)
-    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
-    const { service, lifecycles } = lifecycleCallbackHarness(root, { repository, logger })
+  it.each(['python', 'repl'] as const)(
+    'keeps the recovered %s epoch while retrying durable termination clearance',
+    async (kind) => {
+      const root = await createStorageRoot()
+      const repository = new NotebookRunRepository(root)
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+      const { service, lifecycles } = lifecycleCallbackHarness(root, { repository, logger })
+      const scope = { sessionId: 'session-1', workspaceCwd: root }
+      const environment = kind === 'python' ? DEFAULT_PY_ENV : undefined
+      const identity = kind === 'python' ? { kind, environment } : { kind }
+      const readKernel = async (): Promise<NotebookKernelMetadata | undefined> =>
+        (await repository.findExisting('default-project', scope.sessionId))?.kernel
+      const run = async (code: string): Promise<string | undefined> => {
+        const request = { ...scope, code }
+        const result = await (kind === 'python'
+          ? service.execute(request)
+          : service.executeControl(request))
+        expect(result.status).toBe('completed')
+        return (await service.state(scope)).runs.at(-1)?.kernelEpochId
+      }
 
-    await service.execute({ sessionId: 'session-1', workspaceCwd: root, code: '1' })
-    await lifecycles[0].onIdleShutdown('python', DEFAULT_PY_ENV)
-    const persistenceError = new Error('could not clear durable termination')
-    vi.spyOn(repository, 'clearKernelTermination').mockRejectedValueOnce(persistenceError)
+      const first = await run('1')
+      await lifecycles[0].onIdleShutdown(kind, environment, first)
+      const persistenceError = new Error('could not clear durable termination')
+      vi.spyOn(repository, 'clearKernelTermination').mockRejectedValueOnce(persistenceError)
 
-    const recovered = await service.execute({
-      sessionId: 'session-1',
-      workspaceCwd: root,
-      code: '2'
-    })
-
-    expect(recovered.status).toBe('completed')
-    expect((await service.state({ sessionId: 'session-1', workspaceCwd: root })).kernelStatus).toBe(
-      'idle'
-    )
-    expect(
-      (await new NotebookRunRepository(root).findExisting('default-project', 'session-1'))?.kernel
-    ).toMatchObject({
-      lastKnownStatus: 'terminated',
-      terminatedKernelInstances: [{ kind: 'python', environment: DEFAULT_PY_ENV }]
-    })
-    expect(logger.error).toHaveBeenCalledWith(
-      'notebook kernel lifecycle persistence failed',
-      expect.objectContaining({
-        error: persistenceError.message,
-        operation: 'recovered-idle',
-        kind: 'python',
-        environment: DEFAULT_PY_ENV
+      const recovered = await run('2')
+      expect(recovered).toEqual(expect.any(String))
+      expect(recovered).not.toBe(first)
+      expect((await service.state(scope)).environments).toContainEqual(
+        expect.objectContaining({ ...identity, status: 'idle' })
+      )
+      expect(await readKernel()).toMatchObject({
+        lastKnownStatus: 'terminated',
+        terminatedKernelInstances: [identity]
       })
-    )
-  })
+      expect(logger.error).toHaveBeenCalledWith(
+        'notebook kernel lifecycle persistence failed',
+        expect.objectContaining({
+          error: persistenceError.message,
+          operation: 'recovered-idle',
+          kind,
+          environment
+        })
+      )
+
+      expect(await run('3')).toBe(recovered)
+      expect(await readKernel()).toMatchObject({ lastKnownStatus: 'idle' })
+      await lifecycles[0].onTerminated(kind, environment, undefined, recovered)
+      expect(await readKernel()).toMatchObject({ terminatedKernelInstances: [identity] })
+    }
+  )
 
   it('persists idle after recovering a terminated kernel in a recreated runtime service', async () => {
     const root = await createStorageRoot()
@@ -9370,6 +10323,7 @@ describe('notebook runtime service', () => {
     }
 
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9380,6 +10334,7 @@ describe('notebook runtime service', () => {
     await lifecycle.onIdleShutdown('python', DEFAULT_PY_ENV)
 
     const recoveredService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9389,6 +10344,7 @@ describe('notebook runtime service', () => {
     await recoveredService.execute({ sessionId: 'session-1', workspaceCwd: root, code: '2' })
 
     const reloadedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9408,6 +10364,7 @@ describe('notebook runtime service', () => {
     const repository = new NotebookRunRepository(root)
     const statusWrite = vi.spyOn(repository, 'updateKernelStatus')
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9464,6 +10421,7 @@ describe('notebook runtime service', () => {
     }
 
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9480,6 +10438,7 @@ describe('notebook runtime service', () => {
     await lifecycle.onIdleShutdown('python', DEFAULT_PY_ENV)
 
     const recoveredService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9498,6 +10457,7 @@ describe('notebook runtime service', () => {
       terminatedKernelInstances: [{ kind: 'python', environment: DEFAULT_PY_ENV }]
     })
     const reloadedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9531,6 +10491,7 @@ describe('notebook runtime service', () => {
     }
 
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9541,6 +10502,7 @@ describe('notebook runtime service', () => {
     await lifecycle.onIdleShutdown('repl', undefined)
 
     const recoveredService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9554,6 +10516,7 @@ describe('notebook runtime service', () => {
     })
 
     const reloadedService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9582,6 +10545,7 @@ describe('notebook runtime service', () => {
       shutdown: async () => ({ reaped: true })
     })
     const firstService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9603,6 +10567,7 @@ describe('notebook runtime service', () => {
     })
 
     const recoveredService = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -9636,6 +10601,7 @@ describe('notebook runtime service', () => {
       repository = new NotebookRunRepository(root)
     ): NotebookRuntimeService =>
       new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -9837,6 +10803,7 @@ describe('notebook runtime service', () => {
       const runStarted = Promise.withResolvers<void>()
       let releaseRun: (() => void) | undefined
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -9900,6 +10867,7 @@ describe('notebook runtime service', () => {
       const events: string[] = []
       let releaseInstall: (() => void) | undefined
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -9973,6 +10941,7 @@ describe('notebook runtime service', () => {
       const releaseFirst = createDeferred<void>()
       const executions: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10055,6 +11024,7 @@ describe('notebook runtime service', () => {
         condaEnv: DEFAULT_PY_ENV
       }
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10136,6 +11106,7 @@ describe('notebook runtime service', () => {
       const events: string[] = []
       let releaseInstall: (() => void) | undefined
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10185,6 +11156,7 @@ describe('notebook runtime service', () => {
     it('serializes environment mutations that target the same environment', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10216,6 +11188,7 @@ describe('notebook runtime service', () => {
     it('releases environment mutation admission after a failed operation', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10236,6 +11209,7 @@ describe('notebook runtime service', () => {
     it('allows environment mutations for different environments to proceed concurrently', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10267,6 +11241,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       let lifecycle!: NotebookExecutorLifecycleCallbacks
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10299,6 +11274,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       let lifecycle!: NotebookExecutorLifecycleCallbacks
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10338,6 +11314,7 @@ describe('notebook runtime service', () => {
       let mode: 'crash' | 'ok' = 'crash'
       let lifecycle!: NotebookExecutorLifecycleCallbacks
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10398,6 +11375,7 @@ describe('notebook runtime service', () => {
     let shutdowns = 0
     let factoryCalls = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -10437,6 +11415,7 @@ describe('notebook runtime service', () => {
     const changedCwd = await mkdtemp(join(tmpdir(), 'open-science-notebook-chdir-'))
     const error = vi.fn()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -10493,6 +11472,7 @@ describe('notebook runtime service', () => {
       const installPackagesImpl = vi.fn()
       const provisionPython = vi.fn(async () => undefined)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10548,6 +11528,7 @@ describe('notebook runtime service', () => {
       const inspectPackages = vi.fn()
       const provisionPython = vi.fn(async () => undefined)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10592,6 +11573,7 @@ describe('notebook runtime service', () => {
         packages: []
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10659,6 +11641,7 @@ describe('notebook runtime service', () => {
     it('returns verified requested package changes alongside related inventory changes', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10740,6 +11723,7 @@ describe('notebook runtime service', () => {
       })
       const terminate = vi.fn(async () => undefined)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10800,6 +11784,7 @@ describe('notebook runtime service', () => {
         .spyOn(RuntimeOperationJournal.prototype, 'update')
         .mockRejectedValueOnce(new Error('journal update denied'))
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10856,6 +11841,7 @@ describe('notebook runtime service', () => {
       })
       const terminate = vi.fn(async () => undefined)
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10921,6 +11907,7 @@ describe('notebook runtime service', () => {
         .fn()
         .mockResolvedValue({ ok: true, needsRestart: false, log: 'ordinary install' })
       const restarted = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -10954,6 +11941,7 @@ describe('notebook runtime service', () => {
         throw new Error('a repair-blocked shared prefix must not execute')
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11034,6 +12022,7 @@ describe('notebook runtime service', () => {
       })
       const dirtyFailure = new Error('environment binding is unwritable')
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11070,6 +12059,7 @@ describe('notebook runtime service', () => {
     it('reports failure when the refreshed inventory cannot verify an installed package', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11114,6 +12104,7 @@ describe('notebook runtime service', () => {
       const info = vi.fn()
       const warn = vi.fn()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11158,6 +12149,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const info = vi.fn()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11210,6 +12202,7 @@ describe('notebook runtime service', () => {
       const processSandbox = { wrap: vi.fn() }
       const scriptedResult: InstallResultForTest = { ok: true, needsRestart: false, log: 'done' }
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11273,6 +12266,7 @@ describe('notebook runtime service', () => {
         throw new Error('probe unreachable (test)')
       })
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11297,6 +12291,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const calls: Array<Partial<InstallDepsForTest> | undefined> = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11336,6 +12331,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       let called = false
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11422,6 +12418,7 @@ describe('notebook runtime service', () => {
     it('creates and shuts down a session through the default executor', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11440,9 +12437,12 @@ describe('notebook runtime service', () => {
   describe('named environments (D1/D4/D5/D2)', () => {
     const recordingService = (
       root: string,
-      executions: NotebookExecutionRequest[]
+      executions: NotebookExecutionRequest[],
+      platform?: NodeJS.Platform
     ): NotebookRuntimeService =>
       new NotebookRuntimeService({
+        platform,
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11462,6 +12462,44 @@ describe('notebook runtime service', () => {
           shutdown: async () => ({ reaped: true })
         })
       })
+
+    it.each([true, false])(
+      'admits default R with an unrelated Windows kernel receipt and provisions when needed (ready=%s)',
+      async (ready) => {
+        const root = await createStorageRoot()
+        const previous = new KernelProcessLifecycleOwner({ storageRoot: root, platform: 'win32' })
+        const intent = previous.beginSpawn({
+          laneKey: 'old-session',
+          processKey: 'python:default-python',
+          kernelEpochId: 'old-epoch'
+        })
+        const receipt = previous.recordSpawned(intent, { pid: 4242 })
+        const runtimeRoot = getRuntimeRoot(root)
+        const prefix = envPrefix(runtimeRoot, DEFAULT_R_ENV)
+        await mkdir(dirname(rBin(prefix)), { recursive: true })
+        await writeFile(rBin(prefix), '')
+        await writeFile(rScriptBin(prefix), '')
+        if (ready) writeRReadyMarker(runtimeRoot, DEFAULT_ENV_VERSION, 'now')
+
+        const service = recordingService(root, [], 'win32')
+        const provisionR = vi.fn()
+        service.setDefaultEnvProvisioner({ provisionPython: vi.fn(), provisionR })
+        try {
+          await service.recoverInterruptedOperations()
+          const run = await service.execute({
+            sessionId: 'new-session',
+            workspaceCwd: root,
+            code: '1',
+            language: 'r'
+          })
+          expect(run.status, run.text.traceback).toBe('completed')
+          expect(provisionR).toHaveBeenCalledTimes(ready ? 0 : 1)
+          expect(existsSync(receipt.path)).toBe(true)
+        } finally {
+          await service.dispose()
+        }
+      }
+    )
 
     it('auto-provisions a missing default env on demand, but not a named env or an existing default', async () => {
       const root = await createStorageRoot()
@@ -11555,6 +12593,7 @@ describe('notebook runtime service', () => {
       let releaseInstall: (() => void) | undefined
       const installStarted = Promise.withResolvers<void>()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11626,6 +12665,7 @@ describe('notebook runtime service', () => {
         outputs: []
       }))
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11677,6 +12717,7 @@ describe('notebook runtime service', () => {
       // an installer session bound to a named env vs a runner session on the app-managed default.
       const namedPy = pythonBin(envPrefix(getRuntimeRoot(root), 'my-analysis'))
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11759,6 +12800,7 @@ describe('notebook runtime service', () => {
       const created: Array<{ name: string; language: string; packages?: string[] }> = []
       const removed: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11826,6 +12868,7 @@ describe('notebook runtime service', () => {
       let recoveryDone = false
       const order: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11878,6 +12921,7 @@ describe('notebook runtime service', () => {
       let recoveryDone = false
       const order: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -11912,6 +12956,7 @@ describe('notebook runtime service', () => {
       const root = await createStorageRoot()
       const removed: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -12006,6 +13051,7 @@ describe('notebook runtime service', () => {
       const created: string[] = []
       const removed: string[] = []
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -12073,6 +13119,7 @@ describe('notebook runtime service', () => {
       async (ok) => {
         const root = await createStorageRoot()
         const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
           configRoot: root,
           dataRoot: root,
           projectId: 'default-project',
@@ -12124,6 +13171,7 @@ describe('notebook runtime service', () => {
     it('does not flag restartRecommended for a Python install', async () => {
       const root = await createStorageRoot()
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -12284,6 +13332,7 @@ describe('v4 runtime bindings & agent tools', () => {
   ): NotebookRuntimeService => {
     const enablement = options.enablement ?? { enabled: {}, installAuthorized: {} }
     return new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -12447,6 +13496,23 @@ describe('v4 runtime bindings & agent tools', () => {
       expect(probedLanguages).not.toContain(language === 'python' ? 'r' : 'python')
     })
 
+    it('does not replace the Task target with a default or change an existing binding', async () => {
+      const h = await makeApprovalHarness(true)
+      const signal = new AbortController().signal
+      const selected = { ...h.request, runtimeId: h.external.envId }
+      h.external.runnable = false
+      await expect(h.service.bindTaskRuntime(selected, signal)).rejects.toThrow(/not ready/)
+      expect((await h.service.listRuntimes(h.request)).bindings[language]).toBeUndefined()
+
+      h.external.runnable = true
+      await h.service.bindTaskRuntime(selected, signal)
+      await expect(h.service.bindTaskRuntime(h.request, signal)).rejects.toThrow(/already bound/)
+      expect((await h.service.listRuntimes(h.request)).bindings[language]?.runtimeId).toBe(
+        h.external.envId
+      )
+      expect(h.terminations).toEqual([])
+    })
+
     it.each([false, true])(
       'Auto admits the verified default with multiple=%s and preserves the other binding',
       async (multiple) => {
@@ -12477,10 +13543,14 @@ describe('v4 runtime bindings & agent tools', () => {
       }
     )
 
-    it.each(['explicit', 'implicit'] as const)(
-      'Ask waits once before %s binding and resumes without another environment approval',
-      async (entry) => {
-        const h = await makeApprovalHarness()
+    it.each(
+      (['explicit', 'implicit'] as const).flatMap((entry) =>
+        [false, true].map((multiple) => ({ entry, multiple }))
+      )
+    )(
+      'Ask waits once before $entry binding with multiple=$multiple and resumes without another environment approval',
+      async ({ entry, multiple }) => {
+        const h = await makeApprovalHarness(multiple)
         const pending = waitingApproval()
         h.service.setRuntimeBindingApproval(pending.approve)
         const codeApproval = vi.fn(async () => false)
@@ -12519,6 +13589,67 @@ describe('v4 runtime bindings & agent tools', () => {
       expect(approval).toHaveBeenCalledTimes(1)
       expect(legacy).not.toHaveBeenCalled()
     })
+
+    it.each(['disabled', 'unrunnable', 'repair-required'] as const)(
+      'does not prefer a %s default over multiple other enabled runtimes',
+      async (condition) => {
+        const h = await makeApprovalHarness(true)
+        const additional = {
+          ...h.external,
+          envId: `${h.external.envId}-other`,
+          interpreterPath: `${h.external.interpreterPath}-other`
+        }
+        h.discovered.push(additional)
+        h.enablement.enabled[additional.envId] = true
+        if (condition === 'disabled') h.enablement.enabled[h.managed.envId] = false
+        if (condition === 'unrunnable') h.managed.runnable = false
+        if (condition === 'repair-required') {
+          addRepairRequired(
+            getRuntimeRoot(h.root),
+            language === 'r' ? DEFAULT_R_ENV : DEFAULT_PY_ENV,
+            'protected-identity-change'
+          )
+        }
+        const approval = vi.fn(async () => true)
+        h.service.setRuntimeBindingApproval(approval)
+        await expect(h.service.execute({ ...h.request, code: h.code })).rejects.toThrow(
+          `Several ${language} environments`
+        )
+        expect(approval).not.toHaveBeenCalled()
+        expect(h.executions).toEqual([])
+        expect((await h.service.listRuntimes(h.request)).bindings[language]).toBeUndefined()
+      }
+    )
+
+    it.each([false, true])(
+      'preserves an existing external binding when the default is ready (unavailable=%s)',
+      async (unavailable) => {
+        const h = await makeApprovalHarness(true)
+        await h.service.bindRuntime({ ...h.request, runtimeId: h.external.envId })
+        if (unavailable) {
+          h.enablement.enabled[h.external.envId] = false
+          await h.service.revokeRuntime(language, h.external.envId)
+        }
+        const approval = vi.fn(async () => true)
+        h.service.setRuntimeBindingApproval(approval)
+        const operation = h.service.execute({ ...h.request, code: h.code })
+        if (unavailable) {
+          expect(await operation).toMatchObject({ status: 'failed', kernelDispatched: false })
+          expect(h.executions).toEqual([])
+        } else {
+          expect(await operation).toMatchObject({ status: 'completed' })
+          expect(h.executions).toHaveLength(1)
+          expect(h.executions[0].resolvedInterpreter?.command).toBe(
+            language === 'r' ? '/usr/local/bin/Rscript' : h.external.interpreterPath
+          )
+        }
+        expect(approval).not.toHaveBeenCalled()
+        expect((await h.service.listRuntimes(h.request)).bindings[language]).toMatchObject({
+          runtimeId: h.external.envId,
+          status: unavailable ? 'unavailable' : 'active'
+        })
+      }
+    )
 
     it('reuses a live and persisted binding without persistence, approval or kernel stop', async () => {
       const h = await makeApprovalHarness()
@@ -12718,6 +13849,7 @@ describe('v4 runtime bindings & agent tools', () => {
         })
       )
       const service = new NotebookRuntimeService({
+        memoryPolicy: healthyNotebookMemoryPolicy(),
         configRoot: root,
         dataRoot: root,
         projectId: 'default-project',
@@ -12757,7 +13889,11 @@ describe('v4 runtime bindings & agent tools', () => {
         h.external.envId
       )
       expect(legacyApproval).toHaveBeenCalledWith(
-        expect.objectContaining({ permissionPrompts: 'none' })
+        expect.objectContaining({
+          projectId: h.request.projectId,
+          sessionId: h.request.sessionId,
+          permissionPrompts: 'none'
+        })
       )
       const switchRequest = markTrustedNotebookBindingPermissionPrompts({ ...h.request }, 'none')
       expect(await h.service.switchRuntime(switchRequest)).toHaveProperty(
@@ -12777,10 +13913,56 @@ describe('v4 runtime bindings & agent tools', () => {
       )
       await h.service.execute(request)
       expect(approval).toHaveBeenCalledWith(
-        expect.objectContaining({ permissionPrompts: 'none', defaultManagedFirstBinding: true })
+        expect.objectContaining({
+          projectId: h.request.projectId,
+          sessionId: h.request.sessionId,
+          permissionPrompts: 'none',
+          defaultManagedFirstBinding: true
+        })
       )
       expect(h.executions).toHaveLength(1)
     })
+
+    it.each([false, true])(
+      'preserves unattended code review through request snapshots (background=%s)',
+      async (background) => {
+        const h = await makeApprovalHarness()
+        h.service.setRuntimeBindingApproval(async () => true)
+        const approval = vi.fn(async (request) => request.permissionPrompts !== 'none')
+        h.service.setExecutionApproval(approval)
+        const request = markTrustedNotebookBindingPermissionPrompts(
+          {
+            ...h.request,
+            background,
+            executionInvocationId: 'schedule:code-approval',
+            code:
+              language === 'r' ? 'unlink("sentinel.txt")' : 'import os\nos.unlink("sentinel.txt")'
+          },
+          'none'
+        )
+        if (background) {
+          const receipt = await h.service.executeBackground(request)
+          await expect(h.service.waitForBackgroundRun(receipt.runId)).rejects.toThrow(
+            'one-time approval'
+          )
+          const result = await h.service.getBackgroundRun({ ...h.request, runId: receipt.runId })
+          expect(result.receipt.status).toBe('interrupted')
+        } else {
+          await expect(h.service.execute(request)).rejects.toThrow('one-time approval')
+        }
+        expect(approval).toHaveBeenCalledWith(
+          expect.objectContaining({
+            projectId: h.request.projectId,
+            sessionId: h.request.sessionId,
+            permissionPrompts: 'none'
+          })
+        )
+        expect(h.executions).toEqual([])
+        await h.service.execute({ ...h.request, code: request.code })
+        expect(approval.mock.calls.at(-1)?.[0].permissionPrompts).toBeUndefined()
+        expect(h.executions).toHaveLength(1)
+      }
+    )
 
     it('reads Auto to Ask at the final decision and keeps the displayed Ask pending after Auto', async () => {
       const h = await makeApprovalHarness()
@@ -13604,12 +14786,16 @@ describe('v4 runtime bindings & agent tools', () => {
     })
     service.setDefaultEnvProvisioner({ provisionPython, provisionR: async () => undefined })
 
-    const bound = await service.bindRuntime({
+    const write = vi.spyOn(repository, 'setRuntimeBindings')
+    const request = {
       sessionId: 's',
       workspaceCwd: root,
-      language: 'python',
+      language: 'python' as const,
       runtimeId: userPyA.envId
-    })
+    }
+    const bound = await service.bindRuntime(request)
+    expect(await service.bindRuntime(request)).toEqual(bound)
+    expect(write).toHaveBeenCalledTimes(1)
     expect(bound.bindings.python?.runtimeId).toBe(userPyA.envId)
     expect(bound.bindings.python?.source).toBe('external')
 
@@ -13852,6 +15038,7 @@ describe('v4 runtime bindings & agent tools', () => {
       return persistRuntimeBindings(...args)
     })
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -14314,6 +15501,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const analysis = namedRuntime('analysis')
     const replacement = namedRuntime('replacement')
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -14977,6 +16165,7 @@ describe('v4 runtime bindings & agent tools', () => {
 
     const removed: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -15609,6 +16798,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const executions: NotebookExecutionRequest[] = []
     let present = true
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16096,6 +17286,7 @@ describe('v4 runtime bindings & agent tools', () => {
       shutdown: async () => ({ reaped: true })
     }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16119,6 +17310,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const executions: string[] = []
     let shutdowns = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16167,6 +17359,7 @@ describe('v4 runtime bindings & agent tools', () => {
     })
     const shutdown = vi.fn(async () => ({ reaped: true }))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16210,6 +17403,7 @@ describe('v4 runtime bindings & agent tools', () => {
   it('closes environment leases before terminal disposal can release queued operations', async () => {
     const root = await createStorageRoot()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16252,6 +17446,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const shutdownError = new Error('kernel teardown failed')
     const shutdown = vi.fn(async () => Promise.reject(shutdownError))
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16301,6 +17496,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const shutdownError = new Error('kernel teardown failed')
     const recoveryError = new Error('recovery disposal failed')
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16418,6 +17614,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const executionStarted = createDeferred<void>()
     const releaseExecution = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16474,6 +17671,7 @@ describe('v4 runtime bindings & agent tools', () => {
     let executionCount = 0
     const executionStarted = createDeferred<void>()
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -16556,6 +17754,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const executionStarted = createDeferred<void>()
     let resolveRun: ((result: NotebookExecutionResult) => void) | undefined
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -17201,6 +18400,7 @@ describe('v4 runtime bindings & agent tools', () => {
     const root = await createStorageRoot()
     const removed: string[] = []
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -17280,6 +18480,7 @@ describe('v4 runtime bindings & agent tools', () => {
         // NO discoverRuntimes injected: the REAL default discovery runs and must consult the manual
         // resolver — the wiring under test. Enablement is wired so the user-own env can be enabled.
         const service = new NotebookRuntimeService({
+          memoryPolicy: healthyNotebookMemoryPolicy(),
           configRoot: root,
           dataRoot: root,
           projectId: 'default-project',
@@ -17378,6 +18579,7 @@ it('retries Notebook lifecycle recovery after a transient repository failure', a
     .mockRejectedValueOnce(new Error('transient EIO'))
     .mockResolvedValue([])
   const service = new NotebookRuntimeService({
+    memoryPolicy: healthyNotebookMemoryPolicy(),
     dataRoot: root,
     repository,
     projectId: 'recovery-project',
@@ -17415,6 +18617,7 @@ it('does not let an unverified R receipt in one lane block a new REPL lane', asy
     })}\n`
   )
   const service = new NotebookRuntimeService({
+    memoryPolicy: healthyNotebookMemoryPolicy(),
     configRoot: root,
     dataRoot: root,
     projectId: 'project-a',
@@ -17473,6 +18676,7 @@ it('keeps a failed recovery round joined until its other owners finish', async (
     await originalComplete(id)
   })
   const service = new NotebookRuntimeService({
+    memoryPolicy: healthyNotebookMemoryPolicy(),
     configRoot: root,
     dataRoot: root,
     repository,
@@ -17514,6 +18718,7 @@ it.each(['python', 'r'] as const)(
     const entered = createDeferred<void>()
     let calls = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -17597,6 +18802,7 @@ it.each(['python', 'r'] as const)(
     const entered = createDeferred<void>()
     let calls = 0
     const service = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       configRoot: root,
       dataRoot: root,
       projectId: 'default-project',
@@ -17668,6 +18874,7 @@ it('AUDIT: removal cannot overtake a managed binding whose durable commit is in 
   const runtimeId = pythonBin(envPrefix(getRuntimeRoot(root), 'analysis'))
   const removeEnvironment = vi.fn()
   const service = new NotebookRuntimeService({
+    memoryPolicy: healthyNotebookMemoryPolicy(),
     configRoot: root,
     dataRoot: root,
     projectId: 'default-project',

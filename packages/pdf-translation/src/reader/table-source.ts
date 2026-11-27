@@ -1,9 +1,10 @@
-import { verifiedPdfStructureRegions } from './structure-regions.js'
+import { verifiedPdfTableRegions, structureRegionContains } from './structure-regions.js'
 import { getPdfTranslationTextContent } from './text-content.js'
 import { nativePartialNavigation } from './native-source-geometry.js'
-import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
+import type { PDFDocumentProxy, PDFPageProxy, getDocument } from 'pdfjs-dist'
 import type { TextItem, TextStyle } from 'pdfjs-dist/types/src/display/api.js'
-import { parsePdfStructureResult, type PdfStructureResult } from '@aipoch/pdf-structure/result'
+import type { PdfStructureResult } from '@aipoch/pdf-structure/result'
+import { readPdfStructureEvidence } from './structure-evidence.js'
 import { createPdfTranslationSource, type PdfTranslationFragment } from './source.js'
 import type { PdfTranslationExtraction } from './extraction.js'
 
@@ -153,7 +154,7 @@ function canonicalScientificSource(
     !normalRuns.length ||
     normalRuns.some((run) => run.position !== 'normal' || !run.text.trim()) ||
     exponent?.position !== 'superscript' ||
-    !/^[+−-]?\d+(?:\.\d+)?\s*×\s*10$/u.test(normalText) ||
+    !/^[+−-]?\d+(?:\.\d+)?(?:\s*\([+−-]?\d+(?:\.\d+)?\))?\s*×\s*10$/u.test(normalText) ||
     !/^[+−-]?\d+$/u.test(exponent.text)
   )
     return false
@@ -265,6 +266,16 @@ function nativeRect(
     : undefined
 }
 
+// Preserve maximal canonical numeric script literals already emitted by the
+// native layout. This detects loss only; it neither infers a script from runs
+// nor changes the original source or the existing scientific-number keeper.
+function canonicalScriptLiterals(text: string): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const literal of text.match(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]+/gu) ?? [])
+    counts.set(literal, (counts.get(literal) ?? 0) + 1)
+  return counts
+}
+
 function normalizeSourceText(text: string): string {
   return text.replace(/\s+/gu, '')
 }
@@ -372,12 +383,36 @@ function partitionCellText(cellText: string, origins: readonly string[]): string
   return solutions.length === 1 ? solutions[0] : undefined
 }
 
+type TableOriginalRetention = Readonly<{
+  retainedUnitIds: readonly string[]
+  retainedSourcePageNumbers: readonly number[]
+}>
+const tableRetention = new WeakMap<
+  PdfTranslationExtraction,
+  TableOriginalRetention & { current: () => boolean }
+>()
+export function getPdfTableOriginalRetention(
+  extraction: PdfTranslationExtraction
+): TableOriginalRetention | undefined {
+  const proof = tableRetention.get(extraction)
+  return proof?.current()
+    ? Object.freeze({
+        retainedUnitIds: proof.retainedUnitIds,
+        retainedSourcePageNumbers: proof.retainedSourcePageNumbers
+      })
+    : undefined
+}
+export function isCurrentPdfTableSources(extraction: PdfTranslationExtraction): boolean {
+  return tableRetention.get(extraction)?.current() ?? true
+}
+
 /** Before publication only. Invalid provenance fails closed; known structural conflicts retain native units. */
 export async function applyCachedPdfTableSources({
   extraction,
   document,
   sourceId,
   sourceIdentity,
+  nativeDocumentFactory,
   signal,
   readCached
 }: {
@@ -385,6 +420,7 @@ export async function applyCachedPdfTableSources({
   document: Document
   sourceId: string
   sourceIdentity: PdfTranslationSourceIdentity
+  nativeDocumentFactory?: typeof getDocument
   signal: AbortSignal
   readCached: (
     request: Readonly<{ sourceId: string; page: number }>
@@ -418,32 +454,15 @@ export async function applyCachedPdfTableSources({
       throw new Error('PDF source changed during table verification')
   }
   try {
-    const batches = new Map<string, string>(),
-      results: PdfStructureResult[] = []
-    let bytes = 0,
-      elements = 0
-    for (let page = 1; page <= document.numPages; page++) {
-      current()
-      const cached = await readCached({ sourceId, page })
-      current()
-      if (!cached) continue
-      // Schema decoding copies the response before any further await. Identity comes from the lease.
-      const result = parsePdfStructureResult(cached, { ...cached, ...identity })
-      if (result.pageCount !== document.numPages || !result.processedPages.includes(page))
-        return extraction
-      const serialized = JSON.stringify(result),
-        prior = batches.get(result.extractionId)
-      if (prior !== undefined) {
-        if (prior !== serialized) return extraction
-        continue
-      }
-      bytes += serialized.length * 2
-      elements += result.elements.length
-      // Same bounded cache inventory as the existing figures reader; never publish a partial replacement.
-      if (bytes > 32 * 1024 ** 2 || elements > 512) return extraction
-      batches.set(result.extractionId, serialized)
-      results.push(result)
-    }
+    const results = await readPdfStructureEvidence({
+      document,
+      sourceId,
+      identity,
+      readCached,
+      assertCurrent: current
+    })
+    if (!results) return extraction
+    current()
     const owners = new Map<string, string>(),
       originalUnits = new Map<string, (typeof source.units)[number]>(),
       // A PDF.js text item can contain two visually separate table values.  Keep
@@ -453,6 +472,8 @@ export async function applyCachedPdfTableSources({
         string,
         {
           tableKey: string
+          row: number
+          rowSpan: number
           replacementIndex: number
           nativeRect: Rect
           originText: string
@@ -548,7 +569,8 @@ export async function applyCachedPdfTableSources({
     ])
     const tableOrigins = new Map<string, Set<string>>()
     const blockedTables = new Set<string>(),
-      unreliableMathUnits = new Set<string>()
+      unreliableMathUnits = new Set<string>(),
+      incompleteOriginalUnits = new Set<string>()
     for (const result of results)
       for (const element of result.elements) {
         const tables =
@@ -675,6 +697,7 @@ export async function applyCachedPdfTableSources({
     const pages = new Map<
       number,
       {
+        proxy: PDFPageProxy
         viewport: Viewport
         rotation: number
         content: Awaited<ReturnType<PDFPageProxy['getTextContent']>>
@@ -695,7 +718,7 @@ export async function applyCachedPdfTableSources({
         const viewport = proxy.getViewport({ scale: 1 }),
           content = await getPdfTranslationTextContent(proxy)
         current()
-        page = { viewport, content, rotation: proxy.rotate }
+        page = { proxy, viewport, content, rotation: proxy.rotate }
         pages.set(origin.pageNumber, page)
       }
       const expected = result?.pages.find((p) => p.page === origin.pageNumber),
@@ -734,7 +757,10 @@ export async function applyCachedPdfTableSources({
         raw.str === origin.text
       )
     }
+    const blockedWarnings = new Set<string>()
+    const retainedHeaderUnits = new Set<string>()
     if (blockedUnits.size) {
+      const incompleteOrigins = new Set<string>()
       const proveBlockedUnits = async (): Promise<boolean> => {
         for (const result of results)
           for (const element of result.elements) {
@@ -742,10 +768,14 @@ export async function applyCachedPdfTableSources({
               element.tableParts?.map((part) => part.table) ??
               (element.table ? [element.table] : [])
             for (const [part, table] of tables.entries()) {
-              if (!blockedTables.has(`${result.extractionId}:${element.id}:${part}`)) continue
+              const key = `${result.extractionId}:${element.id}:${part}`
+              if (!blockedTables.has(key)) continue
               for (const cell of table.cells) {
                 const origins = [...(cell.sourceItems ?? []), ...(cell.sourceSegments ?? [])]
-                if (cell.text.trim() && !origins.length) return false
+                // An unresolved cell can lack an origin. This table is already
+                // blocked; verify every claim it actually makes and let the
+                // independent tables go through their own complete verification.
+                if (cell.text.trim() && !origins.length) incompleteOrigins.add(key)
                 for (const origin of origins) if (!(await proveOrigin(origin, result))) return false
               }
             }
@@ -761,6 +791,280 @@ export async function applyCachedPdfTableSources({
       const proved = await proveBlockedUnits()
       current()
       if (!proved) return retainOriginal()
+      for (const id of blockedUnits)
+        if (![...unitTables.get(id)!].some((key) => incompleteOrigins.has(key)))
+          blockedWarnings.add(id)
+      // A captioned native record grid can be uncertain without becoming prose.
+      // Only complete owners inside its proved cells lose eligibility; this
+      // evidence never authorizes a crop, a cell replacement or local painting.
+      for (const result of results)
+        for (const element of result.elements) {
+          const caption = element.caption,
+            captionOwner =
+              caption &&
+              source.units.find(
+                (unit) =>
+                  normalizeSourceText(unit.source.normalize('NFKC')) ===
+                  normalizeSourceText(caption.text.normalize('NFKC'))
+              )
+          if (
+            !caption ||
+            !captionOwner ||
+            !/^(?:Table|TABLE|Tab\.)\s+(?:[1-9]\d*|[IVXLCDM]+)[.:]\s/u.test(caption.text) ||
+            captionOwner.fragments.length !== 1 ||
+            !captionOwner.fragments.every((fragment) =>
+              caption.regions.some(
+                (region) =>
+                  region.page === fragment.pageNumber &&
+                  Math.abs(region.x - fragment.rect.x) < 1e-6 &&
+                  Math.abs(region.width - fragment.rect.width) < 1e-6 &&
+                  Math.min(region.y + region.height, fragment.rect.y + fragment.rect.height) -
+                    Math.max(region.y, fragment.rect.y) >
+                    Math.min(region.height, fragment.rect.height) * 0.5
+              )
+            )
+          )
+            continue
+          let captionProved = true
+          for (const fragment of captionOwner.fragments)
+            for (const item of fragment.items)
+              if (!(await proveOrigin({ pageNumber: fragment.pageNumber, ...item }, result)))
+                captionProved = false
+          if (!captionProved) continue
+          const tables =
+            element.tableParts?.map((part) => part.table) ?? (element.table ? [element.table] : [])
+          for (const [part, table] of tables.entries()) {
+            const key = `${result.extractionId}:${element.id}:${part}`,
+              origins = tableOrigins.get(key)!
+            // PDF.js can report one native run spanning several printed header cells.
+            // A complete literal and geometry match only authorizes keeping that
+            // whole owner. It never permits independently replacing those cells.
+            const header = table.cells
+              .filter((cell) => cell.row === 0)
+              .sort((a, b) => a.column - b.column)
+            const shared = header.filter(
+              (cell) =>
+                cell.sourceItems?.length === 1 &&
+                normalizeSourceText(cell.sourceItems[0].text) !== normalizeSourceText(cell.text)
+            )
+            const parent = shared[0]?.sourceItems?.[0]
+            const sharedHeader =
+              parent &&
+              shared.length >= 2 &&
+              [...element.issues, ...table.issues].every(
+                ({ code }) => code === 'native-table-structure-ambiguous'
+              ) &&
+              !table.unassignedText.length &&
+              header.length === table.columnCount &&
+              header.every(
+                (cell, index) =>
+                  cell.column === index &&
+                  cell.rowSpan === 1 &&
+                  cell.columnSpan === 1 &&
+                  cell.sourceItems?.length === 1 &&
+                  cell.regions.length === 1 &&
+                  /[A-Za-z]{3,}/u.test(cell.text)
+              ) &&
+              shared.every(
+                (cell, index) =>
+                  cell.column === shared[0].column + index &&
+                  cell.sourceItems?.[0].pageNumber === parent.pageNumber &&
+                  cell.sourceItems[0].index === parent.index &&
+                  cell.sourceItems[0].text === parent.text
+              ) &&
+              normalizeSourceText(shared.map((cell) => cell.text).join('')) ===
+                normalizeSourceText(parent.text)
+            if (
+              !blockedTables.has(key) ||
+              table.rowCount < 3 ||
+              table.columnCount < 2 ||
+              table.cells.filter((cell) => cell.row === 0 && /[A-Za-z]{3,}/u.test(cell.text))
+                .length < 2 ||
+              table.cells.some(
+                (cell) =>
+                  cell.sourceSegments ||
+                  (cell.text.trim()
+                    ? !cell.sourceItems?.length ||
+                      (normalizeSourceText(
+                        cell.sourceItems.map((origin) => origin.text).join('')
+                      ) !== normalizeSourceText(cell.text) &&
+                        !(sharedHeader && shared.includes(cell)))
+                    : !!cell.sourceItems?.length || !!cell.regions.length)
+              )
+            )
+              continue
+            let geometryProved = true
+            for (const cell of table.cells) {
+              if (sharedHeader && shared.includes(cell) && cell !== shared[0]) continue
+              const remaining =
+                sharedHeader && cell === shared[0]
+                  ? shared.flatMap((headerCell) => headerCell.regions)
+                  : [...cell.regions]
+              for (const origin of cell.sourceItems ?? []) {
+                const page = pages.get(origin.pageNumber)!,
+                  raw = page.content.items[origin.index]
+                const rect =
+                    raw &&
+                    'str' in raw &&
+                    nativeRect(raw, page.content.styles[raw.fontName], page.viewport),
+                  matched = rect
+                    ? findNativeRegionGroup(
+                        remaining.map((region, index) => ({ region, index })),
+                        rect,
+                        origin.pageNumber
+                      )
+                    : undefined
+                if (!matched?.length) {
+                  geometryProved = false
+                  break
+                }
+                for (const index of [...matched].sort((a, b) => b - a)) remaining.splice(index, 1)
+              }
+              if (remaining.length) geometryProved = false
+            }
+            if (!geometryProved) continue
+            const simpleGrid =
+              !sharedHeader &&
+              table.cells.every(
+                (cell) => cell.sourceItems?.length && cell.rowSpan === 1 && cell.columnSpan === 1
+              )
+            // Spanning headers do not prove a body grid. Protect only a complete
+            // native header row crossing cells above independently aligned numeric records.
+            const sameNativeRow = (
+              items: readonly { pageNumber: number; index: number }[]
+            ): boolean => {
+              if (!items.length) return false
+              const native = items.map(
+                  (origin) => pages.get(origin.pageNumber)!.content.items[origin.index] as TextItem
+                ),
+                first = native[0]
+              return native.every(
+                (item, index) =>
+                  items[index].pageNumber === items[0].pageNumber &&
+                  item.fontName === first.fontName &&
+                  Math.abs(item.height - first.height) < 1e-6 &&
+                  [0, 1, 2, 3, 5].every(
+                    (axis) => Math.abs(item.transform[axis] - first.transform[axis]) < 1e-6
+                  ) &&
+                  item.transform[0] > 0 &&
+                  item.transform[3] > 0 &&
+                  Math.abs(item.transform[1]) < 1e-6 &&
+                  Math.abs(item.transform[2]) < 1e-6 &&
+                  (!index ||
+                    item.transform[4] >= native[index - 1].transform[4] + native[index - 1].width)
+              )
+            }
+            const numericByRow = new Map<number, (typeof table.cells)[number][]>()
+            if (!simpleGrid)
+              for (const cell of table.cells) {
+                if (
+                  cell.rowSpan !== 1 ||
+                  cell.columnSpan !== 1 ||
+                  cell.sourceItems?.length !== 1 ||
+                  !/^[+−-]?\d[\d,.]*%?$/u.test(cell.text)
+                )
+                  continue
+                const row = numericByRow.get(cell.row) ?? []
+                row.push(cell)
+                numericByRow.set(cell.row, row)
+              }
+            const numericRows = [...numericByRow.values()].filter(
+              (row) =>
+                new Set(row.map((cell) => cell.column)).size >= 2 &&
+                sameNativeRow(row.flatMap((cell) => cell.sourceItems!))
+            )
+            const rowItem = (row: (typeof numericRows)[number]): TextItem => {
+              const origin = row[0].sourceItems![0]
+              return pages.get(origin.pageNumber)!.content.items[origin.index] as TextItem
+            }
+            if (
+              !simpleGrid &&
+              (numericRows.length < 2 ||
+                numericRows.some(
+                  (row) =>
+                    row[0].sourceItems![0].pageNumber !==
+                    numericRows[0][0].sourceItems![0].pageNumber
+                ) ||
+                numericRows.some((row, index) =>
+                  numericRows
+                    .slice(index + 1)
+                    .some(
+                      (other) =>
+                        Math.abs(rowItem(row).transform[5] - rowItem(other).transform[5]) <=
+                        rowItem(row).height * 0.75
+                    )
+                ))
+            )
+              continue
+            for (const unit of source.units) {
+              if (
+                !blockedUnits.has(unit.id) ||
+                !unit.fragments.every(
+                  (fragment) =>
+                    element.regions.some((region) =>
+                      structureRegionContains(region, {
+                        page: fragment.pageNumber,
+                        ...fragment.rect
+                      })
+                    ) &&
+                    fragment.items.every((item) =>
+                      origins.has(`${fragment.pageNumber}:${item.index}`)
+                    )
+                )
+              )
+                continue
+              if (!simpleGrid) {
+                const items = unit.fragments.flatMap((fragment) =>
+                    fragment.items.map((item) => ({ pageNumber: fragment.pageNumber, ...item }))
+                  ),
+                  selected = new Set(items.map((item) => `${item.pageNumber}:${item.index}`)),
+                  headerCells = items.map((item) =>
+                    table.cells.filter(
+                      (cell) =>
+                        cell.row < Math.min(...numericRows.map((row) => row[0].row)) &&
+                        /[A-Za-z]{3,}/u.test(cell.text) &&
+                        cell.sourceItems?.some(
+                          (origin) =>
+                            origin.pageNumber === item.pageNumber && origin.index === item.index
+                        )
+                    )
+                  ),
+                  cells = [...new Set(headerCells.flat())]
+                if (
+                  unit.fragments.length !== 1 ||
+                  unit.fragments[0].pageNumber !== numericRows[0][0].sourceItems![0].pageNumber ||
+                  !sameNativeRow(items) ||
+                  headerCells.some(
+                    (matches) =>
+                      matches.length !== 1 &&
+                      !(
+                        sharedHeader &&
+                        matches.length === shared.length &&
+                        matches.every((cell) => shared.includes(cell))
+                      )
+                  ) ||
+                  (sharedHeader && cells.length !== header.length) ||
+                  new Set(cells.map((cell) => cell.column)).size < 2 ||
+                  cells.some((cell) =>
+                    cell.sourceItems!.some(
+                      (origin) => !selected.has(`${origin.pageNumber}:${origin.index}`)
+                    )
+                  ) ||
+                  normalizeSourceText(items.map((item) => item.text).join(' ')) !==
+                    normalizeSourceText(unit.source) ||
+                  (pages.get(items[0].pageNumber)!.content.items[items[0].index] as TextItem)
+                    .transform[5] <=
+                    Math.max(...numericRows.map((row) => rowItem(row).transform[5])) +
+                      rowItem(numericRows[0]).height * 0.5
+                )
+                  continue
+              }
+              if (sharedHeader) retainedHeaderUnits.add(unit.id)
+              else incompleteOriginalUnits.add(unit.id)
+            }
+          }
+        }
+      current()
       // Typed cell evidence identifies only the affected mathematical sources.
       // Verify their complete native geometry before protecting whole owners;
       // ordinary structural conflicts retain their existing eligibility.
@@ -770,8 +1074,9 @@ export async function applyCachedPdfTableSources({
             element.tableParts?.map((part) => part.table) ?? (element.table ? [element.table] : [])
           for (const [part, table] of tables.entries()) {
             if (!table.unreliableMathSourceItems) continue
-            if (!blockedTables.has(`${result.extractionId}:${element.id}:${part}`))
-              return extraction
+            const key = `${result.extractionId}:${element.id}:${part}`
+            if (!blockedTables.has(key)) return extraction
+            if (incompleteOrigins.has(key)) continue
             const evidence = new Set(
               table.unreliableMathSourceItems.map(
                 (origin) => `${origin.pageNumber}:${origin.index}`
@@ -827,31 +1132,61 @@ export async function applyCachedPdfTableSources({
       const warnings = new Map(
         extraction.coverage.warnings.map((warning) => [warning.unitId, new Set(warning.reasons)])
       )
-      for (const id of blockedUnits) {
+      for (const id of blockedWarnings) {
         if (!warnings.has(id)) warnings.set(id, new Set())
         warnings.get(id)!.add('table-structure-unreliable')
       }
-      warningOnly = Object.freeze({
-        ...extraction,
-        ...(unreliableMathUnits.size
-          ? {
-              source: createPdfTranslationSource({
-                ...source,
-                units: source.units.map((unit) =>
-                  unreliableMathUnits.has(unit.id) ? { ...unit, sourceOnly: true as const } : unit
-                )
-              })
-            }
-          : {}),
-        coverage: Object.freeze({
-          ...extraction.coverage,
-          warnings: Object.freeze(
-            [...warnings].map(([unitId, reasons]) =>
-              Object.freeze({ unitId, reasons: Object.freeze([...reasons]) })
+      if (blockedWarnings.size || unreliableMathUnits.size || incompleteOriginalUnits.size)
+        warningOnly = Object.freeze({
+          ...extraction,
+          ...(unreliableMathUnits.size || incompleteOriginalUnits.size
+            ? {
+                source: createPdfTranslationSource({
+                  ...source,
+                  units: source.units.map((unit) =>
+                    unreliableMathUnits.has(unit.id) ||
+                    incompleteOriginalUnits.has(unit.id) ||
+                    retainedHeaderUnits.has(unit.id)
+                      ? { ...unit, sourceOnly: true as const }
+                      : unit
+                  )
+                })
+              }
+            : {}),
+          coverage: Object.freeze({
+            ...extraction.coverage,
+            warnings: Object.freeze(
+              [...warnings].map(([unitId, reasons]) =>
+                Object.freeze({ unitId, reasons: Object.freeze([...reasons]) })
+              )
             )
+          })
+        })
+      if (incompleteOriginalUnits.size) {
+        // This exclusion must survive an independent cell-replacement failure,
+        // including a saved snapshot that already contains those cell IDs.
+        const native = await verifiedPdfTableRegions(source, [], new Map(pages), [], {
+          document,
+          nativeDocumentFactory,
+          sourceIdentity: identity,
+          signal
+        })
+        current()
+        if (!native.current()) return extraction
+        tableRetention.set(warningOnly, {
+          current: native.current,
+          retainedUnitIds: Object.freeze([...incompleteOriginalUnits]),
+          retainedSourcePageNumbers: Object.freeze(
+            [
+              ...new Set(
+                source.units
+                  .filter((unit) => incompleteOriginalUnits.has(unit.id))
+                  .flatMap((unit) => unit.fragments.map((fragment) => fragment.pageNumber))
+              )
+            ].sort((a, b) => a - b)
           )
         })
-      })
+      }
     }
     for (const result of results)
       for (const element of result.elements) {
@@ -913,7 +1248,7 @@ export async function applyCachedPdfTableSources({
                 const viewport = proxy.getViewport({ scale: 1 }),
                   content = await getPdfTranslationTextContent(proxy)
                 current()
-                page = { viewport, content, rotation: proxy.rotate }
+                page = { proxy, viewport, content, rotation: proxy.rotate }
                 pages.set(origin.pageNumber, page)
               }
               const expectedPage = result.pages.find((p) => p.page === origin.pageNumber)
@@ -1235,6 +1570,8 @@ export async function applyCachedPdfTableSources({
             } of primaryClaims)
               claims.set(key, {
                 tableKey,
+                row: cell.row,
+                rowSpan: cell.rowSpan,
                 replacementIndex,
                 nativeRect: originalRect,
                 originText,
@@ -1295,6 +1632,10 @@ export async function applyCachedPdfTableSources({
     // otherwise valid plan that cannot replace whole original units may fall
     // back by component; invalid provenance still returns before this point.
     const incompleteTables = new Set(boundaryConflicts)
+    const canonicalByTable = new Map<
+      string,
+      { literals: Map<string, number>; replacements: Set<number> }
+    >()
     for (const unit of source.units) {
       const keys = unit.fragments.flatMap((fragment) =>
         fragment.items.map((item) => `${fragment.pageNumber}:${item.index}`)
@@ -1302,8 +1643,32 @@ export async function applyCachedPdfTableSources({
       const claimed = keys.filter((key) => claims.has(key))
       if (!claimed.length) continue
       const tableKeys = new Set(claimed.map((key) => claims.get(key)!.tableKey))
+      if (claimed.length === keys.length && tableKeys.size === 1) {
+        const literals = canonicalScriptLiterals(unit.source)
+        if (literals.size) {
+          const key = [...tableKeys][0]
+          let required = canonicalByTable.get(key)
+          if (!required) {
+            required = { literals: new Map(), replacements: new Set() }
+            canonicalByTable.set(key, required)
+          }
+          for (const [literal, count] of literals)
+            required.literals.set(literal, (required.literals.get(literal) ?? 0) + count)
+          for (const item of claimed) required.replacements.add(claims.get(item)!.replacementIndex)
+        }
+      }
       if (claimed.length !== keys.length || tableKeys.size !== 1)
         for (const key of tableKeys) incompleteTables.add(key)
+    }
+    for (const [key, required] of canonicalByTable) {
+      const represented = new Map<string, number>()
+      for (const index of required.replacements)
+        for (const [literal, count] of canonicalScriptLiterals(replacements[index].source))
+          represented.set(literal, (represented.get(literal) ?? 0) + count)
+      if (
+        [...required.literals].some(([literal, count]) => (represented.get(literal) ?? 0) < count)
+      )
+        incompleteTables.add(key)
     }
     if (incompleteTables.size) {
       let expanded = true
@@ -1329,6 +1694,7 @@ export async function applyCachedPdfTableSources({
             if (!(await proveOrigin({ pageNumber: fragment.pageNumber, ...item })))
               return retainOriginal()
       current()
+      for (const unit of incompleteUnits) incompleteOriginalUnits.add(unit.id)
       const rejectedReplacements = new Set<number>()
       for (const [key, claim] of claims)
         if (incompleteTables.has(claim.tableKey)) {
@@ -1345,9 +1711,67 @@ export async function applyCachedPdfTableSources({
         claim.replacementIndex = indices.get(claim.replacementIndex)!
       replacements.splice(0, replacements.length, ...kept)
       for (const key of incompleteTables) blockedTables.add(key)
-      for (const unit of incompleteUnits) blockedUnits.add(unit.id)
+      for (const unit of incompleteUnits) blockedWarnings.add(unit.id)
     }
-    if (!replacements.length && !blockedUnits.size) return retainOriginal()
+    if (!replacements.length && !blockedWarnings.size) return retainOriginal()
+    const regionProof = await verifiedPdfTableRegions(
+      source,
+      results.flatMap((result) =>
+        result.elements.flatMap((element) => {
+          const tables =
+            element.tableParts?.map((part) => part.table) ?? (element.table ? [element.table] : [])
+          const key = (part: number): string => `${result.extractionId}:${element.id}:${part}`
+          // A grouped preview can include prose between its parts. New manifests
+          // preserve each original crop and prove it only against that part's owners.
+          // Legacy manifests retain their existing whole-element crop checks.
+          const groups = element.tableParts?.every((part) => part.regions)
+            ? element.tableParts.map((part, index) => ({
+                regions: part.regions!,
+                keys: new Set([key(index)])
+              }))
+            : [{ regions: element.regions, keys: new Set(tables.map((_, part) => key(part))) }]
+          return groups.map(({ regions, keys }) => ({
+            regions,
+            owners: new Set(
+              [...claims].filter(([, claim]) => keys.has(claim.tableKey)).map(([key]) => key)
+            )
+          }))
+        })
+      ),
+      pages,
+      results.flatMap((result) =>
+        result.elements.flatMap((element) => element.caption?.regions ?? [])
+      ),
+      { document, nativeDocumentFactory, sourceIdentity: identity, signal }
+    )
+    current()
+    if (!regionProof.current()) return retainOriginal()
+    const originalRegions = regionProof.regions
+    const leadingTables = new Set<string>()
+    for (const key of new Set([...claims.values()].map((claim) => claim.tableKey))) {
+      const entries = [...claims].filter(([, claim]) => claim.tableKey === key),
+        first = entries.filter(([, claim]) => claim.row === 0),
+        later = entries.filter(([, claim]) => claim.row > 0)
+      // This proves a separate leading native band, not semantic header status.
+      // A spanning, split or interleaved first row cannot retain this position.
+      if (
+        first.length &&
+        later.length &&
+        first.every(
+          ([origin, claim]) =>
+            claim.rowSpan === 1 &&
+            !claim.split &&
+            !claim.measured &&
+            later.every(
+              ([other, next]) =>
+                origin.split(':')[0] === other.split(':')[0] &&
+                claim.nativeRect.y + claim.nativeRect.height <= next.nativeRect.y + 1e-6
+            )
+        )
+      )
+        leadingTables.add(key)
+    }
+    const retainedReplacements = new Map<number, { id: string; tableKey: string }>()
     for (const unit of source.units) {
       const keys = unit.fragments.flatMap((f) => f.items.map((i) => `${f.pageNumber}:${i.index}`))
       const claimed = keys.filter((key) => claims.has(key))
@@ -1357,15 +1781,61 @@ export async function applyCachedPdfTableSources({
         new Set(claimed.map((key) => claims.get(key)?.tableKey)).size !== 1
       )
         return retainOriginal()
+      const index = claims.get(keys[0])!.replacementIndex,
+        replacement = replacements[index],
+        replacementKeys = replacement.fragments.flatMap((f) =>
+          f.items.map((i) => `${f.pageNumber}:${i.index}`)
+        )
+      // Do not replace an unchanged, already protected leading formula with a
+      // smaller cell crop or move it behind prose when no complete verified
+      // table crop already preserves it. Claims still prove crop ownership;
+      // only this redundant replacement is omitted.
+      if (
+        unit.sourceOnly &&
+        unit.preserve === 'formula' &&
+        !unit.fragments.every((f) =>
+          originalRegions.some((r) =>
+            structureRegionContains(
+              { page: r.pageNumber, ...r.rect },
+              { page: f.pageNumber, ...f.rect }
+            )
+          )
+        ) &&
+        unit.source === replacement.source &&
+        leadingTables.has(claims.get(keys[0])!.tableKey) &&
+        keys.every(
+          (key) => claims.get(key)!.row === 0 && claims.get(key)!.replacementIndex === index
+        ) &&
+        keys.length === replacementKeys.length &&
+        keys.every((key, at) => key === replacementKeys[at])
+      ) {
+        retainedReplacements.set(index, { id: unit.id, tableKey: claims.get(keys[0])!.tableKey })
+        continue
+      }
       removed.add(unit.id)
+    }
+    // Retain the leading row atomically. Keeping only its formula cells would
+    // move them ahead of ordinary header cells that still follow the table plan.
+    for (const [index, retained] of retainedReplacements) {
+      if (
+        [...claims.values()].some(
+          (claim) =>
+            claim.tableKey === retained.tableKey &&
+            claim.row === 0 &&
+            !retainedReplacements.has(claim.replacementIndex)
+        )
+      ) {
+        retainedReplacements.delete(index)
+        removed.add(retained.id)
+      }
     }
     current()
     let coverage = extraction.coverage
-    if (blockedUnits.size) {
+    if (blockedWarnings.size) {
       const warnings = new Map(
         coverage.warnings.map((warning) => [warning.unitId, new Set(warning.reasons)])
       )
-      for (const id of blockedUnits) {
+      for (const id of blockedWarnings) {
         if (!warnings.has(id)) warnings.set(id, new Set())
         warnings.get(id)!.add('table-structure-unreliable')
       }
@@ -1414,32 +1884,8 @@ export async function applyCachedPdfTableSources({
         ])
       })
     }
-    const originalRegions = verifiedPdfStructureRegions(
-      source,
-      results.flatMap((result) =>
-        result.elements.flatMap((element) => {
-          const tables =
-            element.tableParts?.map((part) => part.table) ?? (element.table ? [element.table] : [])
-          const keys = new Set(
-            tables.map((_, part) => `${result.extractionId}:${element.id}:${part}`)
-          )
-          return [
-            {
-              regions: element.regions,
-              owners: new Set(
-                [...claims].filter(([, claim]) => keys.has(claim.tableKey)).map(([key]) => key)
-              )
-            }
-          ]
-        })
-      ),
-      pages,
-      results.flatMap((result) =>
-        result.elements.flatMap((element) => element.caption?.regions ?? [])
-      )
-    )
     // Exact owners were consumed once above; only whole units move, so no text can disappear.
-    return Object.freeze({
+    const result = Object.freeze({
       ...extraction,
       coverage,
       source: createPdfTranslationSource({
@@ -1451,12 +1897,35 @@ export async function applyCachedPdfTableSources({
           ...source.units
             .filter((u) => !removed.has(u.id))
             .map((unit) =>
-              unreliableMathUnits.has(unit.id) ? { ...unit, sourceOnly: true as const } : unit
+              unreliableMathUnits.has(unit.id) ||
+              incompleteOriginalUnits.has(unit.id) ||
+              retainedHeaderUnits.has(unit.id)
+                ? { ...unit, sourceOnly: true as const }
+                : unit
             ),
-          ...replacements
+          ...replacements.filter((_, index) => !retainedReplacements.has(index))
         ]
       })
     })
+    if (!regionProof.current()) return retainOriginal()
+    // Negative eligibility only: no crop or authority to repaint these owners.
+    tableRetention.set(
+      result,
+      Object.freeze({
+        current: regionProof.current,
+        retainedUnitIds: Object.freeze([...incompleteOriginalUnits]),
+        retainedSourcePageNumbers: Object.freeze(
+          [
+            ...new Set(
+              source.units
+                .filter((unit) => incompleteOriginalUnits.has(unit.id))
+                .flatMap((unit) => unit.fragments.map((fragment) => fragment.pageNumber))
+            )
+          ].sort((a, b) => a - b)
+        )
+      })
+    )
+    return result
   } catch {
     signal.throwIfAborted()
     return retainOriginal()

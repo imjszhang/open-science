@@ -41,6 +41,9 @@ export type UpdateApplyOptions = {
 export type UpdateStatus = {
   state: UpdateState
   current: string
+  // Present on desktops that support conditional background downloads.
+  automaticDownloads?: boolean
+  backgroundDownload?: boolean
   latest?: string
   notes?: string
   localizedNotes?: LocalizedReleaseNotes
@@ -106,8 +109,10 @@ export type UpdateRecoveryStatus = {
     | 'controller-held'
     | 'operation-pending'
     | 'other-runtime'
+    | 'foreign-process'
     | 'occupancy-unknown'
     | 'unsupported-channel'
+  blockingProcesses?: { pid: number; name?: string }[]
 }
 export type UpdateCliConfirmation = {
   token: string

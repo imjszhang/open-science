@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { JSHandle, Page } from 'playwright'
+import type { PersistedChatSession } from '../src/shared/session-persistence'
+import type { NotebookRunRecord } from '../src/shared/notebook'
 import { test } from './fixtures/electron-app'
 import { createProjectViaUi, homeNewProjectButton } from './fixtures/project'
 import { activatePermissionDecisionViaDom, submitPromptViaUi } from './fixtures/conversation'
@@ -17,6 +19,45 @@ const PERMISSION_PROMPT = 'Request fixture permission.'
 const CONTEXT_COMPACTION_PROMPT = 'Preview context compaction.'
 const CITATION_PREVIEW_PROMPT = 'Preview a cited source.'
 const AXE_PATH = resolve(process.cwd(), 'node_modules/axe-core/axe.min.js')
+
+test('truncates the model name before wrapping the composer send buttons', async ({ app }) => {
+  await app.completeOnboarding()
+  const page = await app.configureFakeAgent()
+  await app.setMainWindowSize(1280, 900)
+  const model = 'long-model-name-for-composer'
+  await page.evaluate(async (model) => {
+    const name = 'Composer layout provider'
+    const snapshot = await window.api.settings.upsertProvider({
+      type: 'custom',
+      name,
+      apiEndpoints: ['chat-completions'],
+      baseUrl: 'http://127.0.0.1:9/v1',
+      key: 'e2e-key',
+      model
+    })
+    const provider = snapshot.providers.find((provider) => provider.name === name)!
+    await window.api.settings.setActiveProvider({ id: provider.id, model })
+  }, model)
+  await createProject(page)
+
+  const composer = page.getByTestId('ordinary-composer-form')
+  const modelPicker = composer.getByRole('button', { name: 'Select model', exact: true })
+  const modelName = modelPicker.getByText(model, { exact: true })
+  const add = composer.getByTestId('composer-plus-trigger')
+  const send = composer.getByRole('button', { name: 'Send message', exact: true })
+  const modelWidth = async (): Promise<number> => modelName.evaluate((name) => name.clientWidth)
+  await expect(modelName).toBeVisible()
+  const wideModelWidth = await modelWidth()
+
+  await page.setViewportSize({ width: 320, height: 900 })
+  await expect.poll(modelWidth).toBeLessThan(wideModelWidth)
+  await expect.poll(async () => (await send.boundingBox())!.y).toBe((await add.boundingBox())!.y)
+  expect((await send.boundingBox())!.x).toBeGreaterThan((await modelPicker.boundingBox())!.x)
+  await modelPicker.click()
+  await expect(
+    page.getByRole('menuitem', { name: /Model Provider and model for this chat/ })
+  ).toBeVisible()
+})
 
 test('preserves an unavailable saved model until an explicit replacement is selected', async ({
   app
@@ -133,6 +174,7 @@ test('expands the selected table across repeated portal lifecycles @pr-mainline-
   app
 }) => {
   await app.completeOnboarding()
+  await expect.poll(() => app.page.evaluate(() => window.api.storage.detectActive())).toEqual([])
   const page = await app.configureFakeAgent()
   await createProject(page)
   await submitPromptViaUi(page, 'Expand distinct tables.')
@@ -190,7 +232,7 @@ test('returns from Library to the originating conversation and New Conversation 
 }, testInfo) => {
   await app.completeOnboarding()
   const page = await app.configureFakeAgent()
-  await page.setViewportSize({ width: 1280, height: 900 })
+  await app.setMainWindowSize(1280, 900)
   await createProject(page)
   const composer = page.getByRole('textbox', { name: 'Ask anything' })
   const earlierPrompt = 'Review the evidence for our literature study.'
@@ -288,13 +330,16 @@ test('explains disabled revision navigation while a turn is running', async ({ a
     await expect(previous).toBeDisabled()
     const explanation = 'Message revisions are unavailable while this session is busy or blocked.'
     const trigger = previous.locator('..')
-    // Scroll back like a reader before focusing: a focus-induced scroll dismisses Radix tooltips.
+    // Wait for the gated Agent to finish streaming before scrolling to the revision control.
+    // A later scroll dismisses the tooltip while the test is inspecting it.
+    await expect(
+      conversation.getByText('Queue gate lead-in chunk 3.', { exact: true })
+    ).toBeVisible()
+    // Release the active turn's scroll anchor with a reader-originated wheel gesture.
     await conversation.hover()
     await page.mouse.wheel(0, -100_000)
-    // The active-turn anchor can settle above zero; this scenario needs the revision control.
     await trigger.scrollIntoViewIfNeeded()
     await expect(trigger).toBeInViewport()
-    await trigger.hover()
     await trigger.focus()
     await expect(page.getByRole('tooltip', { name: explanation })).toBeVisible()
     await page.screenshot({ path: testInfo.outputPath('revision-navigation-running.png') })
@@ -397,9 +442,10 @@ test('edits and navigates message revisions that persist after relaunch', async 
   await expect(conversation.getByLabel('Message revision', { exact: true })).toHaveText(['2/2'])
 })
 
-test('keeps Memory reversible while the replacement session awaits history replay', async ({
+test('persists Memory toggles after idle provider release and restart', async ({
   app
-}) => {
+}, testInfo) => {
+  test.setTimeout(180_000)
   let page = await app.completeOnboarding()
   page = await app.configureFakeAgent()
   await page.evaluate(async () => window.api.memory.setEnabled({ enabled: true }))
@@ -407,6 +453,19 @@ test('keeps Memory reversible while the replacement session awaits history repla
 
   await submitPromptViaUi(page, USER_MESSAGE)
   await expect(page.getByText(AGENT_REPLY, { exact: true })).toBeVisible()
+  const sessionId = await page.evaluate(async () => (await window.api.acp.getState()).sessionId)
+  expect(sessionId).toBeTruthy()
+  const mainScopeMarkers = async (text: string): Promise<boolean[]> =>
+    (await app.readFakeAgentPrompts())
+      .filter((entry) => entry.sessionId === sessionId && entry.prompt.includes(text))
+      .map(({ prompt }) => prompt.includes('<open_science_main_agent_scope>'))
+  await expect.poll(() => mainScopeMarkers(USER_MESSAGE)).toEqual([false])
+  await expect
+    .poll(() => page.evaluate(async () => (await window.api.acp.getState()).sessionIds), {
+      // The provider remains warm for 60 seconds after its last activity.
+      timeout: 90_000
+    })
+    .toEqual([])
 
   await page.getByRole('button', { name: /Agent controls:/ }).click()
   const memory = page.getByRole('menuitem', { name: 'Memory', exact: true })
@@ -418,16 +477,22 @@ test('keeps Memory reversible while the replacement session awaits history repla
     .toEqual({
       memoryEnabled: false,
       autoReviewEnabled: false,
-      pendingHistoryReplay: { kind: 'all' }
+      pendingHistoryReplay: null
     })
 
   await page.keyboard.press('Escape')
+  const followUp = 'Summarize the fixture after the provider reconnects.'
+  await submitPromptViaUi(page, followUp)
+  await expect(page.getByText(AGENT_REPLY, { exact: true })).toHaveCount(2)
+  await expect.poll(() => mainScopeMarkers(followUp)).toEqual([false])
+  await expect.poll(() => page.evaluate(() => window.api.storage.detectActive())).toEqual([])
+
   page = await app.restart()
   await page
     .getByRole('region', { name: 'Recent sessions' })
     .getByRole('button', { name: USER_MESSAGE })
     .click()
-  await expect(page.getByText(AGENT_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByText(AGENT_REPLY, { exact: true })).toHaveCount(2)
 
   await page.getByRole('button', { name: /Agent controls:/ }).click()
   const restoredMemory = page.getByRole('menuitem', { name: 'Memory', exact: true })
@@ -439,8 +504,9 @@ test('keeps Memory reversible while the replacement session awaits history repla
     .toEqual({
       memoryEnabled: true,
       autoReviewEnabled: false,
-      pendingHistoryReplay: { kind: 'all' }
+      pendingHistoryReplay: null
     })
+  await page.screenshot({ path: testInfo.outputPath('memory-restored-after-restart.png') })
 })
 
 test('resolves Agent permission requests through both Allow and Deny decisions @pr-mainline-conversation', async ({
@@ -591,74 +657,21 @@ test('previews and opens an Agent HTTPS source link in the isolated preview tab'
   await page.mouse.move(5, 5)
   await sourceLink.hover()
   const hoverTitle = hoverCard.locator('[data-source-preview-hover-title]')
-  await expect(hoverTitle).toHaveText('Fixture study')
-  await expect(hoverTitle).toHaveClass(/text-text-000/)
-  await expect(hoverCard.locator('[data-source-preview-hover-hostname]')).toHaveText(
-    'citation.example'
-  )
-  const hoverSummary = hoverCard.locator('[data-source-preview-hover-summary]')
-  const hoverActions = hoverCard.locator('[data-source-preview-hover-actions]')
+  await expect(hoverTitle).toHaveCount(0)
   const hoverUrl = hoverCard.locator('[data-source-preview-hover-url]')
-  await expect(hoverUrl).toHaveText('https://citation.example/paper')
-  await expect(hoverUrl).toHaveClass(/text-text-000/)
-  const externalButton = hoverCard.locator('[data-source-preview-hover-external]')
-  await expect(externalButton).toHaveAttribute('aria-label', 'Open source in browser')
-  await expect(hoverSummary).toContainText('Fixture study')
-  await expect(hoverActions.locator('[data-source-preview-hover-url]')).toBeVisible()
-  await expect(hoverActions.locator('[data-source-preview-hover-external]')).toBeVisible()
-  const hoverLayout = await hoverCard.evaluate((card) => {
-    const summary = card.querySelector<HTMLElement>('[data-source-preview-hover-summary]')
-    const actions = card.querySelector<HTMLElement>('[data-source-preview-hover-actions]')
-    const title = card.querySelector<HTMLElement>('[data-source-preview-hover-title]')
-    const hostname = card.querySelector<HTMLElement>('[data-source-preview-hover-hostname]')
-    const url = card.querySelector<HTMLElement>('[data-source-preview-hover-url]')
-    const external = card.querySelector<HTMLElement>('[data-source-preview-hover-external]')
-    const iconColumn = card.querySelector<HTMLElement>('[data-source-preview-hover-icon-column]')
-    const contentColumn = card.querySelector<HTMLElement>(
-      '[data-source-preview-hover-content-column]'
-    )
-    if (
-      !summary ||
-      !actions ||
-      !title ||
-      !hostname ||
-      !url ||
-      !external ||
-      !iconColumn ||
-      !contentColumn
-    ) {
-      throw new Error('Source hover layout is incomplete')
-    }
-    const cardRect = card.getBoundingClientRect()
-    const titleRect = title.getBoundingClientRect()
-    const hostnameRect = hostname.getBoundingClientRect()
-    const actionsRect = actions.getBoundingClientRect()
-    const urlRect = url.getBoundingClientRect()
-    const externalRect = external.getBoundingClientRect()
-    const iconColumnRect = iconColumn.getBoundingClientRect()
-    const contentColumnRect = contentColumn.getBoundingClientRect()
-    const contentStarts = [titleRect.left, hostnameRect.left, urlRect.left]
-    return {
-      width: cardRect.width,
-      titleColor: getComputedStyle(title).color,
-      descriptionColor: getComputedStyle(hostname).color,
-      actionGap: actionsRect.top - hostnameRect.bottom,
-      contentStartDelta: Math.max(...contentStarts) - Math.min(...contentStarts),
-      iconColumnPrecedesContent: iconColumnRect.right <= contentColumnRect.left,
-      iconColumnHeightDelta: Math.abs(iconColumnRect.height - contentColumnRect.height),
-      actionCenterDelta: Math.abs(
-        urlRect.top + urlRect.height / 2 - (externalRect.top + externalRect.height / 2)
-      )
-    }
+  await expect(hoverUrl).toHaveText('citation.example')
+  await expect(hoverUrl).toHaveAttribute('href', 'https://citation.example/paper')
+  const externalButton = hoverCard.getByRole('button', { name: 'Open source in browser' })
+  await expect(externalButton).toBeVisible()
+  const linkColor = await hoverCard.evaluate((card) => {
+    const swatch = document.createElement('span')
+    swatch.style.color = 'var(--primary)'
+    card.append(swatch)
+    const color = getComputedStyle(swatch).color
+    swatch.remove()
+    return color
   })
-  expect(hoverLayout.width).toBeLessThan(320)
-  expect(hoverLayout.titleColor).not.toBe(hoverLayout.descriptionColor)
-  expect(hoverLayout.actionGap).toBeGreaterThanOrEqual(8)
-  expect(hoverLayout.contentStartDelta).toBeLessThanOrEqual(1)
-  expect(hoverLayout.iconColumnPrecedesContent).toBe(true)
-  expect(hoverLayout.iconColumnHeightDelta).toBeLessThanOrEqual(1)
-  expect(hoverLayout.actionCenterDelta).toBeLessThanOrEqual(1)
-  await expect(hoverCard.locator('[data-session-link-favicon-skeleton]')).toHaveCount(0)
+  await expect(sourceLink).toHaveCSS('color', linkColor)
   expect(sourceDocumentRequestCount).toBe(0)
   await expect(page.locator('[data-source-preview-frame]')).toHaveCount(0)
   const hoverAccessibility = (await hoverCard.evaluate(async (element) => {
@@ -1098,7 +1111,7 @@ test('shows the Electron failure reason when a source request fails', async ({ a
 
   const sourceError = page.locator('[data-source-preview-error]')
   await expect(sourceError).toContainText('Could not load this source')
-  await expect(sourceError).toContainText('The source could not be reached.')
+  await expect(sourceError).toContainText('The site refused the connection.')
   await expect(sourceError).toContainText('ERR_CONNECTION_REFUSED (-102)')
   await expect(page.locator('[data-source-preview-skeleton]')).toHaveCount(0)
   await expect(page.locator('[data-source-preview-progress]')).toHaveCount(0)
@@ -1135,7 +1148,9 @@ test('shows the Electron failure reason when a source request fails', async ({ a
     })
   )
   await sourceError.getByRole('button', { name: 'Try again' }).click()
-  await expect(sourceError).toContainText('This source does not allow embedded previews.')
+  await expect(sourceError).toContainText(
+    'The link leads to an address that cannot be opened in the sidebar.'
+  )
   await expect(page.locator('[data-source-preview-skeleton]')).toHaveCount(0)
   await expect(page.locator('[data-source-preview-progress]')).toHaveCount(0)
 })
@@ -1208,6 +1223,9 @@ test('archives a completed session from its mobile sidebar actions', async ({ ap
     if (attempt < 2) await advanceRevision()
     await archive.click()
     if (attempt < 2) {
+      const error = page.getByTestId('composer-notice-slot')
+      await expect(error.locator('pre')).toContainText('Session revision conflict:')
+      if (!(await error.locator('pre').isVisible())) await error.locator('summary').click()
       await expect(conflict).toBeVisible()
       await expect(undo).toBeHidden()
     } else {
@@ -1339,7 +1357,7 @@ test.describe('New conversation transition', () => {
   }, testInfo) => {
     await app.completeOnboarding()
     const page = await app.configureFakeAgent()
-    await page.setViewportSize({ width: 1270, height: 925 })
+    await app.setMainWindowSize(1270, 925)
     await createProject(page)
     const capture = async (name: string): Promise<void> => {
       await page.evaluate(() => window.api.locale.setPreference({ preference: 'zh-Hans' }))
@@ -1451,4 +1469,281 @@ test.describe('New conversation transition', () => {
     await sidebarRows.evaluate(({ observer }) => observer.disconnect())
     await capture('06-sidebar-after-new-session.png')
   })
+})
+
+test.describe('Notebook memory recheck', () => {
+  test.skip(
+    process.platform !== 'win32' || Boolean(process.env.OPEN_SCIENCE_E2E_EXECUTABLE),
+    'Uses the isolated Windows source-build memory sampler'
+  )
+
+  for (const entrance of ['notice', 'compute'] as const) {
+    test(`checks and continues a Notebook memory refusal from ${entrance}`, async ({ app }) => {
+      await app.completeOnboarding()
+      const page = await app.configureFakeAgent()
+      await createProjectViaUi(page, 'Notebook memory recheck')
+      const compute = page.getByRole('button', { name: 'Compute', exact: true })
+      if (entrance === 'notice') await compute.click()
+      await app.setNotebookMemorySample('pressured')
+      const original = 'Verify a Notebook memory refusal.'
+      await submitPromptViaUi(page, original)
+
+      const notice = page.getByTestId('notebook-memory-notice')
+      await expect(notice).toBeVisible()
+      await expect(
+        page.getByText('The original Notebook request was refused.', { exact: true })
+      ).toBeVisible()
+      const readSession = (): Promise<PersistedChatSession> =>
+        page.evaluate(async () => (await window.api.sessions.loadAll()).sessions[0])
+      await expect.poll(async () => (await readSession()).activeRun).toBeUndefined()
+      const session = await readSession()
+      const readRuns = (): Promise<NotebookRunRecord[]> =>
+        app.readNotebookFixtureRuns(session.projectId, session.id)
+      const runsBefore = await readRuns()
+      expect(runsBefore).toEqual([])
+
+      const decision = page.getByRole('region', {
+        name: 'Waiting for your decision',
+        includeHidden: true
+      })
+      const actionName = 'Check and continue'
+      const continuationPrompts = async (): ReturnType<typeof app.readFakeAgentPrompts> =>
+        (await app.readFakeAgentPrompts()).filter(({ prompt }) =>
+          prompt.includes('Continue the blocked Notebook work. Keep completed results')
+        )
+      const entranceSurface = entrance === 'notice' ? notice : decision
+      if (entrance === 'compute') {
+        await notice.getByRole('button', { name: 'Manage resources', exact: true }).click()
+        await expect(notice).toBeHidden()
+        await expect(page.getByText('No running Notebooks', { exact: true })).toBeVisible()
+        expect(await continuationPrompts()).toEqual([])
+      }
+      const action = entranceSurface.getByRole('button', { name: actionName, exact: true })
+      await expect(action).toBeEnabled()
+      if (entrance === 'notice') {
+        await expect(
+          decision.getByRole('button', {
+            name: actionName,
+            exact: true,
+            includeHidden: true
+          })
+        ).toBeEnabled()
+      }
+
+      await app.setNotebookMemorySample(
+        entrance === 'notice' ? 'pressured' : 'unavailable',
+        entrance === 'notice' ? 1200 : 3000
+      )
+      await action.click()
+      await expect(
+        entranceSurface.getByRole('button', { name: 'Checking…', exact: true })
+      ).toBeDisabled()
+      if (entrance === 'notice') {
+        await expect(notice.getByRole('button', { name: 'Later', exact: true })).toBeDisabled()
+        await expect(
+          notice.getByRole('button', { name: 'Manage resources', exact: true })
+        ).toBeDisabled()
+        await expect(
+          decision.getByRole('button', {
+            name: 'Checking…',
+            exact: true,
+            includeHidden: true
+          })
+        ).toBeDisabled()
+        await page.keyboard.press('Escape')
+        await expect(notice).toBeVisible()
+      }
+      const failure =
+        entrance === 'notice'
+          ? 'Memory is still too low. This Notebook did not run.'
+          : 'Could not confirm memory status. This Notebook did not run.'
+      await expect(entranceSurface.getByRole('alert')).toContainText(failure)
+      await expect(action).toBeEnabled()
+      if (entrance === 'compute') await expect(notice).toBeHidden()
+      expect(await continuationPrompts()).toEqual([])
+      expect(await readRuns()).toEqual(runsBefore)
+
+      await app.setNotebookMemorySample('healthy')
+      await action.click()
+      await expect(
+        entranceSurface.getByRole('button', { name: /^(Check and continue|Checking…)$/ })
+      ).toHaveCount(0)
+      await expect(notice).toBeHidden()
+      const turnReply = page.getByText('The Notebook continuation reached the original session.', {
+        exact: true
+      })
+      await expect(turnReply).not.toBeVisible()
+      const originalTurn = (await app.readFakeAgentPrompts()).find(({ prompt }) =>
+        prompt.includes(original)
+      )
+      expect(originalTurn).toBeDefined()
+      await expect.poll(continuationPrompts).toEqual([
+        expect.objectContaining({
+          sessionId: originalTurn!.sessionId
+        })
+      ])
+      await expect(turnReply).toBeVisible()
+      expect(await readRuns()).toEqual(runsBefore)
+      await expect(
+        page.getByText('The original Notebook request was refused.', { exact: true })
+      ).toBeVisible()
+    })
+  }
+})
+
+test.describe('Notebook memory continuation outcome', () => {
+  test.skip(
+    process.platform !== 'win32' || Boolean(process.env.OPEN_SCIENCE_E2E_EXECUTABLE),
+    'Uses the isolated Windows source-build memory sampler'
+  )
+
+  for (const [entrance, outcome] of [
+    ['notice', 'execute'],
+    ['notice', 'reply'],
+    ['compute', 'execute'],
+    ['compute', 'reply'],
+    ['compute', 'pressured']
+  ] as const) {
+    test(`reports ${outcome} for the admitted continuation from ${entrance}`, async ({ app }) => {
+      test.setTimeout(180_000)
+      await app.completeOnboarding()
+      const page = await app.configureFakeAgent()
+      await createProjectViaUi(page, 'Notebook memory continuation outcome')
+      const readSession = (): Promise<PersistedChatSession> =>
+        page.evaluate(async () => (await window.api.sessions.loadAll()).sessions[0])
+      if (outcome === 'reply') {
+        await app.setNotebookMemorySample('healthy')
+        await submitPromptViaUi(page, 'Verify Notebook history before a memory continuation.')
+        await expect(
+          page.getByText('The historical Notebook cell ran.', { exact: true })
+        ).toBeVisible()
+        await expect.poll(async () => (await readSession()).activeRun).toBeUndefined()
+      }
+
+      const directory = await app.createTestDirectory('notebook-continuation')
+      const gate = {
+        outcome,
+        proceed: join(directory, 'proceed'),
+        finish: join(directory, 'finish')
+      }
+      const original = 'Verify a Notebook memory refusal.'
+      await app.setNotebookMemorySample('pressured')
+      await submitPromptViaUi(page, `${original} Continuation fixture: ${JSON.stringify(gate)}`)
+      const dialog = page.getByTestId('notebook-memory-notice')
+      await expect(dialog).toBeVisible()
+      await expect(
+        page.getByText('The original Notebook request was refused.', { exact: true })
+      ).toBeVisible()
+      await expect.poll(async () => (await readSession()).activeRun).toBeUndefined()
+      const before = await readSession()
+      const readRuns = (): Promise<NotebookRunRecord[]> =>
+        app.readNotebookFixtureRuns(before.projectId, before.id)
+      const priorRuns = await readRuns()
+      if (outcome === 'reply') {
+        expect(priorRuns).toEqual([
+          expect.objectContaining({
+            status: 'completed',
+            executionStarted: true,
+            script: 'return { marker: "memory-continuation-history" }'
+          })
+        ])
+      } else expect(priorRuns).toEqual([])
+
+      const decision = page.getByRole('region', { name: 'Waiting for your decision' })
+      if (entrance === 'compute')
+        await dialog.getByRole('button', { name: 'Manage resources' }).click()
+      const surface = entrance === 'notice' ? dialog : decision
+      await app.setNotebookMemorySample('healthy')
+      await surface.getByRole('button', { name: 'Check and continue', exact: true }).click()
+      await expect(
+        surface.getByRole('button', { name: /^(Check and continue|Checking…)$/ })
+      ).toHaveCount(0)
+      await expect(dialog).toBeHidden()
+      const continuing = page.getByRole('status').filter({ hasText: 'Continuing Notebook work…' })
+      const started = page.getByText('Notebook execution started', { exact: true })
+      const notExecuted = page.getByText('Memory check passed. Notebook did not run this turn.', {
+        exact: true
+      })
+      await expect(continuing).toBeVisible()
+      await expect(started).toHaveCount(0)
+      await expect(notExecuted).toHaveCount(0)
+      expect(await readRuns()).toEqual(priorRuns)
+
+      const readAdmission = async (): Promise<
+        NonNullable<PersistedChatSession['runtimeSessionAdmissions']>[number] | undefined
+      > =>
+        (await readSession()).runtimeSessionAdmissions?.find(
+          ({ executionId }) =>
+            !before.runtimeSessionAdmissions?.some((entry) => entry.executionId === executionId)
+        )
+      await expect.poll(readAdmission).toBeDefined()
+      const admission = (await readAdmission())!
+      expect(admission.promptMessageId).not.toBe(
+        before.messages.findLast(({ role }) => role === 'user')?.id
+      )
+      const originalProviderTurn = (await app.readFakeAgentPrompts()).find(({ prompt }) =>
+        prompt.includes(original)
+      )!
+      const continuationPrompts = async (): Promise<string[]> =>
+        (await app.readFakeAgentPrompts())
+          .filter(({ prompt }) =>
+            prompt.includes('Continue the blocked Notebook work. Keep completed results')
+          )
+          .map(({ sessionId }) => sessionId)
+      await expect.poll(continuationPrompts).toEqual([originalProviderTurn.sessionId])
+
+      if (outcome === 'pressured') await app.setNotebookMemorySample('pressured')
+      await writeFile(gate.proceed, '')
+      if (outcome === 'execute') {
+        await expect(started).toBeVisible({ timeout: 90_000 })
+        expect(await readRuns()).toEqual([
+          expect.objectContaining({
+            promptMessageId: admission.promptMessageId,
+            messageBranchId: admission.messageBranchId,
+            source: 'agent',
+            status: 'completed',
+            kernelDispatched: true,
+            executionStarted: true,
+            script: 'return { marker: "memory-continuation-new-cell" }'
+          })
+        ])
+        expect((await readSession()).activeRun?.promptMessageId).toBe(admission.promptMessageId)
+        await writeFile(gate.finish, '')
+      } else {
+        if (outcome === 'pressured') {
+          await expect(
+            dialog.getByText('System memory is under pressure', { exact: true })
+          ).toBeVisible()
+          await expect(
+            page.getByText('Memory pressure prevented the continuation cell from running.', {
+              exact: true
+            })
+          ).toBeVisible()
+          await dialog.getByRole('button', { name: 'Later', exact: true }).click()
+        } else {
+          await expect(
+            page.getByText('Notebook status checked. Which dataset should I use?', { exact: true })
+          ).toBeVisible()
+        }
+        await expect(notExecuted).toBeVisible()
+        await expect(started).toHaveCount(0)
+        expect(await readRuns()).toEqual(priorRuns)
+      }
+      await expect(continuing).toHaveCount(0)
+      await expect
+        .poll(async () => {
+          const settled = await readSession()
+          return settled.messages.find(({ id }) => id === admission.promptMessageId)?.turnOutcome
+            ?.kind
+        })
+        .toBe('completed')
+      expect(await continuationPrompts()).toEqual([originalProviderTurn.sessionId])
+      if (outcome === 'reply') {
+        await submitPromptViaUi(page, 'Verify interaction follow-up.')
+        await expect(
+          page.getByText('Interaction follow-up completed.', { exact: false })
+        ).toBeVisible()
+      }
+    })
+  }
 })

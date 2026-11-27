@@ -1,6 +1,9 @@
 import { expect } from '@playwright/test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { createHash } from 'node:crypto'
 import { stat, writeFile, readFile, readdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { test } from './fixtures/electron-app'
 import { findBrowserImportPort } from '../src/main/session-package/test-helpers/browser-import-port'
 import { createProjectViaUi } from './fixtures/project'
@@ -76,6 +79,7 @@ test('preserves transfer outcomes while showing pending temporary cleanup', asyn
     await app.emitSessionPackageProgress({ ...operation, cleanupPending: false })
     await expect(dialog.getByRole('button', { name: 'Retry cleanup', exact: true })).toHaveCount(0)
     await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(dialog).toHaveCount(0)
   }
 })
 
@@ -188,6 +192,108 @@ test('shows redacted sensitive-content evidence after a failed export', async ({
   })
 })
 
+test('reviews a pending MCP export in Desktop and publishes the exact candidate', async ({
+  app
+}, testInfo) => {
+  const page = await app.completeOnboarding()
+  await createProjectViaUi(page, 'Sensitive export fixture')
+  const projectId = await page.evaluate(
+    async () =>
+      (await window.api.projects.list()).find(
+        (project) => project.name === 'Sensitive export fixture'
+      )!.id
+  )
+  const sessionId = 'mcp-sensitive-export'
+  const workspace = await app.restartWithSessionFixture({
+    id: sessionId,
+    projectId,
+    title: 'Sensitive export fixture',
+    cwd: '',
+    status: 'idle',
+    messages: [
+      {
+        id: 'fixture-message',
+        role: 'user',
+        content: 'Authorization: Bearer synthetic-private-value',
+        status: 'complete',
+        eventIds: [],
+        createdAt: 1,
+        updatedAt: 1
+      }
+    ],
+    createdAt: 1,
+    updatedAt: 2
+  })
+  const nativeDialogs = await app.observeSensitiveExportDialog()
+  const destinationPath = testInfo.outputPath('reviewed.science')
+  // The fixture puts the profile beside its native-save destination.
+  const profile = join(dirname(await app.configureSessionPackageDialogs()), 'storage')
+  const client = new Client({ name: 'sensitive-export-e2e', version: '1' })
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        resolve('packages/open-science/cli.mjs'),
+        'mcp',
+        '--group',
+        'core',
+        '--profile',
+        profile
+      ],
+      stderr: 'pipe'
+    })
+  )
+  try {
+    const attempt = await client.callTool({
+      name: 'export_session',
+      arguments: { projectId, sessionId, destinationPath }
+    })
+    const { error } = attempt.structuredContent as { error: { operationId: string } }
+    expect(attempt.isError).toBe(true)
+    expect(error).toMatchObject({
+      code: 'package_sensitive_content',
+      completionStatus: 'pending',
+      requiresUser: true
+    })
+    await expect(stat(destinationPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    const operation = workspace.getByRole('dialog', { name: 'Export Session package', exact: true })
+    await expect(operation.getByText(destinationPath, { exact: true })).toBeVisible()
+    await operation.getByText('Sensitive-content evidence', { exact: true }).click()
+    await expect(operation.locator('pre')).toContainText('[redacted]')
+    await expect(operation.locator('pre')).not.toContainText('synthetic-private-value')
+    const publish = operation.getByRole('button', { name: 'Export anyway', exact: true })
+    await expect(publish).toBeDisabled()
+    await operation.getByRole('checkbox').check()
+    await publish.click()
+    await expect
+      .poll(async () => {
+        const response = await client.callTool({
+          name: 'get_package_operation',
+          arguments: { operationId: error.operationId }
+        })
+        return (response.structuredContent as { result?: unknown } | undefined)?.result
+      })
+      .toMatchObject({
+        operationId: error.operationId,
+        completionStatus: 'completed',
+        delivery: { status: 'verified', file: { path: destinationPath } }
+      })
+    const sha256 = createHash('sha256')
+      .update(await readFile(destinationPath))
+      .digest('hex')
+    expect(await nativeDialogs.jsonValue()).toEqual([
+      expect.objectContaining({
+        cancelId: 0,
+        defaultId: 0,
+        detail: expect.stringContaining(sha256)
+      })
+    ])
+  } finally {
+    await client.close()
+    await nativeDialogs.dispose()
+  }
+})
+
 test('presents waiting, measurable work and cleanup through native progress events', async ({
   app
 }, testInfo) => {
@@ -290,7 +396,7 @@ test('shows a recoverable disk-capacity error before copying an import', async (
   await operation.getByRole('button', { name: 'Close', exact: true }).click()
 })
 
-test('exports a Session package and opens its research workspace and read-only source with replay', async ({
+test('exports a Session package and opens the imported Session with replay', async ({
   app
 }, testInfo) => {
   // This journey validates the archive several times and performs two persistence restarts.
@@ -435,11 +541,8 @@ test('exports a Session package and opens its research workspace and read-only s
     contentType: 'application/gzip'
   })
   await page.getByRole('button', { name: 'All projects', exact: true }).click()
-  const homeHeader = page.getByRole('main').locator('header')
-  await expect(homeHeader.getByRole('button', { name: 'New project', exact: true })).toBeVisible()
-  // Local package import belongs to the project menu; gallery examples have their own Import action.
-  await expect(homeHeader.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0)
-  await expect(homeHeader.getByRole('button', { name: 'More actions', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Projects', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'More actions', exact: true })).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('session-package-home.png') })
   await page
     .getByRole('region', { name: 'Projects', exact: true })
@@ -457,8 +560,7 @@ test('exports a Session package and opens its research workspace and read-only s
   await importing.getByRole('button', { name: 'Hide progress' }).click()
   await expect(importing).not.toBeVisible()
   const backgroundImport = page.getByRole('group', { name: 'Package progress', exact: true })
-  await expect(backgroundImport).toBeVisible()
-  await expect(backgroundImport.getByRole('status')).toHaveText('Waiting for import confirmation…')
+  await expect(backgroundImport.getByText('Waiting for import confirmation…')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('session-package-import-background.png') })
   await backgroundImport.getByRole('button', { name: 'View progress' }).click()
   await importing.getByRole('button', { name: 'Import', exact: true }).click()
@@ -475,17 +577,15 @@ test('exports a Session package and opens its research workspace and read-only s
     page.getByTestId('replay-panel').getByRole('button', { name: 'Play replay', exact: true })
   ).toBeVisible()
   const replay = page.getByTestId('replay-panel')
-  await expect(page.getByTestId('research-workspace-header')).toContainText(prompt)
-  await expect(page.getByTestId('research-workspace-header')).toContainText(
-    'Original record · Read-only'
+  const imported = page.getByRole('region', { name: 'Imported research history', exact: true })
+  await expect(imported).toBeVisible()
+  await expect(imported.getByText(/^Imported on /)).toHaveCount(0)
+  await expect(imported.getByText('Package source', { exact: true })).toHaveCount(0)
+  const origins = await page.evaluate(async () =>
+    (await window.api.sessions.loadAll()).sessions
+      .filter((session) => session.packageOrigin)
+      .map((session) => session.packageOrigin)
   )
-  await expect(page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeEditable()
-  await expect(page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeEmpty()
-  await expect(page.getByTestId('session-discussion-draft')).toContainText(prompt)
-  const importedSessions = await page.evaluate(async () =>
-    (await window.api.sessions.loadAll()).sessions.filter((session) => session.packageOrigin)
-  )
-  const origins = importedSessions.map((session) => session.packageOrigin)
   expect(origins).toEqual([
     expect.objectContaining({
       excludedFiles: expect.arrayContaining([
@@ -493,30 +593,9 @@ test('exports a Session package and opens its research workspace and read-only s
       ])
     })
   ])
-  const source = importedSessions[0]
-  const sessionRow = page.locator(`[data-research-id="${source.id}"]`)
-  const sessionMenu = sessionRow.getByRole('button', {
-    name: `Open actions for ${prompt}`,
-    exact: true
-  })
-  // The research root shows immutable original messages and a separate question composer.
-  // Opening the original record again must preserve the source and its pending question.
-  await expect(
-    sessionRow.getByRole('img', { name: 'Read-only', exact: true, includeHidden: true })
-  ).toHaveCount(0)
-  await sessionMenu.click()
-  await page.getByRole('menuitem', { name: 'View original record', exact: true }).click()
-  const imported = page.getByTestId('research-question-context')
-  await expect(imported).toBeVisible()
-  await expect(page.getByTestId('research-workspace-header')).toContainText(
-    'Original record · Read-only'
-  )
-  await imported.getByText('Package source', { exact: true }).click()
-  await expect(imported.getByText(/^Imported on /)).toBeVisible()
-  await expect(imported.getByText(origins[0]!.sourceProjectId, { exact: true })).toBeVisible()
-  await expect(imported.getByText(origins[0]!.sourceSessionId, { exact: true })).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('session-package-source.png') })
-  await expect(imported.getByText('Not included in this package', { exact: true })).toBeVisible()
+  await expect(imported.getByText(origins[0]!.sourceProjectId, { exact: true })).toHaveCount(0)
+  await expect(imported.getByText(origins[0]!.sourceSessionId, { exact: true })).toHaveCount(0)
+  await imported.getByText('Not included in this package', { exact: true }).click()
   await expect(imported.getByText('raw-results.csv', { exact: true })).toBeVisible()
   await replay.getByRole('slider', { name: 'Replay progress', exact: true }).focus()
   await page.keyboard.press('End')
@@ -525,33 +604,42 @@ test('exports a Session package and opens its research workspace and read-only s
       .getByRole('region', { name: 'Conversation', exact: true })
       .getByText(`Deterministic reply: ${prompt}`, { exact: true })
   ).toBeVisible()
-  await expect(page.getByRole('textbox', { name: 'Ask anything' })).toBeEditable()
-  expect(
-    await page.evaluate(
-      async (sessionId) =>
-        (await window.api.sessions.loadAll()).sessions.find((session) => session.id === sessionId),
-      source.id
-    )
-  ).toEqual(source)
+  await expect(page.getByRole('textbox', { name: 'Ask anything' })).toHaveCount(0)
+  const sessionRow = page
+    .getByRole('navigation', { name: 'Sessions', includeHidden: true })
+    .locator('[data-session-id]')
+    .filter({ hasText: prompt })
+    .filter({ has: page.getByRole('img', { name: 'Read-only', exact: true, includeHidden: true }) })
+  const readOnlyBadge = sessionRow.getByRole('img', {
+    name: 'Read-only',
+    exact: true,
+    includeHidden: true
+  })
+  const sessionMenu = sessionRow.getByRole('button', { name: `Open actions for ${prompt}` })
   await imported.hover()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '1')
   await page
     .getByRole('navigation', { name: 'Sessions' })
     .screenshot({ path: testInfo.outputPath('session-package-sidebar.png') })
   await sessionRow.hover()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '0')
   await expect(sessionMenu).toHaveCSS('opacity', '1')
   await page
     .getByRole('navigation', { name: 'Sessions' })
     .screenshot({ path: testInfo.outputPath('session-package-sidebar-hover.png') })
   await sessionMenu.click()
   await expect(page.getByRole('menu', { name: `Open actions for ${prompt}` })).toBeVisible()
-  await expect(
-    page.getByRole('menuitem', { name: 'View original record', exact: true })
-  ).toBeVisible()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '0')
   await page.keyboard.press('Escape')
-  await imported.getByText('Package source', { exact: true }).click()
-  await sessionMenu.focus()
+  await imported.getByText('Not included in this package', { exact: true }).click()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '1')
+  await sessionRow.locator('[data-slot="session-open-button"]').focus()
+  await page.keyboard.press('Tab')
+  await expect(sessionMenu).toBeFocused()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '0')
   await expect(sessionMenu).toHaveCSS('opacity', '1')
-  await imported.getByText('Package source', { exact: true }).click()
+  await imported.getByText('Not included in this package', { exact: true }).click()
+  await expect(readOnlyBadge).toHaveCSS('opacity', '1')
   await page.screenshot({ path: testInfo.outputPath('session-package-imported.png') })
   await page.getByRole('button', { name: 'New', exact: true }).click()
   await submitPromptViaUi(page, 'Continue in an ordinary Session.')
@@ -576,22 +664,15 @@ test('exports a Session package and opens its research workspace and read-only s
     .first()
     .click()
   await app.page
-    .locator(`[data-research-id="${source.id}"]`)
-    .locator('[data-slot="session-open-button"]')
-    .first()
+    .getByRole('navigation', { name: 'Sessions' })
+    .locator('[data-session-id]')
+    .filter({
+      has: app.page.getByRole('img', { name: 'Read-only', exact: true, includeHidden: true })
+    })
+    .getByRole('button', { name: new RegExp(`Session status:.*${prompt}`) })
     .click()
-  await expect(app.page.getByTestId('research-workspace-header')).toContainText(prompt)
-  await expect(app.page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeEditable()
-  await expect(app.page.getByTestId('replay-panel')).toBeVisible()
   await app.page
-    .locator(`[data-research-id="${source.id}"]`)
-    .getByRole('button', { name: `Open actions for ${prompt}`, exact: true })
-    .click()
-  await app.page.getByRole('menuitem', { name: 'View original record', exact: true }).click()
-  await expect(app.page.getByTestId('research-question-context')).toBeVisible()
-  await expect(app.page.getByRole('textbox', { name: 'Ask anything', exact: true })).toBeEditable()
-  await app.page
-    .getByTestId('research-workspace-header')
+    .getByRole('region', { name: 'Imported research history', exact: true })
     .getByRole('button', { name: 'View replay', exact: true })
     .click()
   await expect(app.page.getByTestId('replay-panel')).toBeVisible()
@@ -664,6 +745,7 @@ test('receives a package from cold launch arguments and a subsequent file-open e
   await expect(dialog.getByText('Could not complete', { exact: false })).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('file-open-cold.png') })
   await dialog.getByRole('button', { name: 'Hide progress' }).click()
+  await expect(dialog).toHaveCount(0)
   await app.emitPackageFileOpen(archive)
   await expect(dialog).toBeVisible()
   await expect(dialog.getByText(/^Waiting packages/)).toHaveCount(0)
@@ -671,16 +753,30 @@ test('receives a package from cold launch arguments and a subsequent file-open e
   await expect(dialog.getByText('Package operation cancelled', { exact: true })).toBeVisible()
 })
 
+// Start discovery on an isolated port on the first launch and retain it across restarts.
+const importTest = test.extend<{ discoveryPort: number }>({
+  discoveryPort: [
+    // Playwright requires a destructured fixture argument.
+    // eslint-disable-next-line no-empty-pattern
+    async ({}, providePort) => {
+      const port = await findBrowserImportPort()
+      const previous = process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT
+      process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT = String(port)
+      try {
+        await providePort(port)
+      } finally {
+        if (previous === undefined) delete process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT
+        else process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT = previous
+      }
+    },
+    { auto: true }
+  ]
+})
+
 for (const launch of ['cold', 'warm'] as const) {
-  test(`imports a browser-held package over real browser HTTP after ${launch} protocol delivery`, async ({
-    app,
-    browser
-  }, testInfo) => {
+  const title = `imports a browser-held package over real browser HTTP after ${launch} protocol delivery`
+  importTest(title, async ({ app, browser, discoveryPort }, testInfo) => {
     await app.completeOnboarding()
-    const discoveryPort = await findBrowserImportPort()
-    const previousDiscoveryPort = process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT
-    process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT = String(discoveryPort)
-    await app.restart()
     const inspection = await app.createTestDirectory('browser-import-inspection')
     const storage = join(dirname(inspection), 'storage')
     const context = await browser.newContext()
@@ -693,7 +789,9 @@ for (const launch of ['cold', 'warm'] as const) {
     website.on('request', (request) => network.push(request.url()))
     // HTTPS public-origin page, without disabling CORS or browser web security. OS protocol
     // dispatch is delivered through Electron's real argv/open-url boundaries in this source test.
-    await context.grantPermissions(['local-network-access'], { origin: 'https://research.example' })
+    await context.grantPermissions(['local-network-access'], {
+      origin: 'https://research.example'
+    })
     await website.route('https://research.example/**', async (route) => {
       const path = new URL(route.request().url()).pathname
       if (path === '/browser-import.mjs')
@@ -764,10 +862,9 @@ for (const launch of ['cold', 'warm'] as const) {
         )
         .toEqual([])
       await dialog.getByRole('button', { name: 'Open imported Session', exact: true }).click()
-      await expect(page.getByTestId('research-workspace-header')).toContainText('Legacy research')
-      await expect(page.getByTestId('research-workspace-header')).toContainText(
-        'Original record · Read-only'
-      )
+      await expect(
+        page.getByRole('region', { name: 'Imported research history', exact: true })
+      ).toBeVisible()
       await expect(page.getByTestId('replay-panel')).toBeVisible()
       await page.getByRole('button', { name: 'All projects', exact: true }).click()
       await expect(page.getByRole('region', { name: 'Projects', exact: true })).toBeVisible()
@@ -806,9 +903,6 @@ for (const launch of ['cold', 'warm'] as const) {
         ).toBeVisible()
       }
     } finally {
-      if (previousDiscoveryPort === undefined)
-        delete process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT
-      else process.env.OPEN_SCIENCE_BROWSER_IMPORT_DISCOVERY_PORT = previousDiscoveryPort
       await context.close()
     }
   })

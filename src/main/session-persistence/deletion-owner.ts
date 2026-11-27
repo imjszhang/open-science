@@ -137,6 +137,9 @@ type ComputeJobDeletionParticipant = {
 
 type SessionWorkspaceOwnership = {
   reconcileProvisional(sessions: readonly PersistedChatSession[]): Promise<void>
+  planProvisional?(
+    sessions: readonly Pick<PersistedChatSession, 'id' | 'projectId' | 'cwd' | 'updatedAt'>[]
+  ): Promise<Array<() => Promise<(() => Promise<void>) | undefined>>>
   markProjectRetained(projectId: string): Promise<readonly string[]>
   restoreProjectActive(projectId: string, directories: readonly string[]): Promise<void>
   markRetained(
@@ -154,10 +157,11 @@ type SessionPersistenceDeletionOwnerOptions = {
   computeJobs?: ComputeJobDeletionParticipant
   workspaceOwnership?: SessionWorkspaceOwnership
   preparePackageDeletion?: (session: PersistedChatSession) => Promise<void>
+  webEvidence?: { releaseSession(projectId: string, sessionId: string): Promise<void> }
   log: Logger
   assertArchiveMutable(projectId: string, sessionId: string): void
   notifyFilesChanged(event: ProjectFilesChangedEvent): void
-  notifySessionsDeleted(sessionIds: string[]): Promise<void>
+  notifyDiscussionDetached(session: PersistedChatSession): void
 }
 
 const ARCHIVE_BLOCKING_SESSION_STATUSES = new Set<PersistedSessionStatus>([
@@ -185,10 +189,11 @@ class SessionPersistenceDeletionOwner {
   private readonly computeJobs: ComputeJobDeletionParticipant | undefined
   private readonly workspaceOwnership: SessionWorkspaceOwnership | undefined
   private readonly preparePackageDeletion: SessionPersistenceDeletionOwnerOptions['preparePackageDeletion']
+  private readonly webEvidence: SessionPersistenceDeletionOwnerOptions['webEvidence']
   private readonly log: Logger
   private readonly assertArchiveMutable: (projectId: string, sessionId: string) => void
   private readonly notifyFilesChanged: (event: ProjectFilesChangedEvent) => void
-  private readonly notifySessionsDeleted: (sessionIds: string[]) => Promise<void>
+  private readonly notifyDiscussionDetached: (session: PersistedChatSession) => void
 
   constructor(options: SessionPersistenceDeletionOwnerOptions) {
     this.repository = options.repository
@@ -199,10 +204,11 @@ class SessionPersistenceDeletionOwner {
     this.computeJobs = options.computeJobs
     this.workspaceOwnership = options.workspaceOwnership
     this.preparePackageDeletion = options.preparePackageDeletion
+    this.webEvidence = options.webEvidence
     this.log = options.log
     this.assertArchiveMutable = options.assertArchiveMutable
     this.notifyFilesChanged = options.notifyFilesChanged
-    this.notifySessionsDeleted = options.notifySessionsDeleted
+    this.notifyDiscussionDetached = options.notifyDiscussionDetached
   }
 
   async assertProjectArchivable(
@@ -333,6 +339,7 @@ class SessionPersistenceDeletionOwner {
       sessionIds: readonly string[],
       operation: () => Promise<Result>
     ) => Promise<Result>,
+    onDeleted: (sessionIds: string[]) => void,
     options: { requireExistingUploadAuthority?: boolean } = {}
   ): Promise<ProjectSessionDeletionResult> {
     let deletedSessionIds: string[] = []
@@ -387,7 +394,7 @@ class SessionPersistenceDeletionOwner {
                 await this.computeJobs?.commitProjectJobDeletion(projectId)
                 this.fileIndex.markReconciliationIncomplete(projectId)
                 await this.fileIndex.softDeleteProject(projectId)
-                await this.notifySessionsDeleted(deletedSessionIds)
+                onDeleted(deletedSessionIds)
                 return { status: 'orphan-retained', reason: 'missing-upload-authority' }
               }
               throw error
@@ -425,7 +432,21 @@ class SessionPersistenceDeletionOwner {
             sources: ['artifact', 'upload'],
             kind: 'reset'
           })
-          await this.notifySessionsDeleted(deletedSessionIds)
+          onDeleted(deletedSessionIds)
+          // A failed Web cleanup leaves the prepared Session tombstone available for retry.
+          if (this.webEvidence) {
+            const outcomes = await Promise.allSettled(
+              deletedSessionIds.map((id) => this.webEvidence!.releaseSession(projectId, id))
+            )
+            const failures = outcomes.filter(
+              (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected'
+            )
+            if (failures.length)
+              throw new AggregateError(
+                failures.map((failure) => failure.reason),
+                'Web evidence cleanup is incomplete.'
+              )
+          }
           return { status: 'completed' }
         } catch (error) {
           if (sessionAuthorityDeleted || !this.workspaceOwnership) throw error
@@ -592,6 +613,16 @@ class SessionPersistenceDeletionOwner {
 
     // Authority is gone. Each participant must get its completion attempt even if another fails;
     // their existing recovery paths own any unfinished work, and none may be rolled back to active.
+    if (this.webEvidence) {
+      failurePhase = 'release-web-evidence'
+      operation.phase(failurePhase)
+      try {
+        await this.webEvidence.releaseSession(projectId, sessionId)
+      } catch (error) {
+        operation.fail(error, { failurePhase })
+        cleanupErrors.push(error)
+      }
+    }
     if (this.computeJobs) {
       failurePhase = 'commit-compute-cleanup'
       operation.phase(failurePhase)
@@ -625,7 +656,8 @@ class SessionPersistenceDeletionOwner {
   async reconcileSessionDeletion(
     projectId: string,
     sessionId: string,
-    receiptKind: SessionDeletionReceipt['kind']
+    receiptKind: SessionDeletionReceipt['kind'],
+    onDeleted: (sessionIds: string[]) => void
   ): Promise<void> {
     // Retain the metadata identity tombstone until the global phase starts so a cross-Project reuse
     // cannot be admitted between authoritative deletion and ID-only projection cleanup.
@@ -637,6 +669,8 @@ class SessionPersistenceDeletionOwner {
         this.stateOwner.replaceMetadata(scan.result.sessions, true)
         for (const session of scan.result.sessions) {
           if (session.projectId !== projectId) continue
+          if (session.deletedDiscussionSourceId === sessionId)
+            this.notifyDiscussionDetached(session)
           const changedSources = await this.fileIndex.syncSession(session).catch(() => undefined)
           if (changedSources?.length) {
             survivorChanges.push({ sessionId: session.id, sources: changedSources })
@@ -667,19 +701,21 @@ class SessionPersistenceDeletionOwner {
       sources: ['artifact', 'upload'],
       kind: receiptKind === 'retained' ? 'upsert' : 'delete'
     })
-    await this.notifySessionsDeleted([sessionId])
+    onDeleted([sessionId])
   }
 
   async reconcileProjectSessionDeletion(
     projectId: string,
     sessionId: string,
-    receiptKind: SessionDeletionReceipt['kind']
+    receiptKind: SessionDeletionReceipt['kind'],
+    onDeleted: (sessionIds: string[]) => void
   ): Promise<boolean> {
     const survivorChanges: Array<{ sessionId: string; sources: ProjectFileSource[] }> = []
     try {
       const scan = await this.repository.loadProjectWithDiagnostics(projectId)
       if (!scan.isComplete || !this.stateOwner.metadataSnapshot().isComplete) return false
       for (const session of scan.sessions) {
+        if (session.deletedDiscussionSourceId === sessionId) this.notifyDiscussionDetached(session)
         const changedSources = await this.fileIndex.syncSession(session).catch(() => undefined)
         if (changedSources?.length) {
           survivorChanges.push({ sessionId: session.id, sources: changedSources })
@@ -709,7 +745,7 @@ class SessionPersistenceDeletionOwner {
       sources: ['artifact', 'upload'],
       kind: receiptKind === 'retained' ? 'upsert' : 'delete'
     })
-    await this.notifySessionsDeleted([sessionId])
+    onDeleted([sessionId])
     return true
   }
 }

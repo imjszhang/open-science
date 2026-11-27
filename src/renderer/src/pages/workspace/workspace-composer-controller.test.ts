@@ -1,8 +1,4 @@
-import type { ResearchMembership } from '../../../../shared/session-persistence'
-import { researchDraftKey } from './research-draft-identity'
 import { useSettingsStore } from '@/stores/settings-store'
-import { useSessionReplayStore } from '@/stores/session-replay-store'
-import type { SessionDiscussionCapture } from './replay/replay-context'
 // @vitest-environment jsdom
 import { literatureItemInputSchema } from '@aipoch/literature-library/item'
 import { act, createElement, StrictMode } from 'react'
@@ -18,7 +14,11 @@ import {
   usePreviewWorkbenchStore,
   type PendingPdfContextSelection
 } from '@/stores/preview-workbench-store'
-import type { PdfAnnotation, TextAnnotation } from '../../../../shared/annotations'
+import {
+  ANNOTATION_LIMITS,
+  type PdfAnnotation,
+  type TextAnnotation
+} from '../../../../shared/annotations'
 import {
   SessionSizeLimitError,
   type SessionPdfContext
@@ -34,10 +34,7 @@ import {
   type ComposerPastedTextNode
 } from './composer/composer-doc'
 import type { ComposerHistoryEntry } from './composer/composer-history'
-import {
-  createSessionDiscussionAnnotation,
-  replayAnnotationTarget
-} from './session-discussion-annotation'
+import { createSessionDiscussionAnnotation } from './session-discussion-annotation'
 import { useWorkspaceComposerController } from './workspace-composer-controller'
 import { WorkspaceComposerDraftsProvider } from './workspace-composer-drafts'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -94,7 +91,6 @@ type ControllerHook = {
   result: { current: ReturnType<typeof useWorkspaceComposerController> }
   selectProject: (projectId: string) => void
   selectDraft: (draftKey: string) => void
-  selectResearch: (source: ResearchMembership | undefined) => void
   selectSession: (
     session: Parameters<typeof useWorkspaceComposerController>[0]['activeSession']
   ) => void
@@ -123,7 +119,6 @@ const renderController = (
   strictMode = false
 ): ControllerHook => {
   let currentDraftKey = 'session-a'
-  let researchMembership: ResearchMembership | undefined
   let activeProjectId = 'project'
   let selectedActiveSession = activeSession ?? undefined
   let pendingCustomizePrefill: CustomizePrefillIntent | undefined
@@ -136,7 +131,6 @@ const renderController = (
   const Harness = (): null => {
     result.current = useWorkspaceComposerController({
       currentDraftKey,
-      researchMembership,
       newConversationDraftKey: 'new:project',
       activeProjectId,
       pendingCustomizePrefill,
@@ -182,12 +176,6 @@ const renderController = (
       currentDraftKey = draftKey
       render()
     },
-    selectResearch: (source): void => {
-      researchMembership = source
-      selectedActiveSession = undefined
-      currentDraftKey = source ? researchDraftKey(source) : 'new:project'
-      render()
-    },
     selectSession: (session): void => {
       selectedActiveSession = session
       currentDraftKey = session?.id ?? 'new:project'
@@ -218,7 +206,6 @@ const mounted: Array<ReturnType<typeof renderController>> = []
 const originalApi = window.api
 
 afterEach(() => {
-  useSessionReplayStore.setState({ playhead: undefined })
   for (const hook of mounted.splice(0)) hook.unmount()
   usePreviewWorkbenchStore.setState(createInitialPreviewWorkbenchState())
   window.api = originalApi
@@ -227,80 +214,6 @@ afterEach(() => {
 })
 
 describe('workspace composer controller', () => {
-  it('isolates ordinary and per-research text, annotations and attachments while switching drafts', async () => {
-    const source = {
-      sourceProjectId: 'project',
-      sourceSessionId: 'source-a',
-      sourceImportId: 'import-a',
-      sourceTitle: 'Study A'
-    }
-    const second = { ...source, sourceSessionId: 'source-b', sourceImportId: 'import-b' }
-    const attachment: UploadedAttachment = {
-      id: 'upload-a',
-      sessionId: researchDraftKey(source),
-      name: 'evidence.txt',
-      originalName: 'evidence.txt',
-      path: '/tmp/evidence.txt',
-      mimeType: 'text/plain',
-      size: 5
-    }
-    const hook = renderController(
-      uploads(vi.fn().mockResolvedValue(attachment)),
-      undefined,
-      [],
-      null
-    )
-    mounted.push(hook)
-    hook.selectResearch(undefined)
-    act(() => hook.result.current.actions.changeDoc(textDoc('Ordinary scratch')))
-    hook.selectResearch(source)
-    act(() => {
-      hook.result.current.actions.changeDoc(textDoc('Study A question'))
-      hook.result.current.actions.addAnnotation(annotation('source-a'))
-      hook.result.current.actions.stageFiles([
-        new File(['proof'], 'evidence.txt', { type: 'text/plain' })
-      ])
-    })
-    await flushAsyncWork()
-    const captured = hook.result.current.lifecycle.captureSend()
-    hook.selectResearch(second)
-    act(() => hook.result.current.actions.changeDoc(textDoc('Study B question')))
-    expect(hook.result.current.view.annotations).toEqual([])
-    expect(hook.result.current.view.attachments).toEqual([])
-    expect(hook.result.current.lifecycle.captureSend().researchMembership).toEqual(second)
-    expect(captured.researchMembership).toEqual(source)
-    hook.selectResearch(source)
-    expect(docToText(hook.result.current.view.doc)).toBe('Study A question')
-    expect(hook.result.current.view.annotations).toEqual([annotation('source-a')])
-    expect(hook.result.current.lifecycle.captureSend().attachments).toEqual([attachment])
-    hook.selectResearch(undefined)
-    expect(docToText(hook.result.current.view.doc)).toBe('Ordinary scratch')
-    expect(hook.result.current.lifecycle.captureSend().researchMembership).toBeUndefined()
-  })
-
-  it('restores a rejected research send to its own draft after switching to another research', () => {
-    const source = {
-      sourceProjectId: 'project',
-      sourceSessionId: 'source-a',
-      sourceImportId: 'import-a',
-      sourceTitle: 'Study A'
-    }
-    const second = { ...source, sourceSessionId: 'source-b' }
-    const hook = renderController(uploads(), undefined, [], null)
-    mounted.push(hook)
-    hook.selectResearch(source)
-    act(() => hook.result.current.actions.changeDoc(textDoc('First study question')))
-    const snapshot = hook.result.current.lifecycle.captureSend()
-    act(() => hook.result.current.lifecycle.clearDraft(snapshot.draftKey, snapshot.version))
-    hook.selectResearch(second)
-    act(() => hook.result.current.actions.changeDoc(textDoc('Other study question')))
-    act(() => hook.result.current.lifecycle.restoreFailedSend(snapshot, true))
-    expect(docToText(hook.result.current.view.doc)).toBe('Other study question')
-    hook.selectResearch(source)
-    expect(docToText(hook.result.current.view.doc)).toBe('First study question')
-    expect(hook.result.current.lifecycle.captureSend().researchMembership).toEqual(source)
-  })
-
   it('retains the failed validation baseline across draft switches and captures repeated failures', () => {
     const hook = renderController(uploads(), undefined, [], null)
     mounted.push(hook)
@@ -318,7 +231,7 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.errorProviderValidations).toBeUndefined()
   })
 
-  it('replaces a discussion source atomically, preserves ordinary annotations, and allows undo', () => {
+  it('rejects changing the parent, updates its step and preserves ordinary annotations through undo', () => {
     const hook = renderController(uploads(), undefined, [], null)
     mounted.push(hook)
     const selected = (sourceSessionId: string, stepId: string): TextAnnotation =>
@@ -346,93 +259,40 @@ describe('workspace composer controller', () => {
       hook.result.current.actions.addAnnotation(first)
       hook.result.current.actions.addAnnotation(second)
     })
-    expect(hook.result.current.view.annotations).toEqual([annotation(), first, second])
-    act(() => hook.result.current.actions.addAnnotation(replacement))
-    expect(hook.result.current.view.annotations).toEqual([annotation(), replacement])
+    expect(hook.result.current.view.annotations).toEqual([annotation(), second])
+    expect(hook.result.current.actions.addAnnotation(replacement)).toBe('invalid')
+    expect(hook.result.current.view.annotations).toEqual([annotation(), second])
     act(() => hook.result.current.actions.undo())
-    expect(hook.result.current.view.annotations).toEqual([annotation(), first, second])
+    expect(hook.result.current.view.annotations).toEqual([annotation(), first])
   })
 
-  it.each(['step', 'session'] as const)(
-    'sends the selected %s scope unchanged after the replay advances',
-    (scope) => {
-      const hook = renderController()
-      mounted.push(hook)
-      const context: SessionDiscussionCapture = {
-        scope,
-        projectId: 'project',
-        sourceSessionId: 'source',
-        sourceTitle: 'Study',
-        fingerprint: 'fp',
-        branchId: 'main',
-        stepId: 'one',
-        stepNumber: scope === 'step' ? 1 : undefined,
-        stepOffsetMs: 50,
-        excerpt: 'Selected evidence',
-        evidence: [{ kind: 'message', id: 'one', projectId: 'project', sessionId: 'source' }]
-      }
-      const selected = createSessionDiscussionAnnotation(context, 'selected')!
-      const capture = vi.fn(() => context)
-      act(() => {
-        hook.result.current.actions.changeDoc(textDoc('Explain this research.'))
-        hook.result.current.actions.addAnnotation(selected)
-        useSessionReplayStore.setState({ playhead: { ...context, capture } })
-      })
-      context.stepId = 'two'
-      context.stepNumber = 2
-      const sent = hook.result.current.lifecycle.captureSend()
-      context.stepId = 'three'
-      context.stepNumber = 3
-      expect(sent.discussionFocus).toBeUndefined()
-      expect(sent.annotations).toEqual([selected])
-      expect(replayAnnotationTarget(sent.annotations[0])).toMatchObject({
-        contextId: 'selected',
-        scope,
-        stepId: 'one',
-        stepOffsetMs: 50
-      })
-      expect(hook.result.current.lifecycle.captureSend().annotations).toEqual([selected])
-      expect(hook.result.current.view.annotations).toEqual([selected])
-      expect(docToText(hook.result.current.view.doc)).toBe('Explain this research.')
-      expect(capture).not.toHaveBeenCalled()
-    }
-  )
-
-  it('keeps ordinary follow-ups on their durable research binding without attaching the playhead', () => {
+  it('protects ordinary and other-source drafts while permitting another step from the same source', () => {
     const hook = renderController()
     mounted.push(hook)
-    const binding = {
-      projectId: 'project',
-      sessionId: 'source',
-      contextId: 'previous-selection',
-      title: 'Study',
-      scope: 'session' as const,
-      branchId: 'main',
-      promptMessageId: 'previous'
-    }
-    const capture = vi.fn()
-    const session = {
-      id: 'session-a',
-      projectId: 'project',
-      runtimeContext: {
-        revision: 1,
-        sessionContext: { version: 1 as const, bindings: [binding] }
-      }
-    }
-    const originalContext = structuredClone(session.runtimeContext.sessionContext)
-    act(() => {
-      hook.selectSession(session)
-      hook.result.current.actions.changeDoc(textDoc('What are its limitations?'))
-      useSessionReplayStore.setState({
-        playhead: { projectId: 'project', sourceSessionId: 'source', capture }
-      })
-    })
-    const sent = hook.result.current.lifecycle.captureSend()
-    expect(sent.discussionFocus).toBeUndefined()
-    expect(sent.annotations).toEqual([])
-    expect(session.runtimeContext.sessionContext).toEqual(originalContext)
-    expect(capture).not.toHaveBeenCalled()
-    expect(hook.result.current.lifecycle.captureSend(false).discussionFocus).toBeUndefined()
+    const conflict = (): boolean =>
+      hook.result.current.lifecycle.discussionDraftConflict('p', 'import-a')
+    expect(conflict()).toBe(false)
+    act(() => hook.result.current.actions.changeDoc(textDoc('Keep me')))
+    expect(conflict()).toBe(true)
+    const selected = (sourceSessionId: string): TextAnnotation =>
+      createSessionDiscussionAnnotation(
+        {
+          projectId: 'p',
+          sourceSessionId,
+          branchId: 'main',
+          stepId: 'step',
+          stepOffsetMs: 0,
+          sourceTitle: 'Study',
+          excerpt: '',
+          fingerprint: 'fp',
+          evidence: [{ kind: 'message', id: 'm', projectId: 'p', sessionId: sourceSessionId }]
+        },
+        'snapshot'
+      )!
+    act(() => hook.result.current.actions.addAnnotation(selected('import-b')))
+    expect(conflict()).toBe(true)
+    expect(hook.result.current.actions.addAnnotation(selected('import-a'))).toBe('invalid')
+    expect(conflict()).toBe(true)
   })
 
   it('replaces repeated Ask snapshots by logical step and keeps whole-research scope singular', () => {
@@ -468,7 +328,7 @@ describe('workspace composer controller', () => {
       hook.result.current.actions.addAnnotation(repeated)
       hook.result.current.actions.addAnnotation(second)
     })
-    expect(hook.result.current.view.annotations).toEqual([annotation(), repeated, second])
+    expect(hook.result.current.view.annotations).toEqual([annotation(), second])
     const whole = selected('one', 'whole', 'session')
     const wholeAgain = selected('one', 'whole-again', 'session')
     act(() => {
@@ -480,7 +340,7 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.annotations).toEqual([annotation(), first])
     const alternative = selected('one', 'alternative', undefined, 'other')
     act(() => hook.result.current.actions.addAnnotation(alternative))
-    expect(hook.result.current.view.annotations).toEqual([annotation(), first, alternative])
+    expect(hook.result.current.view.annotations).toEqual([annotation(), alternative])
     act(() => hook.result.current.actions.undo())
     expect(hook.result.current.view.annotations).toEqual([annotation(), first])
   })
@@ -1939,11 +1799,35 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.transfers).toEqual([
       expect.objectContaining({
         status: 'error',
-        error: 'Could not attach the file. Check available storage and try again.'
+        error: 'Could not attach the file. Try again.'
       })
     ])
     expect(hook.result.current.view.errorDetail).toBe('claim failed')
     expect(uploadApi.abortTransfer).toHaveBeenCalledWith({ transferId: expect.any(String) })
+  })
+
+  it('keeps the draft removal when staged copy cleanup fails', async () => {
+    const file = {
+      id: 'notes',
+      name: 'notes.md',
+      originalName: 'notes.md',
+      path: '/staged/notes.md',
+      size: 5,
+      sessionId: '.pending'
+    }
+    const api = uploads(vi.fn().mockResolvedValue(file))
+    vi.mocked(api.deleteUpload).mockRejectedValue(new Error('cleanup unavailable'))
+    const hook = renderController(api)
+    mounted.push(hook)
+    act(() => hook.result.current.actions.stageFiles([new File(['notes'], file.name)]))
+    await flushAsyncWork()
+    act(() => hook.result.current.actions.removeAttachment(file))
+    await flushAsyncWork()
+    expect(hook.result.current.view.attachments).toEqual([])
+    expect(hook.result.current.view.error).toBe(
+      'Attachment removed from the draft. Cleanup of the temporary copy could not be confirmed.'
+    )
+    expect(hook.result.current.view.errorDetail).toBe('cleanup unavailable')
   })
 
   it('captures the viewed single-page PDF before send-time candidate filtering', () => {
@@ -2536,6 +2420,85 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.annotations).toEqual([annotation()])
   })
 
+  it('keeps annotation callbacks stable through composer renders and uses the latest annotations', () => {
+    const hook = renderController()
+    mounted.push(hook)
+    const { addAnnotation, updateAnnotationNote, removeAnnotation } = hook.result.current.actions
+
+    act(() => hook.result.current.actions.changeDoc(textDoc('Unrelated composer edit')))
+    hook.selectSession({ id: 'session-a', projectId: 'project' })
+    expect(hook.result.current.actions.updateAnnotationNote).toBe(updateAnnotationNote)
+    expect(hook.result.current.actions.removeAnnotation).toBe(removeAnnotation)
+
+    act(() => addAnnotation(annotation()))
+    act(() => expect(updateAnnotationNote('annotation-1', '  First note  ')).toBeUndefined())
+    act(() => addAnnotation(annotation('annotation-2')))
+    act(() => expect(updateAnnotationNote('annotation-2', '  Latest note  ')).toBeUndefined())
+    expect(hook.result.current.view.annotations).toEqual([
+      { ...annotation(), note: 'First note' },
+      { ...annotation('annotation-2'), note: 'Latest note' }
+    ])
+    expect(hook.result.current.actions.updateAnnotationNote).toBe(updateAnnotationNote)
+    expect(hook.result.current.actions.removeAnnotation).toBe(removeAnnotation)
+
+    act(() => removeAnnotation('annotation-1'))
+    expect(hook.result.current.view.annotations).toEqual([
+      { ...annotation('annotation-2'), note: 'Latest note' }
+    ])
+    act(() => expect(hook.result.current.actions.undo()).toBe(true))
+    expect(hook.result.current.view.annotations).toEqual([
+      { ...annotation(), note: 'First note' },
+      { ...annotation('annotation-2'), note: 'Latest note' }
+    ])
+  })
+
+  it('uses the active draft after switching Sessions through retained annotation callbacks', () => {
+    const hook = renderController()
+    mounted.push(hook)
+    act(() => hook.result.current.actions.addAnnotation({ ...annotation(), note: 'Session A' }))
+    const { updateAnnotationNote, removeAnnotation } = hook.result.current.actions
+
+    hook.selectSession({ id: 'session-b', projectId: 'project' })
+    const second = { ...annotation(), quote: 'Session B quote', note: 'Session B' }
+    act(() => hook.result.current.actions.addAnnotation(second))
+    expect(hook.result.current.actions.updateAnnotationNote).toBe(updateAnnotationNote)
+    expect(hook.result.current.actions.removeAnnotation).toBe(removeAnnotation)
+    act(() => expect(updateAnnotationNote(second.id, '  ')).toBeUndefined())
+    expect(hook.result.current.view.annotations).toEqual([{ ...second, note: undefined }])
+    act(() => expect(hook.result.current.actions.undo()).toBe(true))
+    expect(hook.result.current.view.annotations).toEqual([second])
+    act(() => removeAnnotation(second.id))
+    expect(hook.result.current.view.annotations).toEqual([])
+    act(() => expect(hook.result.current.actions.undo()).toBe(true))
+    expect(hook.result.current.view.annotations).toEqual([second])
+
+    hook.selectSession({ id: 'session-a', projectId: 'project' })
+    expect(hook.result.current.view.annotations).toEqual([{ ...annotation(), note: 'Session A' }])
+  })
+
+  it('does not dirty the draft or capture undo for rejected annotation notes or absent removals', () => {
+    const hook = renderController()
+    mounted.push(hook)
+    const { updateAnnotationNote, removeAnnotation } = hook.result.current.actions
+    act(() => hook.result.current.actions.addAnnotation(annotation()))
+    const revision = (): ReturnType<typeof hook.result.current.lifecycle.captureRevision> =>
+      hook.result.current.lifecycle.captureRevision(
+        hook.result.current.view.doc,
+        hook.result.current.view.annotations
+      )
+    const before = revision()
+
+    act(() => {
+      expect(updateAnnotationNote('annotation-1', 'x'.repeat(ANNOTATION_LIMITS.note + 1))).toBe(
+        'note-too-long'
+      )
+      removeAnnotation('absent')
+    })
+    expect(revision()).toEqual(before)
+    act(() => expect(hook.result.current.actions.undo()).toBe(true))
+    expect(hook.result.current.view.annotations).toEqual([])
+  })
+
   it('restores annotations with a failed send snapshot', () => {
     const hook = renderController()
     mounted.push(hook)
@@ -2941,7 +2904,7 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.transfers[0]).toMatchObject({
       name: 'paper.pdf',
       status: 'error',
-      error: 'Could not attach the file. Check available storage and try again.'
+      error: 'Free up space on the device running Open Science, then try again.'
     })
 
     act(() => expect(hook.result.current.actions.undo()).toBe(true))
@@ -2951,7 +2914,7 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.transfers[0]).toMatchObject({
       name: 'paper.pdf',
       status: 'error',
-      error: 'Could not attach the file. Check available storage and try again.'
+      error: 'Free up space on the device running Open Science, then try again.'
     })
     expect(stageLocalFile).toHaveBeenCalledOnce()
   })
@@ -3384,7 +3347,10 @@ describe('workspace composer controller', () => {
     expect(hook.result.current.view.transfers).toEqual([])
     expect(hook.result.current.view.doc).toEqual(textDoc('before payload after'))
     expect(hook.result.current.view.attachments).toEqual([])
-    expect(hook.result.current.view.error).not.toBe('disk full')
+    expect(hook.result.current.view.attachmentNotice?.description).toBe(
+      'Your pasted text is back in the draft. You can edit or send it.'
+    )
+    expect(hook.result.current.view.errorDetail).toBe('disk full')
     expect(hook.result.current.view.error).toMatch(/try again|storage|space/i)
     act(() => expect(hook.result.current.actions.undo()).toBe(true))
     expect(hook.result.current.view.doc).toEqual(emptyDoc)
@@ -3467,7 +3433,7 @@ describe('workspace composer controller', () => {
     act(() => hook.result.current.actions.stagePastedText(pastedDoc(node), node))
 
     expect(hook.result.current.view.doc).toEqual(textDoc('before payload after'))
-    expect(hook.result.current.view.error).toBe('You can attach up to 10 files')
+    expect(hook.result.current.view.error).toBe('You can attach up to 10 files.')
   })
 
   it('finishes a pasted-text upload in the draft that started it after a session switch', async () => {

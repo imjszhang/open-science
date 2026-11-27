@@ -7,8 +7,15 @@ import { Readable, Writable } from 'node:stream'
 
 import * as acp from '@agentclientprotocol/sdk'
 
+import { CODEX_IMPORT_FILE_MISSING_MESSAGE } from '../../shared/codex-runtime'
 import type { CodexSubscriptionTransport } from '../../shared/settings'
-import { registerOwnedPosixProcessGroup, terminateProcessTree } from '../process-tree'
+import {
+  createPosixProcessTreeOwnership,
+  registerProcessTreeOwnership,
+  trackOwnedPosixProcessTree,
+  terminateProcessTree
+} from '../process-tree'
+import { reapWindowsOwnedJob, spawnWindowsOwnedProcess } from '../process-tree-windows'
 import { spawnCodexWithInstallAdmission } from './managed-codex'
 import { codexSubscriptionStorageDir } from './codex-paths'
 import { augmentedPathEnv } from './shell-path'
@@ -253,6 +260,32 @@ const extractCodexProviderRoute = (configToml: string): ImportedCodexProviderRou
   }
 }
 
+// The built-in Agent uses HTTP Responses. Only the same sanitized loopback route accepted by
+// credential import may replace the fixed ChatGPT origin; an explicit WebSocket preference cannot
+// silently become HTTPS. Imported routes retain precedence over that preference, as in native Codex.
+export const resolveCodexHarnessEndpoint = (
+  configToml: string,
+  transport: CodexSubscriptionTransport = 'auto'
+): string => {
+  const imported = extractCodexProviderRoute(configToml)
+  if (imported) return `${imported.baseUrl.replace(/\/+$/, '')}/responses`
+
+  let activeProvider: string | undefined
+  for (const line of configToml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) break
+    const assignment = parseTomlScalarAssignment(line)
+    if (assignment?.key === 'model_provider' && typeof assignment.value === 'string') {
+      activeProvider = assignment.value
+      break
+    }
+  }
+  if (activeProvider && !CODEX_TRANSPORT_PROVIDER_IDS.some((id) => id === activeProvider))
+    throw new Error('The Codex profile route is not supported by the built-in Agent.')
+  if (transport === 'websocket')
+    throw new Error('The built-in Agent requires the Codex Auto or HTTPS transport.')
+  return 'https://chatgpt.com/backend-api/codex/responses'
+}
+
 const serializeLegacyCodexProviderRoute = (route: ImportedCodexProviderRoute): string =>
   [
     `model_provider = ${JSON.stringify(route.id)}`,
@@ -306,7 +339,8 @@ const isCodexCredentialStoreAssignment = (line: string): boolean =>
 // cannot observe or mutate the user's global Codex CLI credential.
 const serializeCodexCredentialStore = (
   existingConfigToml: string,
-  credentialStore: 'file' | 'ephemeral'
+  credentialStore: 'file' | 'ephemeral',
+  unloadIdleThreads = false
 ): string => {
   const lines = existingConfigToml.split(/\r?\n/)
   const result: string[] = []
@@ -315,6 +349,14 @@ const serializeCodexCredentialStore = (
   for (const line of lines) {
     if (/^\s*\[/.test(line)) inTopLevel = false
     if (inTopLevel && isCodexCredentialStoreAssignment(line)) continue
+    if (
+      inTopLevel &&
+      unloadIdleThreads &&
+      /^\s*(?:thread_unload_delay_secs|"thread_unload_delay_secs"|'thread_unload_delay_secs')\s*=/.test(
+        line
+      )
+    )
+      continue
     result.push(line)
   }
 
@@ -335,15 +377,13 @@ const serializeCodexCredentialStore = (
     0,
     credentialStore === 'file'
       ? CODEX_FILE_CREDENTIAL_STORE
-      : 'cli_auth_credentials_store = "ephemeral"'
+      : 'cli_auth_credentials_store = "ephemeral"',
+    ...(unloadIdleThreads ? ['thread_unload_delay_secs = 0'] : [])
   )
   result.push('')
 
   return result.join('\n')
 }
-
-const serializeCodexFileCredentialStore = (existingConfigToml: string): string =>
-  serializeCodexCredentialStore(existingConfigToml, 'file')
 
 // Persisted pre-brand markers remain technical compatibility identities. Match only complete
 // known marker lines; ordinary comments and user TOML values keep their original spelling.
@@ -609,8 +649,10 @@ const ensureCodexAuthConfigHome = async (
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 
-  const nextConfigToml = serializeCodexFileCredentialStore(
-    serializeCodexSubscriptionTransport(existingConfigToml, transport)
+  const nextConfigToml = serializeCodexCredentialStore(
+    serializeCodexSubscriptionTransport(existingConfigToml, transport),
+    'file',
+    true
   )
   if (nextConfigToml !== existingConfigToml) {
     await writePrivateFileAtomically(configPath, nextConfigToml)
@@ -664,18 +706,20 @@ const isJwt = (value: unknown): value is string => {
   }
 }
 
+export const resolveCodexStoredAuthMode = (auth: Record<string, unknown>): unknown =>
+  auth.auth_mode ??
+  (typeof auth.personal_access_token === 'string'
+    ? 'personalAccessToken'
+    : isJsonObject(auth.bedrock_api_key)
+      ? 'bedrockApiKey'
+      : typeof auth.OPENAI_API_KEY === 'string'
+        ? 'apikey'
+        : 'chatgpt')
+
 const hasCodexCredentialMaterial = (value: unknown): boolean => {
   if (!isJsonObject(value)) return false
   const auth = value
-  const inferredMode =
-    typeof auth.personal_access_token === 'string'
-      ? 'personalAccessToken'
-      : isJsonObject(auth.bedrock_api_key)
-        ? 'bedrockApiKey'
-        : typeof auth.OPENAI_API_KEY === 'string'
-          ? 'apikey'
-          : 'chatgpt'
-  const mode = auth.auth_mode ?? inferredMode
+  const mode = resolveCodexStoredAuthMode(auth)
 
   if (mode === 'apikey') return isNonEmptyString(auth.OPENAI_API_KEY)
   if (mode === 'personalAccessToken') return isNonEmptyString(auth.personal_access_token)
@@ -743,9 +787,7 @@ const readCodexAuthenticationSnapshot = async (
       // A missing auth.json most often means Codex keeps its credential in the OS credential store
       // (macOS Keychain / Windows Credential Manager / Linux keyring). Name that boundary instead of
       // surfacing a generic import failure that reads like a required second sign-in.
-      throw new Error(
-        'Open-Science could not find a file-backed Codex credential to import. Your existing Codex sign-in may be stored in the system credential store, which Open-Science cannot import from. Continue with the Open-Science Codex sign-in instead.'
-      )
+      throw new Error(CODEX_IMPORT_FILE_MISSING_MESSAGE)
     }
     throw new Error('The selected Codex profile does not contain importable authentication.')
   }
@@ -1119,45 +1161,77 @@ export const openCodexAuthSession = async ({
     else delete env.ELECTRON_RUN_AS_NODE
   }
   if (nativePath) env.CODEX_PATH = nativePath
+  const ownership = createPosixProcessTreeOwnership(env)
+  // A Windows Job proves the whole adapter tree is gone even after the adapter exits on its own.
+  // A taskkill fallback cannot prove that, which would retain Codex install admission.
+  const jobName = `Local\\OpenScience.Delegation.${randomUUID()}`
 
   const child = spawnCodexWithInstallAdmission(
     [adapterPath, ...(nativePath ? [nativePath] : [])],
     () =>
-      spawn(command, args, {
-        env,
-        shell: needsShell,
-        stdio: 'pipe',
-        detached: process.platform !== 'win32',
-        windowsHide: true
-      })
+      process.platform === 'win32'
+        ? spawnWindowsOwnedProcess(jobName, command, args, {
+            env: ownership.env,
+            shell: needsShell,
+            stdio: 'pipe'
+          })
+        : spawn(command, args, {
+            env: ownership.env,
+            shell: needsShell,
+            stdio: 'pipe',
+            detached: true,
+            windowsHide: true
+          })
   )
-  if (process.platform !== 'win32') registerOwnedPosixProcessGroup(child)
-  const stream = acp.ndJsonStream(
-    Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-    Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>
-  )
-  const connection = acp.client({ name: 'open-science-auth' }).connect(stream)
+  if (process.platform === 'win32')
+    registerProcessTreeOwnership(child, {
+      terminate: async () => ({ reaped: await reapWindowsOwnedJob(jobName) }),
+      settled: () => undefined
+    })
+  else trackOwnedPosixProcessTree(child, ownership.token)
+  // Diagnostics are not ACP messages; drain them so adapter writes cannot block authentication.
+  child.stderr.resume()
+  try {
+    // Observe the asynchronous spawn error before exposing an ACP session. A failed launch has no
+    // session for the controller to close, so this owner must also release its install admission.
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('spawn', resolve)
+    })
+    const stream = acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>
+    )
+    const connection = acp.client({ name: 'open-science-auth' }).connect(stream)
 
-  return {
-    initialize: () =>
-      connection.agent.request(acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientInfo: { name: 'open-science-auth', version: '0.0.0' },
-        clientCapabilities: {}
-      }),
-    status: () => connection.agent.request<CodexAuthenticationStatus>('authentication/status', {}),
-    authenticateChatGpt: () =>
-      connection.agent
-        .request(acp.methods.agent.authenticate, { methodId: 'chat-gpt' })
-        .then(() => undefined),
-    logout: () =>
-      connection.agent
-        .request<Record<string, never>>('authentication/logout', {})
-        .then(() => undefined),
-    close: async () => {
-      connection.close()
-      child.stdin.end()
-      await terminateProcessTree(child)
+    return {
+      initialize: () =>
+        connection.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientInfo: { name: 'open-science-auth', version: '0.0.0' },
+          clientCapabilities: {}
+        }),
+      status: () =>
+        connection.agent.request<CodexAuthenticationStatus>('authentication/status', {}),
+      authenticateChatGpt: () =>
+        connection.agent
+          .request(acp.methods.agent.authenticate, { methodId: 'chat-gpt' })
+          .then(() => undefined),
+      logout: () =>
+        connection.agent
+          .request<Record<string, never>>('authentication/logout', {})
+          .then(() => undefined),
+      close: async () => {
+        connection.close()
+        child.stdin.end()
+        await terminateProcessTree(child)
+      }
     }
+  } catch (error) {
+    child.stdin.destroy()
+    child.stdout.destroy()
+    child.stderr.destroy()
+    await terminateProcessTree(child)
+    throw error
   }
 }

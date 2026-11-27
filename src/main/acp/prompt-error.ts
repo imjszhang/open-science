@@ -1,9 +1,19 @@
 import {
-  isClaudeApiConnectionFailure,
-  isClaudeApiResponseInterruption,
+  ApplicationCommandError,
+  MODEL_HTTP_DESTINATION_NOT_ALLOWED
+} from '../../shared/application-command-contract'
+import { isLocalModelHttpDenial } from '../settings/provider-failure-observation'
+import { type FailureFacts, readHarnessErrorDiagnostics } from '../../shared/failure/contract'
+import { providerErrorExcerpt } from '@aipoch/providers/errors'
+import { redactSensitiveText } from '@aipoch/diagnostics'
+
+import { classifyFailure } from '../../shared/failure/classify'
+import {
+  CALL_STACK_LIMIT_MESSAGE,
   PROVIDER_CONNECTION_FAILED_PREFIX,
-  PROVIDER_RESOURCE_NOT_FOUND_PREFIX
-} from '../../shared/run-error-classification'
+  PROVIDER_RESOURCE_NOT_FOUND_PREFIX,
+  upstreamHttpErrorPrefix
+} from '../../shared/failure/messages'
 
 // Turns an agent prompt failure into user-visible text. Agents (opencode) relay an upstream provider
 // HTTP error wrapped as a JSON-RPC failure like
@@ -17,10 +27,36 @@ export type PromptErrorContext = {
   // The active model id, when the framework selects it over the protocol (opencode). Named in the hint
   // so the user knows exactly which value to fix.
   model?: string
+  providerName?: string
 }
 
 // The innermost provider detail pulled from a wrapped error message.
-type UpstreamDetail = { text: string; type?: string }
+type UpstreamDetail = { text: string; type?: string; status?: number; localDenialId?: string }
+
+const MAX_PROVIDER_ERROR_DETAIL_LENGTH = 300
+
+const isProviderErrorKind = (error: unknown): boolean => {
+  try {
+    const data = (error as { data?: unknown } | null)?.data
+    const kind = (data as { errorKind?: unknown } | null | undefined)?.errorKind
+
+    return (
+      typeof kind === 'string' &&
+      kind
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_-]+/g, '-') === 'provider-error'
+    )
+  } catch {
+    return false
+  }
+}
+
+const safeProviderErrorDetail = (value: string): string => {
+  const redacted = redactSensitiveText(value).replace(/\s+/g, ' ').trim()
+  if (redacted.length <= MAX_PROVIDER_ERROR_DETAIL_LENGTH) return redacted
+  return redacted.slice(0, MAX_PROVIDER_ERROR_DETAIL_LENGTH) + '…'
+}
 
 // The "resource not found" family. The agent renders the provider's HTTP error with an English status
 // label (`Not Found:`) and the provider's structured error type is an ASCII slug (`resource_not_found`),
@@ -39,7 +75,7 @@ const rawErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
 // The JSON-RPC code the agent attached, when present. -32002 is the ACP "resource not found" protocol
-// code (a missing session), which must not be confused with an upstream provider not-found.
+// code (for example a missing file or session), not an upstream provider HTTP status.
 const errorCode = (error: unknown): number | undefined => {
   const code = (error as { code?: unknown } | null)?.code
 
@@ -105,7 +141,13 @@ const extractUpstreamDetail = (message: string): UpstreamDetail | undefined => {
 
   try {
     const parsed = JSON.parse(jsonText) as {
-      error?: { message?: unknown; type?: unknown }
+      error?: {
+        message?: unknown
+        type?: unknown
+        status?: unknown
+        code?: unknown
+        request_id?: unknown
+      }
       message?: unknown
     }
     const err = parsed.error
@@ -116,7 +158,24 @@ const extractUpstreamDetail = (message: string): UpstreamDetail | undefined => {
 
     if (!text) return undefined
 
-    return { text, type: typeof err?.type === 'string' ? err.type : undefined }
+    const nestedStatus =
+      err?.type === 'upstream_error' &&
+      typeof err.status === 'number' &&
+      Number.isInteger(err.status) &&
+      err.status >= 400 &&
+      err.status <= 599
+        ? err.status
+        : undefined
+    const wrappedStatus = message.slice(0, braceStart).match(/\b([45]\d{2})\b/)?.[1]
+
+    return {
+      text,
+      ...(err?.code === MODEL_HTTP_DESTINATION_NOT_ALLOWED && isLocalModelHttpDenial(err.request_id)
+        ? { localDenialId: err.request_id }
+        : {}),
+      type: typeof err?.type === 'string' ? err.type : undefined,
+      status: nestedStatus ?? (wrappedStatus ? Number(wrappedStatus) : undefined)
+    }
   } catch {
     return undefined
   }
@@ -155,8 +214,48 @@ const isClaudeProviderApiError = (error: unknown): boolean =>
   error.name === 'RequestError' &&
   errorCode(error) === -32603 &&
   (CLAUDE_PROVIDER_CLIENT_ERROR_PATTERN.test(error.message) ||
-    isClaudeApiConnectionFailure(error.message) ||
-    isClaudeApiResponseInterruption(error.message))
+    classifyFailure({ origin: 'agent-runtime', text: error.message }).reason ===
+      'service/connection-failed' ||
+    classifyFailure({ origin: 'agent-runtime', text: error.message }).reason ===
+      'service/response-interrupted')
+
+// After retrying, codex-acp 1.6.2 flattens the response and appends the local route URL.
+const codexServiceFailure = (
+  error: unknown,
+  context: PromptErrorContext
+): FailureFacts | undefined => {
+  if (!(error instanceof Error) || error.name !== 'RequestError' || errorCode(error) !== -32603)
+    return undefined
+  const data = (error as { data?: { codexErrorInfo?: unknown; message?: unknown } }).data
+  const model = context.model
+  const provider = context.providerName
+  // The native high-demand variant omits the original HTTP status.
+  if (
+    data?.codexErrorInfo === 'internalServerError' &&
+    data.message === 'We’re currently experiencing high demand, which may cause temporary errors.'
+  )
+    return { origin: 'provider', code: 'overloaded_error', model, provider, text: data.message }
+  if (data?.codexErrorInfo !== 'other' || typeof data.message !== 'string') return undefined
+  const match =
+    /^unexpected status (5\d{2}) [^:\r\n]+: (.*), url: http:\/\/127\.0\.0\.1:\d+\/v1\/responses$/s.exec(
+      data.message
+    )
+  if (!match) return undefined
+  const status = Number(match[1])
+  const detail = match[2]
+  if (status === 502 && detail === PROVIDER_CONNECTION_FAILED_PREFIX)
+    return { origin: 'provider', status, model, adapterCode: 'network', text: detail }
+  const prefix = upstreamHttpErrorPrefix(status)
+  if (!detail.startsWith(prefix)) return undefined
+  return {
+    origin: 'provider',
+    status,
+    model,
+    provider,
+    responseMessage: safeProviderErrorDetail(detail.slice(prefix.length)),
+    text: `HTTP ${status}`
+  }
+}
 
 const connectionFailureDetail = (message: string): string | undefined =>
   message.match(/\(([A-Za-z][A-Za-z0-9_-]{0,63})\)\s*$/)?.[1]
@@ -168,19 +267,40 @@ export const describePromptError = (error: unknown, ctx: PromptErrorContext = {}
   const raw = rawErrorMessage(error)
   const detail = extractUpstreamDetail(raw)
 
-  if (isClaudeProviderApiError(error) && isClaudeApiConnectionFailure(raw)) {
+  const codexFailure = codexServiceFailure(error, ctx)
+  if (
+    codexFailure?.adapterCode === 'network' ||
+    (isClaudeProviderApiError(error) &&
+      classifyFailure({ origin: 'agent-runtime', text: raw }).reason ===
+        'service/connection-failed')
+  ) {
     const modelPart = ctx.model ? ` for model "${ctx.model}"` : ''
     const connectionDetail = connectionFailureDetail(raw)
 
     return `${PROVIDER_CONNECTION_FAILED_PREFIX}${modelPart}. Check the base URL in Settings → Model and your proxy, VPN, or firewall, then retry.${connectionDetail ? ` Connection detail: ${connectionDetail}.` : ''}`
   }
 
-  if (!isProviderNotFound(error, raw, detail)) return raw
+  if (codexFailure) return codexFailure.responseMessage ?? codexFailure.text ?? raw
 
-  const providerText = detail?.text ?? stripWrapperPrefixes(raw)
-  const modelPart = ctx.model ? ` for model "${ctx.model}"` : ''
+  if (isProviderNotFound(error, raw, detail)) {
+    const providerText = safeProviderErrorDetail(detail?.text ?? stripWrapperPrefixes(raw))
+    const modelPart = ctx.model ? ` for model "${ctx.model}"` : ''
 
-  return `${PROVIDER_RESOURCE_NOT_FOUND_PREFIX}${modelPart}. The model name or endpoint is likely incorrect — check it in Settings → Model. Provider response: ${providerText}`
+    return `${PROVIDER_RESOURCE_NOT_FOUND_PREFIX}${modelPart}. The model name or endpoint is likely incorrect — check it in Settings → Model. Provider response: ${providerText}`
+  }
+
+  // Preserve structured provider messages while leaving untagged ACP/runtime errors unchanged.
+  if (
+    (isApiError(error) || isProviderErrorKind(error) || isClaudeProviderApiError(error)) &&
+    detail?.text
+  ) {
+    const modelPart = ctx.model ? ` for model "${ctx.model}"` : ''
+    const statusPart = detail.status ? ` (HTTP ${detail.status})` : ''
+
+    return `Provider error${modelPart}${statusPart}: ${safeProviderErrorDetail(detail.text)}`
+  }
+
+  return raw
 }
 
 // Only interpret protocol/provider authentication signals at the ACP boundary. A 403, a tool's
@@ -225,54 +345,6 @@ export const withAgentAuthenticationRecovery = async <T>(
   }
 }
 
-// The agent's structured tag for a failure it relayed from the upstream model provider (as opposed to
-// an ACP protocol/session error). The bridges attach `data.errorKind: 'provider-error'` for these.
-const isProviderErrorKind = (error: unknown): boolean => {
-  try {
-    const data = (error as { data?: unknown } | null)?.data
-    const kind = (data as { errorKind?: unknown } | null | undefined)?.errorKind
-
-    return (
-      typeof kind === 'string' &&
-      kind
-        .trim()
-        .toLowerCase()
-        .replace(/[\s_-]+/g, '-') === 'provider-error'
-    )
-  } catch {
-    return false
-  }
-}
-
-// Whether a failed prompt originates from the model provider (an upstream LLM/HTTP failure the agent
-// relayed) rather than from the app's own ACP layer. Provider failures are the user's/provider's to
-// resolve (wrong key, rate limit, quota, model id, a provider 5xx), so the renderer does NOT offer a
-// "Report error → GitHub issue" affordance for them — only genuinely unexpected ACP-layer exceptions
-// are worth a bug report. Determined structurally, from the signals the agent attaches, so it needs no
-// broad human-message pattern matching:
-//   - the agent tagged the failure as an upstream `APIError` (covers auth/rate/quota/5xx/etc.), or
-//   - the agent tagged `data.errorKind: 'provider-error'` (the bridges' machine-readable marker), or
-//   - Codex attached its explicit serverOverloaded detail to an ACP internal error, or
-//   - Claude Code emitted its fixed ACP internal wrapper with an explicit provider 4xx status or
-//     a recognized transport failure, or
-//   - it is a provider "resource not found" (wrong model id / endpoint), which requires the same
-//     upstream signal (see isProviderNotFound) and is never a bare ACP protocol not-found.
-export const isProviderPromptError = (error: unknown): boolean => {
-  if (isAgentAuthenticationFailure(error)) return true
-  if (isApiError(error)) return true
-  if (isProviderErrorKind(error)) return true
-  if (isClaudeProviderApiError(error)) return true
-
-  // Codex's native error data already identifies capacity failures. Keep unknown/internal Codex
-  // failures reportable, and never infer provider ownership from the human-readable message.
-  const data = (error as { data?: { codexErrorInfo?: unknown } } | null)?.data
-  if (errorCode(error) === -32603 && data?.codexErrorInfo === 'serverOverloaded') return true
-
-  const raw = rawErrorMessage(error)
-
-  return isProviderNotFound(error, raw, extractUpstreamDetail(raw))
-}
-
 // OpenCode reports a provider-side Session that no longer exists as a generic JSON-RPC Internal
 // error with a machine-readable service marker. This is distinct from provider/MCP failures and can
 // be recovered by replacing the lost provider Session while keeping the app Session and transcript.
@@ -284,7 +356,11 @@ export const isOpenCodeSessionServiceFailure = (error: unknown): boolean => {
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return false
 
   const detail = data as { service?: unknown; errorName?: unknown }
-  return detail.service === 'session' && detail.errorName !== 'ContextOverflowError'
+  return (
+    detail.service === 'session' &&
+    detail.errorName !== 'ContextOverflowError' &&
+    detail.errorName !== 'APIError'
+  )
 }
 
 // OpenCode's native summary can fail before producing provider error text. Use its typed tag.
@@ -295,4 +371,202 @@ export const isOpenCodeContextOverflow = (error: unknown): boolean => {
     data?.service === 'session' &&
     data.errorName === 'ContextOverflowError'
   )
+}
+
+// Normalize framework-specific wire fields once; classification never needs to inspect an Error.
+export const collectPromptFailureFacts = (
+  error: unknown,
+  context: PromptErrorContext = {}
+): FailureFacts => {
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {}
+  const top = record(error)
+  const data = record(top.data)
+  const codex = record(data.codexErrorInfo)
+  const detail = record(Object.values(codex)[0])
+  const protocol = data.protocol
+  if (error instanceof ApplicationCommandError && error.code === MODEL_HTTP_DESTINATION_NOT_ALLOWED)
+    return {
+      origin: 'operation',
+      code: error.code,
+      model: context.model,
+      provider: context.providerName
+    }
+  if (
+    isProviderErrorKind(error) &&
+    (protocol === 'chat-completions' || protocol === 'responses' || protocol === 'messages')
+  ) {
+    const field = (value: unknown, max = 300): string | undefined => {
+      if (typeof value !== 'string') return undefined
+      const text = value.replace(/\s+/g, ' ').trim()
+      return !text || text.startsWith('<') ? undefined : text.slice(0, max)
+    }
+    const model = context.model ?? field(data.model)
+    const provider = context.providerName
+    const status =
+      typeof data.status === 'number' &&
+      Number.isInteger(data.status) &&
+      data.status >= 100 &&
+      data.status <= 599
+        ? data.status
+        : undefined
+    if (status === 403 && isLocalModelHttpDenial(data.requestId))
+      return {
+        origin: 'operation',
+        code: MODEL_HTTP_DESTINATION_NOT_ALLOWED,
+        model,
+        provider,
+        status,
+        protocol,
+        requestId: data.requestId
+      }
+    return {
+      origin: 'provider',
+      protocol,
+      ...(status === undefined ? {} : { status }),
+      ...readHarnessErrorDiagnostics(data),
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {})
+    }
+  }
+  const codexFailure = codexServiceFailure(error, context)
+  if (codexFailure) return codexFailure
+  const text = rawErrorMessage(error)
+  const upstream = extractUpstreamDetail(text)
+  if (upstream?.localDenialId)
+    return {
+      origin: 'operation',
+      code: MODEL_HTTP_DESTINATION_NOT_ALLOWED,
+      model: context.model,
+      provider: context.providerName,
+      status: 403,
+      requestId: upstream.localDenialId
+    }
+  const explicitStatus = [
+    data.statusCode,
+    data.status,
+    detail.httpStatusCode,
+    top.status,
+    top.statusCode
+  ].find(
+    (value): value is number =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
+  )
+  const apiWrapper =
+    error instanceof Error && error.name === 'RequestError' && errorCode(error) === -32603
+      ? text.match(/^\s*internal error:\s*api error:\s*([45]\d{2})\b/i)
+      : undefined
+  const transportStatus = explicitStatus ?? (apiWrapper ? Number(apiWrapper[1]) : undefined)
+  const codexKind =
+    typeof data.codexErrorInfo === 'string' ? data.codexErrorInfo : Object.keys(codex)[0]
+  const codexProvider =
+    errorCode(error) === -32603 &&
+    [
+      'serverOverloaded',
+      'usageLimitExceeded',
+      'unauthorized',
+      'httpConnectionFailed',
+      'responseStreamConnectionFailed',
+      'responseStreamDisconnected',
+      'responseTooManyFailedAttempts',
+      'contextWindowExceeded'
+    ].includes(codexKind ?? '')
+  const providerService = top.code === -32603 && data.service === 'provider'
+  const taggedProvider =
+    providerService || isApiError(error) || isProviderErrorKind(error) || codexProvider
+  // Only consult known adapter wrappers when the wire metadata leaves ownership unspecified.
+  const untaggedRequest =
+    error instanceof Error &&
+    error.name === 'RequestError' &&
+    top.code === -32603 &&
+    !data.service &&
+    !data.errorName &&
+    (!codexKind ||
+      (codexKind === 'other' &&
+        /^Internal error:\s*\{/i.test(text) &&
+        upstream?.type === 'upstream_error' &&
+        upstream.status !== undefined)) &&
+    (!data.errorKind || data.errorKind === 'unknown')
+  const bareEnvelope = untaggedRequest && /^Internal error:\s*\{/i.test(text)
+  const summarizedUpstream =
+    bareEnvelope && upstream?.type === 'upstream_error' && providerErrorExcerpt(upstream.text)
+  const typedUpstreamStatus = upstream?.type === 'upstream_error' && upstream.status !== undefined
+  const providerWrapper =
+    untaggedRequest &&
+    (apiWrapper ||
+      isClaudeProviderApiError(error) ||
+      summarizedUpstream ||
+      typedUpstreamStatus ||
+      (bareEnvelope && upstream?.type === 'invalid_upstream_response') ||
+      (upstream?.type && NOT_FOUND_PATTERN.test(upstream.type)))
+  const authenticationFailure = isAgentAuthenticationFailure(error)
+  const origin = isOpenCodeSessionServiceFailure(error)
+    ? 'session'
+    : taggedProvider || providerWrapper || authenticationFailure
+      ? 'provider'
+      : 'agent-runtime'
+  // Our compatibility bridge deliberately transports deterministic upstream failures as HTTP 400.
+  // Only its typed envelope, inside a confirmed provider failure, can restore the original status.
+  const status =
+    origin === 'provider' &&
+    (transportStatus === 400 ||
+      (transportStatus === undefined && (summarizedUpstream || typedUpstreamStatus))) &&
+    upstream?.status !== undefined
+      ? upstream.status
+      : transportStatus
+  const providerResponse =
+    origin === 'provider' &&
+    (taggedProvider || providerWrapper) &&
+    (upstream !== undefined ||
+      (!authenticationFailure && (taggedProvider || transportStatus !== undefined)))
+  const responseText =
+    upstream?.text ??
+    ((typeof data.message === 'string' && data.message.trim()) || stripWrapperPrefixes(text))
+  const excerpt = providerResponse ? providerErrorExcerpt(responseText) : undefined
+  const responseMessage =
+    providerResponse && !/^internal error[.:]?$/i.test(responseText.trim())
+      ? (excerpt ?? safeProviderErrorDetail(responseText))
+      : undefined
+  // `upstream_error` only identifies the bridge wrapper. The nested HTTP status and bounded message
+  // carry the actionable provider facts, so do not persist the generic wrapper as the error code.
+  const code =
+    origin === 'agent-runtime' && top.code === -32002
+      ? top.code
+      : isOpenCodeContextOverflow(error) || codexKind === 'contextWindowExceeded'
+        ? 'ContextOverflowError'
+        : authenticationFailure
+          ? 'authentication_error'
+          : codexKind === 'usageLimitExceeded'
+            ? 'quota_exceeded'
+            : data.codexErrorInfo === 'serverOverloaded'
+              ? 'overloaded_error'
+              : ((upstream?.type === 'upstream_error' ? undefined : upstream?.type) ??
+                (!isProviderErrorKind(error) && data.errorKind !== 'unknown'
+                  ? data.errorKind
+                  : undefined) ??
+                (typedUpstreamStatus && codexKind === 'other' ? undefined : codexKind) ??
+                (origin === 'provider' ? undefined : top.code))
+  const provider =
+    (responseMessage && context.providerName) ||
+    (typeof data.provider === 'string' ? data.provider : undefined)
+  // ACP reports this signature without identifying the component that exhausted its stack.
+  const reportedStackOverflow =
+    untaggedRequest &&
+    /^Internal error:\s*\{/i.test(text) &&
+    (upstream?.type === 'invalid_request_error' || upstream?.type === 'upstream_error') &&
+    upstream.text === CALL_STACK_LIMIT_MESSAGE
+  return {
+    origin,
+    ...(responseMessage ? { responseMessage } : {}),
+    ...(status === undefined ? {} : { status }),
+    ...(typeof code === 'string' || typeof code === 'number' ? { code } : {}),
+    ...(provider ? { provider } : {}),
+    ...(context.model ? { model: context.model } : {}),
+    ...(typeof data.requestId === 'string' ? { requestId: data.requestId } : {}),
+    text: reportedStackOverflow
+      ? CALL_STACK_LIMIT_MESSAGE
+      : (excerpt ?? (responseMessage ? redactSensitiveText(text) : text))
+  }
 }

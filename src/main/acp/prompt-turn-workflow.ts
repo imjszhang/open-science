@@ -1,5 +1,14 @@
+import { assertTaskRunTracingReady, requiresTaskRunTracing } from './task-run-tracing'
+import { SCHEDULE_TURN_META } from '../../shared/session-schedules'
+import { taskPromptOwnerOf } from '../../shared/task-continuation'
+import { SessionPromptAdmissionError } from './runtime-activity-port'
 import type { AuthorizedDirectoryNotices } from '../local-fs/authorized-directories'
-import type { ActiveSession, PromptResponse, SessionNotification } from '@agentclientprotocol/sdk'
+import type {
+  ActiveSession,
+  ClientConnection,
+  PromptResponse,
+  SessionNotification
+} from '@agentclientprotocol/sdk'
 
 import { createLogger, errorLogFields } from '@aipoch/diagnostics/node'
 import type { AcpPromptRequest } from '../../shared/acp'
@@ -14,7 +23,8 @@ import type {
 } from '../../shared/session-plan/contract'
 import { formatPlanProtectedContext } from '../../shared/session-plan/contract'
 import type { AgentFramework } from '../agent-framework/types'
-import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-server'
+import type { RuntimeSessionContinuationAdmission } from '../session-persistence/runtime-session-owner'
+import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-constants'
 import { DelegateMessagePreAcceptanceError } from '../delegation/execution-port'
 import { PLAN_FIRST_TURN_PROMPT_REMINDER } from '../session-plan/guidance'
 import {
@@ -48,6 +58,7 @@ import type {
 import type { AcpSessionToolingAvailability } from './session-presentation-policy'
 import type { AcpSessionRegistry } from './session-registry'
 import type { AcpTurnSkillOwner, TurnSkillHandle } from './turn-skill-owner'
+import { markNotebookExecutionIntent, notebookExecutionIntent } from '../notebook/execution-intent'
 
 const log = createLogger('acp-prompt-turn-workflow')
 
@@ -60,6 +71,7 @@ type AcpPromptTurnMode =
   | Readonly<{
       kind: 'application'
       attribution: MessageAttribution
+      beforeSessionWrite?: () => Promise<void>
       promptAttemptId?: string
     }>
   | Readonly<{
@@ -69,6 +81,13 @@ type AcpPromptTurnMode =
       delegatedMessageId?: string
       onProviderDispatched?: () => void
     }>
+
+type AcpReloadStartupRelease = (reason: 'prompt-activated' | 'cancelled' | 'failed') => void
+
+type AcpPromptRequestState = {
+  cancelled: boolean
+  releaseReloadStartup?: AcpReloadStartupRelease
+}
 
 type AcpPromptTurnPlanContext = Readonly<{
   active?: ActivePlanProjection
@@ -80,6 +99,7 @@ type AcpPromptTurnPlanContext = Readonly<{
 type AcpActivatedPromptTurn = Readonly<{
   request: AcpPromptRequest
   connectionGeneration: number
+  traceThisRun: boolean
   mode: AcpPromptTurnMode
   session: ActiveSession
   interaction: AcpPromptSessionInteractionScope
@@ -89,6 +109,7 @@ type AcpActivatedPromptTurn = Readonly<{
 
 type AcpPromptTurnEnvironment = Readonly<{
   authorizedDirectories?: Pick<AuthorizedDirectoryNotices, 'prepareNotice'>
+  connection?: () => ClientConnection | undefined
   connectionGeneration?: () => number
   backend: () => AcpBackendGenerationView
   tooling: () => AcpSessionToolingAvailability
@@ -117,12 +138,10 @@ type AcpPromptTurnEnvironment = Readonly<{
       | undefined
   }>
   routeNotification: (notification: SessionNotification, sessionId: string) => void
-  requestArtifactPublicationContinuation?: (input: {
-    permissionPrompts?: AcpPromptRequest['permissionPrompts']
-    sessionId: string
-    provenanceContext?: AcpPromptRequest['provenanceContext']
+  artifactPublicationPrompt?: (
+    sessionId: string,
     files: readonly NotebookWorkingFile[]
-  }) => void
+  ) => string | undefined
   diagnosticContext: () => Record<string, unknown>
   pushUserMessage: (input: {
     sessionId: string
@@ -136,7 +155,28 @@ type AcpPromptTurnEnvironment = Readonly<{
     providerSessionId: string
     cwd: string
     skillRuntimeAllowlist?: readonly string[]
+    request?: AcpPromptRequest
+    signal?: AbortSignal
+    assertCurrent?: () => void
   }) => Promise<void>
+  prepareTaskNotebookRuntime?: (
+    request: AcpPromptRequest,
+    cwd: string,
+    signal: AbortSignal
+  ) => Promise<void>
+  commitNotebookDispatch?: (appSessionId: string) => void
+  prepareNotebookIntent?: (
+    request: AcpPromptRequest,
+    mode: AcpPromptTurnMode,
+    signal: AbortSignal
+  ) => void | Promise<{ signal: AbortSignal; assertCurrent(): void; commit(): void }>
+  observeNotebookExecutionLoop?: (input: {
+    appSessionId: string
+    providerSessionId: string
+    request: AcpPromptRequest
+    signal: AbortSignal
+    assertCurrent(): void
+  }) => () => void
 }>
 
 type AcpPromptTurnArtifacts = Readonly<{
@@ -152,7 +192,7 @@ type AcpPromptTurnArtifacts = Readonly<{
     onPublished: () => void
   ) => Promise<void>
   dispose: (artifact: ArtifactTurnHandle | undefined) => Promise<void>
-  publicationCount: (artifact: ArtifactTurnHandle | undefined) => number
+  sealForPublication: (artifact: ArtifactTurnHandle) => Promise<'empty' | 'ready'>
 }>
 
 type AcpPromptTurnPlanWorkflow = Readonly<{
@@ -200,11 +240,13 @@ type AcpPromptTurnFinalization = Readonly<{
 }>
 
 type AcpPromptTurnWorkflowOptions = Readonly<{
+  schedules?: import('../schedules/mcp').ScheduleMcp
   registry: Pick<AcpSessionRegistry, 'lookup' | 'select'>
   interactions: Pick<
     AcpSessionInteractionOwner,
     | 'activatePrompt'
     | 'cancellationCheckpoint'
+    | 'isCancellationAccepted'
     | 'captureTerminal'
     | 'current'
     | 'release'
@@ -226,17 +268,21 @@ type AcpPromptTurnWorkflowOptions = Readonly<{
   finalization: AcpPromptTurnFinalization
   currentCwd: () => string
   resolveProjectId: (sessionId: string) => string
+  resolveProjectTracing?: (projectId: string) => Promise<boolean>
   prepareContinuationReplay: (
     request: AcpPromptRequest
   ) => Promise<AcpPromptRequest['resumeFallback']>
   disconnectForReload: () => Promise<unknown>
-  resumeAfterReload: (input: {
-    sessionId: string
-    providerSessionId?: string
-    cwd: string
-    projectId: string
-    permissionProfile: PermissionProfileId
-  }) => Promise<{ contextReset?: boolean }>
+  resumeAfterReload: (
+    input: {
+      sessionId: string
+      providerSessionId?: string
+      cwd: string
+      projectId: string
+      permissionProfile: PermissionProfileId
+    },
+    retainStartup: (release: AcpReloadStartupRelease) => void
+  ) => Promise<{ contextReset?: boolean }>
   recordAdmittedPrompt: (request: AcpPromptRequest) => void
   beginRuntimeSessionTurn?: (
     request: AcpPromptRequest,
@@ -244,18 +290,23 @@ type AcpPromptTurnWorkflowOptions = Readonly<{
     reviewOwner: 'task' | 'renderer',
     planDeliveryCommandId?: string,
     delegatedMessageId?: string,
-    applicationPrompt?: { text: string; attribution: MessageAttribution },
-    approvedHandoffContinuation?: boolean
+    applicationPrompt?: {
+      text: string
+      attribution: MessageAttribution
+      beforeSessionWrite?: () => Promise<void>
+    },
+    approvedHandoffContinuation?: boolean,
+    continuationAdmission?: RuntimeSessionContinuationAdmission
   ) => Promise<void>
   assertRuntimeSessionAdmissionAvailable?: (sessionId: string) => Promise<void>
+  waitForRuntimeSessionTerminalWrites?: (sessionId: string, signal: AbortSignal) => Promise<void>
   onPromptStarted: (sessionId: string, turnToken: string, promptAttemptId?: string) => void
   emitState: () => void
 }>
 
 class AcpPromptTurnWorkflow {
   // A send outlives the provider generation replaced by a forced Skill reload.
-  private readonly requests = new Map<string, { cancelled: boolean }>()
-
+  private readonly requests = new Map<string, AcpPromptRequestState>()
   captureCancellation(sessionId: string): (() => void) | undefined {
     const request = this.requests.get(sessionId)
     return request
@@ -276,11 +327,13 @@ class AcpPromptTurnWorkflow {
       throw new Error(`ACP session not found: ${request.sessionId}`)
     }
     this.assertSessionIdle(request.sessionId)
-    const cancellation = { cancelled: false }
+    const cancellation: AcpPromptRequestState = { cancelled: false }
     this.requests.set(request.sessionId, cancellation)
     try {
       return await this.runRequest(request, mode, cancellation, onPromptAdmitted)
     } finally {
+      // Cancellation or failure before activation must also unblock the queued reconnect.
+      this.releaseReloadStartup(cancellation, cancellation.cancelled ? 'cancelled' : 'failed')
       if (this.requests.get(request.sessionId) === cancellation)
         this.requests.delete(request.sessionId)
     }
@@ -289,7 +342,7 @@ class AcpPromptTurnWorkflow {
   private async runRequest(
     request: AcpPromptRequest,
     mode: AcpPromptTurnMode,
-    cancellation: { cancelled: boolean },
+    cancellation: AcpPromptRequestState,
     onPromptAdmitted?: () => Promise<AcpPromptRequest['provenanceContext']>
   ): Promise<PromptResponse> {
     if (request.permissionPrompts === 'none' && request.turnIntent === 'plan-first') {
@@ -299,10 +352,28 @@ class AcpPromptTurnWorkflow {
     if (!activeSession) throw new Error(`ACP session not found: ${request.sessionId}`)
     this.assertSessionIdle(request.sessionId)
 
-    if (this.options.assertRuntimeSessionAdmissionAvailable) {
+    if (
+      this.options.assertRuntimeSessionAdmissionAvailable &&
+      (mode.kind !== 'app-continuation' || !this.options.waitForRuntimeSessionTerminalWrites)
+    ) {
       await this.options.assertRuntimeSessionAdmissionAvailable(request.sessionId)
     }
     let reservation = this.reserve(request)
+    if (mode.kind === 'app-continuation' && this.options.waitForRuntimeSessionTerminalWrites) {
+      try {
+        await this.options.waitForRuntimeSessionTerminalWrites(
+          request.sessionId,
+          reservation.signal
+        )
+        reservation.signal.throwIfAborted()
+      } catch (error) {
+        if (reservation.signal.aborted)
+          await this.options.interactions.cancellationCheckpoint(reservation)
+        this.options.interactions.release(reservation)
+        if (reservation.signal.aborted) return { stopReason: 'cancelled' }
+        throw error
+      }
+    }
     let plan: AcpPromptTurnPlanContext
     let skill: TurnSkillHandle
     try {
@@ -370,15 +441,20 @@ class AcpPromptTurnWorkflow {
           entry?.attachment?.providerSessionId ?? snapshot?.providerSessionId
         const projectId = this.options.resolveProjectId(request.sessionId)
         await this.options.disconnectForReload()
-        const resumed = await this.options.resumeAfterReload({
-          sessionId: request.sessionId,
-          ...(providerSessionId ? { providerSessionId } : {}),
-          cwd: snapshot?.cwd ?? this.options.currentCwd(),
-          projectId,
-          permissionProfile:
-            snapshot?.permissionProfile?.selectedProfile ?? DEFAULT_PERMISSION_PROFILE,
-          ...(request.memoryEnabled !== undefined ? { memoryEnabled: request.memoryEnabled } : {})
-        })
+        const resumed = await this.options.resumeAfterReload(
+          {
+            sessionId: request.sessionId,
+            ...(providerSessionId ? { providerSessionId } : {}),
+            cwd: snapshot?.cwd ?? this.options.currentCwd(),
+            projectId,
+            permissionProfile:
+              snapshot?.permissionProfile?.selectedProfile ?? DEFAULT_PERMISSION_PROFILE,
+            ...(request.memoryEnabled !== undefined ? { memoryEnabled: request.memoryEnabled } : {})
+          },
+          (release) => {
+            cancellation.releaseReloadStartup = release
+          }
+        )
         if (cancellation.cancelled) {
           skill.close('reload-restored')
           this.options.interactions.release(reservation)
@@ -415,36 +491,127 @@ class AcpPromptTurnWorkflow {
     }
 
     let interaction: AcpPromptSessionInteractionScope | undefined
+    const traceThisRun =
+      mode.kind === 'user' && mode.runtimeReviewOwner === 'task' && requiresTaskRunTracing(request)
     let admittedRequest = request
+    let preDispatchOutcome: AcpPromptFinalizationOutcome | undefined
     try {
       interaction = this.options.interactions.activatePrompt(reservation)
+      // Activate the prompt before releasing startup protection so reconnect never sees an idle gap.
+      this.releaseReloadStartup(cancellation, 'prompt-activated')
+      if (traceThisRun) {
+        // Skill preparation can replace the helper after Task admission.
+        await assertTaskRunTracingReady(
+          this.options.environment.backend().framework.id,
+          this.options.environment.connection?.()
+        )
+        if ((await this.checkpoint(interaction)) === 'cancelled') {
+          notebookExecutionIntent(request)?.abandonUserExecution()
+          skill.close('cancelled')
+          this.options.interactions.release(interaction)
+          return { stopReason: 'cancelled' }
+        }
+        if (!this.isCurrent({ request, session: activeSession, interaction }))
+          throw new Error('ACP prompt interaction is no longer active')
+      }
       const admittedPlan = this.options.plan.admit(request, interaction, plan)
       plan = admittedPlan instanceof Promise ? await admittedPlan : admittedPlan
       // Admission-dependent state may commit only while this interaction owns the Session. A
       // rejected commit releases ownership below without publishing prompt start or dispatching.
       const admittedProvenanceContext = await onPromptAdmitted?.()
       if (admittedProvenanceContext) {
-        this.options.interactions.updatePromptProvenance(interaction, admittedProvenanceContext)
+        this.options.interactions.updatePromptProvenance(
+          interaction,
+          this.taskProvenance(request, admittedProvenanceContext)
+        )
         admittedRequest = { ...request, provenanceContext: admittedProvenanceContext }
       }
-      if (this.options.beginRuntimeSessionTurn) {
-        await this.options.beginRuntimeSessionTurn(
-          admittedRequest,
-          interaction.turnToken,
-          mode.kind === 'user' ? (mode.runtimeReviewOwner ?? 'renderer') : 'renderer',
-          mode.kind === 'app-continuation' ? mode.planDelivery?.commandId : undefined,
-          mode.kind === 'app-continuation' ? mode.delegatedMessageId : undefined,
-          mode.kind === 'application'
-            ? { text: admittedRequest.text ?? '', attribution: mode.attribution }
-            : undefined,
-          mode.kind === 'app-continuation'
-        )
+      const notebookPreparation = this.options.environment.prepareNotebookIntent?.(
+        admittedRequest,
+        mode,
+        interaction.signal
+      )
+      const notebookContinuation = notebookPreparation && (await notebookPreparation)
+      const assertInteractionCurrent = (): void => {
+        if (this.options.interactions.current(request.sessionId) !== interaction)
+          throw new Error('ACP prompt interaction is no longer active')
+        notebookContinuation?.assertCurrent()
       }
-      this.options.registry.select(admittedRequest.sessionId)
-      this.options.recordAdmittedPrompt(admittedRequest)
+      // The coordinator retains the original object for automatic Reviewer/settlement work.
+      // Copy only Main-owned symbols, never wire metadata, onto that retained request.
+      const intent = notebookExecutionIntent(admittedRequest)
+      if (intent) markNotebookExecutionIntent(request, intent)
+      if (this.options.beginRuntimeSessionTurn) {
+        try {
+          await this.options.beginRuntimeSessionTurn(
+            admittedRequest,
+            interaction.turnToken,
+            mode.kind === 'user' ? (mode.runtimeReviewOwner ?? 'renderer') : 'renderer',
+            mode.kind === 'app-continuation' ? mode.planDelivery?.commandId : undefined,
+            mode.kind === 'app-continuation' ? mode.delegatedMessageId : undefined,
+            mode.kind === 'application'
+              ? {
+                  text: admittedRequest.text ?? '',
+                  attribution: mode.attribution,
+                  ...(mode.beforeSessionWrite
+                    ? { beforeSessionWrite: mode.beforeSessionWrite }
+                    : {})
+                }
+              : undefined,
+            mode.kind === 'app-continuation',
+            mode.kind === 'app-continuation' || notebookContinuation
+              ? {
+                  signal: notebookContinuation?.signal ?? interaction.signal,
+                  assertCurrent: assertInteractionCurrent
+                }
+              : undefined
+          )
+        } catch (error) {
+          if (mode.kind === 'application' && mode.attribution.feature === 'schedule')
+            throw new SessionPromptAdmissionError('The scheduled prompt could not be admitted.', {
+              cause: error
+            })
+          throw error
+        }
+      }
+      if (notebookContinuation) {
+        try {
+          assertInteractionCurrent()
+          notebookContinuation.commit()
+          const continuation = notebookExecutionIntent(admittedRequest)
+          if (continuation) markNotebookExecutionIntent(request, continuation)
+        } catch (error) {
+          if (!this.options.beginRuntimeSessionTurn) throw error
+          preDispatchOutcome = notebookContinuation.signal.aborted
+            ? { kind: 'not-dispatched' }
+            : { kind: 'failed', error }
+        }
+      }
+      if (!preDispatchOutcome) {
+        // Admit replay from the request before the prompt merges any Side Chat advisory.
+        if (
+          admittedRequest.contextReset ||
+          admittedRequest.historyPreamble ||
+          admittedRequest.historyAttachments?.length ||
+          admittedRequest.historyImages?.length
+        ) {
+          const entry = this.options.registry.lookup(admittedRequest.sessionId)
+          if (entry?.attachment?.session === activeSession) entry.aggregate.clearFreshMainContext()
+        }
+        this.options.registry.select(admittedRequest.sessionId)
+        this.options.recordAdmittedPrompt(admittedRequest)
+      }
     } catch (error) {
-      skill.close(rejectedSkillOutcome)
-      this.options.interactions.release(interaction ?? reservation)
+      notebookExecutionIntent(admittedRequest)?.abandonUserExecution()
+      const scope = interaction ?? reservation
+      const cancelled = mode.kind === 'app-continuation' && scope.signal.aborted
+      skill.close(cancelled ? 'cancelled' : rejectedSkillOutcome)
+      try {
+        if (cancelled) await this.options.interactions.cancellationCheckpoint(scope)
+      } finally {
+        this.options.interactions.release(scope)
+      }
+      if (cancelled) return { stopReason: 'cancelled' }
       if (mode.kind === 'app-continuation' && mode.delegatedMessageId) {
         throw new DelegateMessagePreAcceptanceError(
           error instanceof Error ? error.message : String(error),
@@ -454,26 +621,35 @@ class AcpPromptTurnWorkflow {
       throw error
     }
 
-    this.safeCallback('prompt-start callback failed', () =>
-      this.options.onPromptStarted(request.sessionId, interaction.turnToken, mode.promptAttemptId)
+    if (!preDispatchOutcome) {
+      this.safeCallback('prompt-start callback failed', () =>
+        this.options.onPromptStarted(request.sessionId, interaction.turnToken, mode.promptAttemptId)
+      )
+      this.options.emitState()
+      log.info('prompt start', {
+        sessionId: request.sessionId,
+        textLength: request.text?.length ?? 0
+      })
+    }
+    return this.executeTurn(
+      {
+        request: admittedRequest,
+        traceThisRun,
+        connectionGeneration: this.options.environment.connectionGeneration?.() ?? 0,
+        mode,
+        session: activeSession,
+        interaction,
+        skill,
+        plan
+      },
+      preDispatchOutcome
     )
-    this.options.emitState()
-    log.info('prompt start', {
-      sessionId: request.sessionId,
-      textLength: request.text?.length ?? 0
-    })
-    return this.executeTurn({
-      request: admittedRequest,
-      connectionGeneration: this.options.environment.connectionGeneration?.() ?? 0,
-      mode,
-      session: activeSession,
-      interaction,
-      skill,
-      plan
-    })
   }
 
-  private async executeTurn(turn: AcpActivatedPromptTurn): Promise<PromptResponse> {
+  private async executeTurn(
+    turn: AcpActivatedPromptTurn,
+    preDispatchOutcome?: AcpPromptFinalizationOutcome
+  ): Promise<PromptResponse> {
     const { request, session, interaction, skill } = turn
     const {
       artifacts,
@@ -493,6 +669,7 @@ class AcpPromptTurnWorkflow {
     const eventIdentity = interaction.promptMessageId
       ? { promptMessageId: interaction.promptMessageId }
       : {}
+    let promptBackend: AcpBackendGenerationView | undefined
     let artifact: ArtifactTurnHandle | undefined
     let prepared: PreparedPromptHandle | undefined
     let context: ContextWindowTurnHandle | undefined
@@ -500,6 +677,7 @@ class AcpPromptTurnWorkflow {
     let skillStarted = false
     let skillFinalized = false
     let userMessageEmitted = false
+    let notebookProviderDispatched = false
     let sideChatRelay: ReturnType<NonNullable<typeof env.sideChatRelays>['claim']>
     let sideChatRelaySettled = false
     const notebookWorkingFiles = new NotebookWorkingFileObserver()
@@ -520,6 +698,7 @@ class AcpPromptTurnWorkflow {
         ...(turn.mode.kind === 'application' ? { attribution: turn.mode.attribution } : {})
       })
     }
+    let scheduleTurn: { ref: string; close: () => void } | undefined
     const execute = async (): Promise<ProviderPromptOutcome> => {
       artifact = await artifacts.open(sessionId, turnToken, request.provenanceContext)
       if ((await this.checkpoint(interaction)) === 'cancelled') {
@@ -536,8 +715,21 @@ class AcpPromptTurnWorkflow {
               .join('\n\n')
           }
         : request
-      const snapshot = registry.lookup(sessionId)?.aggregate.snapshot()
+      const aggregate = registry.lookup(sessionId)?.aggregate
+      const snapshot = aggregate?.snapshot()
+      if (turn.mode.kind === 'user' && turn.mode.runtimeReviewOwner === 'task')
+        await env.prepareTaskNotebookRuntime?.(
+          request,
+          snapshot?.cwd ?? this.options.currentCwd(),
+          interaction.signal
+        )
       const backend = env.backend()
+      promptBackend = backend
+      const visibleUserPrompt =
+        turn.mode.kind === 'user' &&
+        turn.mode.runtimeReviewOwner !== 'task' &&
+        !request.continuation &&
+        !request.suppressUserMessage
       const planContext =
         turn.plan.active ?? turn.plan.protectedPending ?? turn.plan.protectedRejected
       // Only an explicit user send carries the notice; continuations never consume it.
@@ -547,11 +739,8 @@ class AcpPromptTurnWorkflow {
           : undefined
       prepared = await preparation.prepare({
         request: preparationRequest,
-        classificationEnabled:
-          turn.mode.kind === 'user' &&
-          turn.mode.runtimeReviewOwner !== 'task' &&
-          !request.continuation &&
-          !request.suppressUserMessage,
+        classificationEnabled: visibleUserPrompt,
+        markUserPromptText: visibleUserPrompt,
         connectionGeneration: turn.connectionGeneration,
         backend,
         tooling: env.tooling(),
@@ -564,6 +753,8 @@ class AcpPromptTurnWorkflow {
         skillImportEnabled: env.skillImportEnabled(),
         skillImportTurnToken: turnToken,
         turnSkill: skill,
+        omitMainScopeGuidance: () =>
+          aggregate?.activeSession() === session && aggregate.isFreshMainContext(),
         selectedComputeHostIds: env.resolveComputeExecutionTargetIds?.(sessionId) ?? [],
         ...(planContext
           ? { protectedContext: formatPlanProtectedContext(planContext, turn.plan.source) }
@@ -596,33 +787,128 @@ class AcpPromptTurnWorkflow {
         skillStarted = true
       }
       const promptSnapshot = registry.lookup(sessionId)?.aggregate.snapshot()
-      const promptBackend = env.backend()
+      promptBackend = env.backend()
       const framework = promptBackend.framework
       const cwd = promptSnapshot?.cwd ?? this.options.currentCwd()
+      const provenance = request.provenanceContext
+      const scheduled =
+        turn.mode.kind === 'application' && turn.mode.attribution.feature === 'schedule'
+          ? turn.mode.attribution
+          : undefined
+      if (
+        this.options.schedules &&
+        (env.role?.() ?? 'primary') === 'primary' &&
+        !snapshot?.specialistId &&
+        !request.continuation &&
+        !request.suppressUserMessage &&
+        (scheduled || (turn.mode.kind === 'user' && turn.mode.runtimeReviewOwner !== 'task')) &&
+        provenance?.agentFrameId &&
+        provenance.messageBranchId
+      ) {
+        const origin = scheduled
+          ? await this.options.schedules.originForOccurrence(
+              scheduled.occurrenceId,
+              this.options.resolveProjectId(sessionId),
+              sessionId
+            )
+          : undefined
+        scheduleTurn = this.options.schedules.open({
+          promptMessageId: provenance.promptMessageId,
+          target: {
+            projectId: this.options.resolveProjectId(sessionId),
+            sessionId,
+            agentFrameId: provenance.agentFrameId,
+            messageBranchId: provenance.messageBranchId
+          },
+          isCurrent: () =>
+            !interaction.signal.aborted && interactions.current(sessionId) === interaction,
+          origin
+        })
+      }
       let providerContent = readyPrepared.content
       let resumeAccepted: (() => Promise<void>) | undefined
       let resumeDispatch: (() => Promise<void>) | undefined
       let resumeNotDispatched: (() => Promise<void>) | undefined
+      let publicationPrompt: string | undefined
+      let publicationAttempted = false
       let deliveryClaimed = false
       let providerDispatched = false
       let accumulatedFacts: AcpProviderTurnResult | undefined
+      let releaseNotebookBranch: (() => void) | undefined
+      const frameworkId = promptSnapshot?.frameworkId ?? framework.id
+      const resolveProjectTracing = this.options.resolveProjectTracing
       const executeProviderTurn = (): Promise<ProviderPromptOutcome> =>
         executor.execute({
           session,
-          content: providerContent,
+          content: scheduleTurn
+            ? [
+                ...(typeof providerContent === 'string'
+                  ? [{ type: 'text' as const, text: providerContent }]
+                  : providerContent),
+                {
+                  type: 'text',
+                  ...((promptSnapshot?.frameworkId ?? framework.id) === 'open-science-agent'
+                    ? { _meta: { [SCHEDULE_TURN_META]: scheduleTurn.ref } }
+                    : {}),
+                  text: `\n\nUse Schedule tools when requested. For research, connector calls or summaries, create a task with name, message and rule; use script only for explicitly requested code. Do not wrap arguments in draft or action. ${(promptSnapshot?.frameworkId ?? framework.id) === 'open-science-agent' ? 'The host supplies the turn identity and creation request ID; do not pass either.' : 'Supply this private turnRef in Schedule calls: ' + scheduleTurn.ref + '. For creation supply a stable requestId and reuse it for retries. Do not repeat the reference in replies.'}${scheduled ? ' This wake belongs to schedule ' + scheduled.scheduleId + '. Report the result normally. One-time tasks complete automatically after a successful run; recurring tasks keep their schedule. Do not call close to mark this run complete. Use manage_current_schedule only to change the next run time or intentionally cancel future runs; close records the task as cancelled and does not stop this running turn.' : ''}`
+                }
+              ]
+            : providerContent,
           cwd,
-          frameworkId: promptSnapshot?.frameworkId ?? framework.id,
+          frameworkId,
+          signal: interaction.signal,
+          cancellationCheckpoint: () => this.checkpoint(interaction),
+          ...(turn.traceThisRun
+            ? { authorizeHarnessTracing: true as const }
+            : frameworkId === 'open-science-agent' && resolveProjectTracing
+              ? {
+                  authorizeHarnessTracing: async (): Promise<boolean> => {
+                    const projectId = registry.lookup(sessionId)?.aggregate.snapshot().projectId
+                    return projectId ? resolveProjectTracing(projectId) : false
+                  }
+                }
+              : {}),
           ...(!accumulatedFacts && readyPrepared.preDispatchModelCalls
             ? { preDispatchModelCalls: readyPrepared.preDispatchModelCalls }
             : {}),
           isCurrent: () => this.isCurrent(turn),
+          isUserStopped: () => interactions.isCancellationAccepted(interaction, 'user'),
           beforeDispatch: async () => {
             if ((await this.checkpoint(interaction)) === 'cancelled') return 'cancelled'
+            if (publicationPrompt && artifact) {
+              // The provider slot may have been queued. Revalidate the same execution
+              // against durable session state before issuing another write capability.
+              if (!this.isCurrent(turn)) return 'cancelled'
+              await this.options.beginRuntimeSessionTurn?.(
+                request,
+                turnToken,
+                turn.mode.kind === 'user'
+                  ? (turn.mode.runtimeReviewOwner ?? 'renderer')
+                  : 'renderer'
+              )
+              const promptMessageId = artifacts.promptMessageIdFor(artifact)
+              await artifacts.dispose(artifact)
+              artifact = undefined
+              if ((await this.checkpoint(interaction)) === 'cancelled' || !this.isCurrent(turn))
+                return 'cancelled'
+              artifact = await artifacts.open(
+                sessionId,
+                turnToken,
+                request.provenanceContext ?? (promptMessageId ? { promptMessageId } : undefined)
+              )
+            }
             await env.beforePromptDispatch?.({
               appSessionId: sessionId,
               framework,
               providerSessionId: session.sessionId,
               cwd,
+              request,
+              signal: interaction.signal,
+              assertCurrent: () => {
+                interaction.signal.throwIfAborted()
+                if (!this.isCurrent(turn))
+                  throw new Error('ACP prompt interaction is no longer active')
+              },
               ...(readyPrepared.skillRuntimeAllowlist
                 ? { skillRuntimeAllowlist: readyPrepared.skillRuntimeAllowlist }
                 : {})
@@ -640,25 +926,51 @@ class AcpPromptTurnWorkflow {
               await resumeDispatch()
               deliveryClaimed = true
             }
-            const dispatch = await this.checkpoint(interaction)
-            // Mark the boundary before calling the adapter: a synchronous throw from
-            // session.prompt cannot prove that no request left the process.
-            if (dispatch !== 'cancelled' && turn.mode.kind === 'app-continuation') {
+            return this.checkpoint(interaction)
+          },
+          onDispatchAttempt: () => {
+            releaseNotebookBranch = env.observeNotebookExecutionLoop?.({
+              appSessionId: sessionId,
+              providerSessionId: session.sessionId,
+              request,
+              signal: interaction.signal,
+              assertCurrent: () => {
+                interaction.signal.throwIfAborted()
+                if (!this.isCurrent(turn)) throw new Error('Notebook Provider dispatch ended.')
+              }
+            })
+            // A synchronous throw from session.prompt cannot prove that no request left.
+            if (turn.mode.kind === 'app-continuation') {
               turn.mode.onProviderDispatched?.()
             }
-            return dispatch
           },
           onDispatched: () => {
             providerDispatched = true
+            notebookProviderDispatched = true
+            env.commitNotebookDispatch?.(sessionId)
+            notebookExecutionIntent(request)?.commitUserExecution()
           },
-          captureStop: () => {
+          captureStop: (response) => {
             if (plan.isProviderPaused?.(interaction)) {
               plan.providerStopped?.(interaction)
               return true
             }
+            if (
+              response.stopReason === 'end_turn' &&
+              artifact &&
+              !publicationAttempted &&
+              turn.mode.kind !== 'app-continuation' &&
+              env.tooling().artifacts
+            ) {
+              const files = notebookWorkingFiles.snapshot()
+              if (files.length)
+                publicationPrompt = env.artifactPublicationPrompt?.(sessionId, files)
+              if (publicationPrompt) return true
+            }
             return interactions.captureTerminal(interaction, 'stop')
           },
           onAccepted: async () => {
+            if (publicationPrompt) return
             authorizationNotice?.commit()
             if (resumeAccepted) {
               const accept = resumeAccepted
@@ -723,6 +1035,8 @@ class AcpPromptTurnWorkflow {
         try {
           outcome = await this.options.serialization.run(framework, executeProviderTurn)
         } finally {
+          releaseNotebookBranch?.()
+          releaseNotebookBranch = undefined
           if (deliveryClaimed && !providerDispatched) await resumeNotDispatched?.()
         }
         if (outcome.kind !== 'stopped') {
@@ -739,6 +1053,26 @@ class AcpPromptTurnWorkflow {
         accumulatedFacts = accumulatedFacts
           ? combineProviderPromptFacts(accumulatedFacts, outcome.facts)
           : outcome.facts
+        if (publicationPrompt && !publicationAttempted && artifact) {
+          publicationAttempted = true
+          // Drain outstanding writes before deciding whether this run is empty. A sealed
+          // run with files is reused by the finalizer, including its existing claim.
+          const sealed = await artifacts.sealForPublication(artifact).catch((error: unknown) => {
+            // Leave publication failures to the normal finalizer and its bounded retry.
+            log.warn('could not check Notebook artifact publication', {
+              sessionId,
+              ...errorLogFields(error)
+            })
+          })
+          if (sealed === 'empty') {
+            providerContent = publicationPrompt
+            resumeDispatch = undefined
+            resumeNotDispatched = undefined
+            continue
+          }
+          if (!interactions.captureTerminal(interaction, 'stop'))
+            return { kind: 'superseded', response: outcome.response }
+        }
         if (!plan.isProviderPaused?.(interaction)) {
           return { ...outcome, facts: accumulatedFacts }
         }
@@ -752,6 +1086,7 @@ class AcpPromptTurnWorkflow {
           interactions.captureTerminal(interaction, 'cancelled')
           return { kind: 'stopped', response: { stopReason: 'cancelled' }, facts: accumulatedFacts }
         }
+        publicationPrompt = undefined
         providerContent = resumed.content
         resumeAccepted = resumed.accepted
         resumeDispatch = resumed.dispatch
@@ -760,16 +1095,20 @@ class AcpPromptTurnWorkflow {
     }
     let outcome: AcpPromptFinalizationOutcome
     try {
-      outcome = await execute()
+      if (preDispatchOutcome?.kind === 'not-dispatched') await this.checkpoint(interaction)
+      outcome = preDispatchOutcome ?? (await execute())
     } catch (error) {
       outcome = Object.freeze({ kind: 'failed', error })
+    } finally {
+      scheduleTurn?.close()
     }
+    if (!notebookProviderDispatched) notebookExecutionIntent(request)?.abandonUserExecution()
     if (sideChatRelay && !sideChatRelaySettled) {
       sideChatRelaySettled = true
       sideChatRelay.restore()
     }
-    const model = env.backend().session.model
-    const response = await finalizer.finalize(
+    const model = promptBackend?.context.model ?? promptBackend?.session.model
+    return finalizer.finalize(
       {
         sessionId,
         ...eventIdentity,
@@ -780,6 +1119,7 @@ class AcpPromptTurnWorkflow {
         ...(context ? { context } : {}),
         skill,
         ...(model ? { model } : {}),
+        providerName: promptBackend?.providerName,
         emitUserMessage,
         emitArtifact: (onPublished) => artifacts.publish(sessionId, artifact, onPublished),
         disposeArtifact: () => artifacts.dispose(artifact),
@@ -816,24 +1156,15 @@ class AcpPromptTurnWorkflow {
       },
       outcome
     )
-    const unpublishedFiles = notebookWorkingFiles.snapshot()
-    if (
-      response.stopReason === 'end_turn' &&
-      turn.mode.kind !== 'app-continuation' &&
-      env.tooling().artifacts &&
-      artifacts.publicationCount(artifact) === 0 &&
-      unpublishedFiles.length > 0
-    ) {
-      this.safeCallback('artifact publication continuation callback failed', () =>
-        env.requestArtifactPublicationContinuation?.({
-          permissionPrompts: request.permissionPrompts,
-          sessionId,
-          provenanceContext: request.provenanceContext,
-          files: unpublishedFiles
-        })
-      )
-    }
-    return response
+  }
+
+  private releaseReloadStartup(
+    request: AcpPromptRequestState,
+    reason: Parameters<AcpReloadStartupRelease>[0]
+  ): void {
+    const release = request.releaseReloadStartup
+    request.releaseReloadStartup = undefined
+    release?.(reason)
   }
 
   private activeSession(sessionId: string): ActiveSession | undefined {
@@ -854,7 +1185,7 @@ class AcpPromptTurnWorkflow {
       kind: 'prompt',
       ...(request.permissionPrompts ? { permissionPrompts: request.permissionPrompts } : {}),
       promptMessageId: request.provenanceContext?.promptMessageId,
-      provenanceContext: request.provenanceContext,
+      provenanceContext: this.taskProvenance(request, request.provenanceContext),
       ...(request.memoryEnabled !== undefined ? { memoryEnabled: request.memoryEnabled } : {}),
       turnToken: request.continuation?.originatingTurnToken,
       ...(request.referencedSessions?.length
@@ -865,13 +1196,26 @@ class AcpPromptTurnWorkflow {
     })
   }
 
+  private taskProvenance(
+    request: AcpPromptRequest,
+    provenance: AcpPromptRequest['provenanceContext']
+  ): AcpPromptRequest['provenanceContext'] {
+    if (!provenance) return undefined
+    const { taskRunId: _untrusted, ...context } = provenance
+    void _untrusted
+    const taskRunId = taskPromptOwnerOf(request)
+    return taskRunId ? { ...context, taskRunId } : context
+  }
+
   private checkpoint(
     interaction: AcpPromptSessionInteractionScope
   ): Promise<'active' | 'cancelled'> {
     return this.options.interactions.cancellationCheckpoint(interaction)
   }
 
-  private isCurrent(turn: AcpActivatedPromptTurn): boolean {
+  private isCurrent(
+    turn: Pick<AcpActivatedPromptTurn, 'request' | 'session' | 'interaction'>
+  ): boolean {
     return (
       this.options.interactions.current(turn.request.sessionId) === turn.interaction &&
       this.activeSession(turn.request.sessionId) === turn.session

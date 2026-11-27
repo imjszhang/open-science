@@ -138,139 +138,6 @@ const createCompletedPlanProjection = (
 })
 
 describe('session store', () => {
-  it('keeps research ownership across startup, stale hydration and metadata receipts', () => {
-    useSessionStore.setState(createInitialSessionState())
-    const membership = {
-      sourceProjectId: 'project-1',
-      sourceSessionId: 'source-1',
-      sourceImportId: 'import-1',
-      sourceTitle: 'Study'
-    }
-    const persisted: PersistedChatSession = {
-      id: 'discussion',
-      projectId: 'project-1',
-      title: 'Question',
-      cwd: '',
-      status: 'idle',
-      messages: [],
-      createdAt: 1,
-      updatedAt: 1,
-      revision: 3,
-      researchMembership: membership
-    }
-    useSessionStore.getState().hydrateSessionSummaries(
-      [
-        {
-          number: 1,
-          id: persisted.id,
-          projectId: persisted.projectId,
-          title: persisted.title,
-          status: 'idle',
-          presentedStatus: 'idle',
-          pinned: false,
-          revision: 3,
-          activeMessageCount: 0,
-          artifactCount: 0,
-          filesRevision: 0,
-          createdAt: 1,
-          updatedAt: 1,
-          needsStartupRecovery: false,
-          researchMembership: membership
-        }
-      ],
-      undefined
-    )
-    expect(useSessionStore.getState().sessions[0].contentLoaded).toBe(false)
-    expect(useSessionStore.getState().sessions[0].researchMembership).toEqual(membership)
-    useSessionStore
-      .getState()
-      .upsertPersistedSession({ ...persisted, revision: 2, researchMembership: undefined })
-    expect(useSessionStore.getState().sessions[0].researchMembership).toEqual(membership)
-    const source = useSessionStore.getState().sessions[0]
-    useSessionStore.getState().applyDurableSessionProjection({
-      source,
-      session: { ...persisted, revision: 4, researchMembership: undefined },
-      mode: 'runtime-context-authority'
-    })
-    expect(useSessionStore.getState().sessions[0].researchMembership).toBeUndefined()
-    useSessionStore.getState().upsertPersistedSession(persisted)
-    expect(useSessionStore.getState().sessions[0].researchMembership).toBeUndefined()
-  })
-
-  it('projects import identity before content loading without persisting the summary marker', () => {
-    useSessionStore.setState(createInitialSessionState())
-    useSessionStore.getState().hydrateSessionSummaries(
-      [
-        {
-          number: 1,
-          id: 'source',
-          projectId: 'project',
-          title: 'Study',
-          status: 'idle',
-          presentedStatus: 'idle',
-          pinned: false,
-          revision: 1,
-          activeMessageCount: 0,
-          artifactCount: 0,
-          filesRevision: 0,
-          createdAt: 1,
-          updatedAt: 1,
-          needsStartupRecovery: false,
-          importedResearch: { importId: 'import-1' }
-        }
-      ],
-      undefined
-    )
-    expect(useSessionStore.getState().sessions[0].importedResearch).toEqual({
-      importId: 'import-1'
-    })
-    useSessionStore.getState().upsertPersistedSession({
-      id: 'source',
-      projectId: 'project',
-      title: 'Study',
-      cwd: '',
-      status: 'idle',
-      messages: [],
-      createdAt: 1,
-      updatedAt: 1,
-      revision: 1,
-      packageOrigin: {
-        importId: 'import-1',
-        sourceProjectId: 'original-project',
-        sourceSessionId: 'original-session',
-        importedAt: 1,
-        manifestChecksum: 'a'.repeat(64)
-      }
-    })
-    const loaded = useSessionStore.getState().sessions[0]
-    expect(loaded.importedResearch).toEqual({ importId: 'import-1' })
-    expect(toPersistedSession(loaded)).not.toHaveProperty('importedResearch')
-  })
-
-  it('attaches captured research ownership only to the first new message', () => {
-    useSessionStore.setState(createInitialSessionState())
-    const researchMembership = {
-      sourceProjectId: 'project',
-      sourceSessionId: 'source',
-      sourceImportId: 'import',
-      sourceTitle: 'Study'
-    }
-    const pending = useSessionStore.getState().appendPendingUserMessage({
-      projectId: 'project',
-      content: 'Question',
-      researchMembership,
-      preserveSelection: true
-    })!
-    expect(useSessionStore.getState().selectedSessionId).toBeUndefined()
-    expect(useSessionStore.getState().sessions[0].researchMembership).toEqual(researchMembership)
-    useSessionStore.getState().appendUserMessage({
-      sessionId: pending.sessionId,
-      content: 'Reference another study',
-      researchMembership: { ...researchMembership, sourceSessionId: 'other' }
-    })
-    expect(useSessionStore.getState().sessions[0].researchMembership).toEqual(researchMembership)
-  })
-
   it('keeps imported research browsable and archivable without enabling execution or edits', () => {
     const session = {
       status: 'idle' as const,
@@ -820,27 +687,39 @@ describe('session store', () => {
     })
   })
 
-  it('allows a failed creation to retry and change Agent configuration without unlocking branches', () => {
-    const failed = { status: 'error' as const, isPending: true }
-    expect(projectSessionActionability(failed).actions).toMatchObject({
-      startTurn: { allowed: true },
-      changeAgentControls: { allowed: true },
-      changeAutoReview: { allowed: false, disabledReason: 'session-pending' },
-      changeSpecialist: { allowed: false, disabledReason: 'session-pending' },
-      changeMemory: { allowed: false, disabledReason: 'session-pending' },
-      branchFromMessage: { allowed: false, disabledReason: 'session-pending' }
-    })
-    for (const facts of [
-      { hasRunningWork: true },
-      { rootPermissionPending: true },
-      { credentialPending: true },
-      { elicitationPending: true },
-      { planPending: true }
-    ]) {
-      const projection = projectSessionActionability(failed, facts)
-      expect(projection.actions.startTurn.allowed).toBe(false)
-      expect(projection.actions.changeAgentControls.allowed).toBe(false)
+  it.each(['error', 'idle'] as const)(
+    'allows a retryable creation in %s to retry and change Agent configuration without unlocking branches',
+    (status) => {
+      const failed = { status, isPending: true, pendingRetryable: true as const }
+      expect(projectSessionActionability(failed).actions).toMatchObject({
+        startTurn: { allowed: true },
+        changeAgentControls: { allowed: true },
+        changeAutoReview: { allowed: false, disabledReason: 'session-pending' },
+        changeSpecialist: { allowed: false, disabledReason: 'session-pending' },
+        changeMemory: { allowed: false, disabledReason: 'session-pending' },
+        branchFromMessage: { allowed: false, disabledReason: 'session-pending' }
+      })
+      for (const facts of [
+        { hasRunningWork: true },
+        { rootPermissionPending: true },
+        { credentialPending: true },
+        { elicitationPending: true },
+        { planPending: true }
+      ]) {
+        const projection = projectSessionActionability(failed, facts)
+        expect(projection.actions.startTurn.allowed).toBe(false)
+        expect(projection.actions.changeAgentControls.allowed).toBe(false)
+      }
     }
+  )
+
+  it('does not infer pending creation retryability from an error status', () => {
+    expect(projectSessionActionability({ status: 'error', isPending: true }).actions).toMatchObject(
+      {
+        startTurn: { allowed: false, disabledReason: 'session-pending' },
+        changeAgentControls: { allowed: false, disabledReason: 'session-pending' }
+      }
+    )
   })
 
   it('keeps replay-independent Session actions available while history replay is pending', () => {
@@ -2270,6 +2149,62 @@ describe('session store', () => {
       expect(current.unsavedTitle).toBe(editedField === 'title' ? true : undefined)
     }
   )
+
+  it('adopts durable question authority when a summary is hydrated', () => {
+    useSessionStore.getState().hydrateSessionSummaries(
+      [
+        {
+          id: 'session-1',
+          number: 1,
+          projectId: 'project-1',
+          title: 'Question',
+          status: 'idle',
+          presentedStatus: 'idle',
+          pinned: false,
+          revision: 1,
+          filesRevision: 0,
+          activeMessageCount: 1,
+          artifactCount: 0,
+          createdAt: 1,
+          updatedAt: 1,
+          needsStartupRecovery: false
+        }
+      ],
+      undefined
+    )
+    useSessionStore.getState().upsertPersistedSession({
+      id: 'session-1',
+      projectId: 'project-1',
+      title: 'Question',
+      cwd: '/workspace',
+      status: 'waiting-for-user',
+      revision: 2,
+      messages: [],
+      createdAt: 1,
+      updatedAt: 2,
+      activities: [
+        {
+          id: 'choice',
+          kind: 'tool',
+          title: 'Question',
+          status: 'in_progress',
+          eventIds: [],
+          sortIndex: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          elicitation: {
+            message: 'Choose',
+            fields: [],
+            state: 'pending',
+            durable: { kind: 'agent-user-choice', requestId: 'choice-1' }
+          }
+        }
+      ]
+    })
+    const session = useSessionStore.getState().sessions[0]
+    expect(session.interactionState?.elicitation).toBe(true)
+    expect(projectSessionActionability(session).blockingInteraction).toBe('elicitation')
+  })
 
   it('preserves pending summary metadata edits when lazy hydration finishes', () => {
     useSessionStore.getState().hydrateSessionSummaries(
@@ -5169,7 +5104,7 @@ describe('session store', () => {
     })
   })
 
-  it('derives errorReportable from the message when no explicit flag is passed', () => {
+  it('classifies operation failures when no classification is supplied', () => {
     useSessionStore.getState().appendUserMessage({
       sessionId: 'transport-session-1',
       content: 'Read the files'
@@ -5177,13 +5112,13 @@ describe('session store', () => {
 
     // An opaque/internal failure with no crafted-message match stays reportable.
     useSessionStore.getState().failRun('transport-session-1', 'Agent session could not be created.')
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(true)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('internal')
 
     // An app-crafted reminder is recognized by its exact text and is not reportable.
     useSessionStore
       .getState()
       .failRun('transport-session-1', 'Session workspace is missing; start a new conversation.')
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(false)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('environment')
 
     // Claude Code's unreachable-API wrapper is recognized without an explicit flag (createSession /
     // persisted pre-flag sessions).
@@ -5193,7 +5128,7 @@ describe('session store', () => {
         'transport-session-1',
         'Internal error: API Error: Unable to connect to API (ConnectionRefused)'
       )
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(false)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('service')
   })
 
   it('honors an explicit reportable flag (the runtime tags a model-provider failure)', () => {
@@ -5205,9 +5140,9 @@ describe('session store', () => {
     // A model-provider failure: opaque text that WOULD derive reportable=true, but the ACP layer
     // structurally tagged it non-reportable, and the explicit flag wins.
     useSessionStore.getState().failRun('transport-session-1', 'Invalid API key', {
-      reportable: false
+      failure: { category: 'service' as const, diagnostics: {} }
     })
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(false)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('service')
   })
 
   it('clears errorReportable when a new run starts, so a later error cannot inherit it', () => {
@@ -5217,21 +5152,21 @@ describe('session store', () => {
     })
     // A model-provider failure hides the report button.
     useSessionStore.getState().failRun('transport-session-1', 'Invalid API key', {
-      reportable: false
+      failure: { category: 'service' as const, diagnostics: {} }
     })
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(false)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('service')
 
     // A new turn clears the prior error + flag.
     useSessionStore.getState().appendUserMessage({
       sessionId: 'transport-session-1',
       content: 'second turn'
     })
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBeUndefined()
+    expect(useSessionStore.getState().sessions[0].failure).toBeUndefined()
 
     // A later ACP-layer failure with no explicit flag derives reportable=true — it never inherits the
     // earlier provider error's false.
     useSessionStore.getState().failRun('transport-session-1', 'Agent cancellation failed')
-    expect(useSessionStore.getState().sessions[0].errorReportable).toBe(true)
+    expect(useSessionStore.getState().sessions[0].failure?.category).toBe('internal')
   })
 
   it('records an artifact finalization error as reportable (an app-layer failure)', () => {
@@ -5241,13 +5176,13 @@ describe('session store', () => {
     })
     // Simulate a prior provider error's flag lingering, then an artifact error overwriting it.
     useSessionStore.getState().failRun('transport-session-1', 'Invalid API key', {
-      reportable: false
+      failure: { category: 'service' as const, diagnostics: {} }
     })
     useSessionStore.getState().recordArtifactError('transport-session-1', 'disk full')
 
     const session = useSessionStore.getState().sessions[0]
     expect(session.error).toContain('disk full')
-    expect(session.errorReportable).toBe(true)
+    expect(session.failure?.category).toBe('internal')
   })
 
   it('keeps artifact finalization errors visible when the run later stops', () => {
@@ -5646,7 +5581,7 @@ describe('session store', () => {
     })
     expect(session.activePlanProjection).toBeUndefined()
     expect(session.error).toBeUndefined()
-    expect(session.errorReportable).toBeUndefined()
+    expect(session.failure).toBeUndefined()
     expect(session.messages[1]).toMatchObject({ status: 'error', failedAt: expect.any(Number) })
     expect(session.activities?.[0]).toMatchObject({ status: 'failed' })
   })
@@ -7711,6 +7646,7 @@ describe('session store public contract', () => {
         'replaceMessageArtifacts',
         'replaceMessagePdfContext',
         'replaceMessageUploads',
+        'requestSessionDetailsRecovery',
         'reviseSessionFromElicitation',
         'selectSession',
         'setActivePlanProjection',
@@ -7761,6 +7697,7 @@ describe('session store public contract', () => {
       'src/renderer/src/lib/acp/workspace-runtime-save-as-skill-owner.ts',
       'src/renderer/src/lib/acp/workspace-runtime-selection-owner.ts',
       'src/renderer/src/lib/acp/workspace-runtime-session-branch-owner.ts',
+      'src/renderer/src/lib/acp/workspace-runtime-session-cleanup-owner.ts',
       'src/renderer/src/lib/acp/workspace-runtime-session-lifecycle-owner.ts',
       'src/renderer/src/lib/acp/workspace-runtime-session-memory-owner.ts',
       'src/renderer/src/lib/acp/workspace-subagent-runtime-presentation.ts',
@@ -7768,21 +7705,24 @@ describe('session store public contract', () => {
       'src/renderer/src/lib/compute/useJobAnalysisEffect.ts',
       'src/renderer/src/lib/deep-link.ts',
       'src/renderer/src/lib/preview-persistence/preview-persistence.ts',
-      'src/renderer/src/lib/research-project-entry.ts',
+      'src/renderer/src/lib/replay/timeline.ts',
       'src/renderer/src/lib/session-fork.ts',
+      'src/renderer/src/lib/session-persistence/session-history.ts',
       'src/renderer/src/lib/session-persistence/session-persistence.ts',
       'src/renderer/src/pages/home/HomePage.tsx',
       'src/renderer/src/pages/settings/ArchivedPanel.tsx',
       'src/renderer/src/pages/settings/SettingsPage.tsx',
       'src/renderer/src/pages/workspace/ArtifactProvenancePanel.tsx',
       'src/renderer/src/pages/workspace/ConversationPanel.tsx',
+      'src/renderer/src/pages/workspace/ConversationPicker.tsx',
+      'src/renderer/src/pages/workspace/DeleteSessionDialog.tsx',
+      'src/renderer/src/pages/workspace/NotebookMemoryNoticeBridge.tsx',
       'src/renderer/src/pages/workspace/NotebookPreview.tsx',
+      'src/renderer/src/pages/workspace/NotebookResourcePanel.tsx',
       'src/renderer/src/pages/workspace/PreviewFileSurface.tsx',
       'src/renderer/src/pages/workspace/ProjectComputeInbox.tsx',
-      'src/renderer/src/pages/workspace/ResearchMembershipDialog.tsx',
-      'src/renderer/src/pages/workspace/ResearchWorkspaceHeader.tsx',
-      'src/renderer/src/pages/workspace/SessionDiscussionDialog.tsx',
       'src/renderer/src/pages/workspace/SessionDiscussionSource.tsx',
+      'src/renderer/src/pages/workspace/SessionHistoryLoadButton.tsx',
       'src/renderer/src/pages/workspace/SessionReplayPreview.tsx',
       'src/renderer/src/pages/workspace/SideChatWorkbench.tsx',
       'src/renderer/src/pages/workspace/SubagentReleaseSurfaces.tsx',
@@ -7793,28 +7733,31 @@ describe('session store public contract', () => {
       'src/renderer/src/pages/workspace/WorkspaceSidebar.tsx',
       'src/renderer/src/pages/workspace/WorkspaceSidebarContainer.tsx',
       'src/renderer/src/pages/workspace/composer/SessionMentionPopup.tsx',
+      'src/renderer/src/pages/workspace/image-edit/ImageEditingProvider.tsx',
+      'src/renderer/src/pages/workspace/image-edit/ImageEditor.tsx',
+      'src/renderer/src/pages/workspace/image-edit/image-editor-state.ts',
       'src/renderer/src/pages/workspace/previews/LibraryChatButton.tsx',
       'src/renderer/src/pages/workspace/previews/PreviewToolContent.tsx',
       'src/renderer/src/pages/workspace/previews/renderers/PdfPreview.tsx',
       'src/renderer/src/pages/workspace/previews/renderers/PlanJsonPreview.tsx',
       'src/renderer/src/pages/workspace/project-file-mention.ts',
       'src/renderer/src/pages/workspace/project-files-query-model.ts',
-      'src/renderer/src/pages/workspace/project-workspace-entry.ts',
-      'src/renderer/src/pages/workspace/replay/ReplaySourceBar.tsx',
-      'src/renderer/src/pages/workspace/replay/ResearchDemoPanel.tsx',
-      'src/renderer/src/pages/workspace/replay/use-observation-question-recovery.ts',
-      'src/renderer/src/pages/workspace/research-navigation-model.ts',
+      'src/renderer/src/pages/workspace/schedules/ScheduleDialog.tsx',
+      'src/renderer/src/pages/workspace/schedules/ScheduleMessageCard.tsx',
+      'src/renderer/src/pages/workspace/schedules/SchedulePage.tsx',
+      'src/renderer/src/pages/workspace/schedules/ScheduleRunStatus.tsx',
+      'src/renderer/src/pages/workspace/schedules/use-schedule-selection.ts',
+      'src/renderer/src/pages/workspace/schedules/use-schedules.ts',
       'src/renderer/src/pages/workspace/session-plan/respond-to-session-plan.ts',
       'src/renderer/src/pages/workspace/use-pdf-context-action.ts',
       'src/renderer/src/pages/workspace/use-project-file-mention-availability.ts',
-      'src/renderer/src/pages/workspace/use-research-run-launcher.tsx',
-      'src/renderer/src/pages/workspace/use-research-run-observer.ts',
       'src/renderer/src/pages/workspace/use-side-chat-controller.ts',
       'src/renderer/src/pages/workspace/use-workspace-branch-switch-guard.ts',
       'src/renderer/src/pages/workspace/useManagedVersionWorkflow.ts',
+      'src/renderer/src/pages/workspace/useNotebookMemoryContinuation.ts',
       'src/renderer/src/pages/workspace/workspace-compute-host-access-controller.ts',
-      'src/renderer/src/pages/workspace/workspace-discussion-navigation.ts',
       'src/renderer/src/pages/workspace/workspace-message-queue-controller.ts',
+      'src/renderer/src/pages/workspace/workspace-session-actions.ts',
       'src/renderer/src/pages/workspace/workspace-session-agent-configuration-controller.ts',
       'src/renderer/src/pages/workspace/workspace-session-controller.ts',
       'src/renderer/src/pages/workspace/workspace-session-details-controller.ts',
@@ -7900,6 +7843,7 @@ describe('session store public contract', () => {
       sessions: state.sessions.map((session) => ({
         ...session,
         isPending: true,
+        pendingRetryable: true,
         pendingBindingSessionId: 'durable-seed',
         unsavedTitle: true,
         interrupted: true,
@@ -7945,6 +7889,7 @@ describe('session store public contract', () => {
     expect(durable.messages[0]).not.toHaveProperty('sortIndex')
     for (const transientKey of [
       'isPending',
+      'pendingRetryable',
       'pendingBindingSessionId',
       'unsavedTitle',
       'interrupted',
@@ -8084,7 +8029,7 @@ describe('branchInNewSession', () => {
               ...session,
               status: 'error',
               error: 'old failure',
-              errorReportable: false,
+              failure: { category: 'service' as const, diagnostics: {} },
               interrupted: true,
               agentStatus: 'stale status',
               branchContextResetRequired: true,
@@ -9484,7 +9429,7 @@ describe('truncateSessionFromMessage', () => {
       status: 'error',
       activeRun: undefined,
       awaitingFirstAgentOutput: undefined,
-      errorReportable: true,
+      failure: { category: 'internal' as const, diagnostics: {} },
       conversationGraphSyncBlocked: true
     })
     expect(settled.error).toContain('Conversation history could not be finalized')
@@ -9519,7 +9464,7 @@ describe('truncateSessionFromMessage', () => {
     expect(settled).toMatchObject({
       status: 'error',
       activeRun: undefined,
-      errorReportable: true,
+      failure: { category: 'internal' as const, diagnostics: {} },
       conversationGraphSyncBlocked: true
     })
     expect(settled.error).toContain('Provider failed')

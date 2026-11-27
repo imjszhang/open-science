@@ -23,7 +23,7 @@ import {
 } from '../../../../shared/reasoning-effort'
 import { resolveProviderReasoningEffortProfile } from '../../../../shared/provider-reasoning-effort'
 
-import { isCodexSubscriptionProvider } from '../../../../shared/settings'
+import { isCodexSubscriptionProvider } from '../../../../shared/settings-runtime'
 import { providerKindKey } from './provider-form-value'
 import { ProviderKindIcon } from './provider-icons'
 import { SettingsField, SettingsRow } from './SettingsLayout'
@@ -190,7 +190,11 @@ const ModelPolicySelect = (props: ModelPolicySelectProps): React.JSX.Element => 
               {configuration.mode === 'fixed' && selectedEntry ? (
                 <>
                   <ProviderKindIcon
-                    kindKey={providerKindKey(selectedEntry.providerType, selectedEntry.vendorId)}
+                    kindKey={providerKindKey(
+                      selectedEntry.providerType,
+                      selectedEntry.vendorId,
+                      selectedEntry.localPresetId
+                    )}
                     className="size-4"
                   />
                   <span className="truncate">
@@ -227,7 +231,11 @@ const ModelPolicySelect = (props: ModelPolicySelectProps): React.JSX.Element => 
                     value={entry.key}
                     icon={
                       <ProviderKindIcon
-                        kindKey={providerKindKey(entry.providerType, entry.vendorId)}
+                        kindKey={providerKindKey(
+                          entry.providerType,
+                          entry.vendorId,
+                          entry.localPresetId
+                        )}
                         className="size-4"
                       />
                     }
@@ -413,4 +421,26 @@ const VisionModelSelect = (): React.JSX.Element => {
   )
 }
 
-export { ReviewerModelSelect, SessionDetailsModelSelect, SubagentModelSelect, VisionModelSelect }
+const PromptOptimizationModelSelect = (): React.JSX.Element => {
+  const { t } = useTranslation()
+
+  return (
+    <ModelPolicySelect
+      variant="standard"
+      modelAriaLabel={t('Prompt optimization model Model')}
+      reasoningEffortAriaLabel={t('Prompt optimization model Reasoning effort')}
+      inheritLabel={t('Same as main model')}
+      configuration={useSettingsStore((state) => state.promptOptimizationModel)}
+      pending={useSettingsStore((state) => state.promptOptimizationModelPending)}
+      setConfiguration={(next) => useSettingsStore.getState().setPromptOptimizationModel(next)}
+    />
+  )
+}
+
+export {
+  PromptOptimizationModelSelect,
+  ReviewerModelSelect,
+  SessionDetailsModelSelect,
+  SubagentModelSelect,
+  VisionModelSelect
+}

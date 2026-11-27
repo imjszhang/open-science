@@ -1,13 +1,15 @@
+import type { ScheduleSummary } from '../../../../shared/session-schedules'
+import { ScheduleStarterPanel } from './schedules/ScheduleStarterPanel'
+import { ScheduleRunPanel } from './schedules/ScheduleRunPanel'
+import { ImageEditingProvider } from './image-edit/ImageEditingProvider'
 import { useDesktopRuntimeRecoveryStore } from '@/stores/desktop-runtime-recovery-store'
 import {
   LibraryReferenceActionsContext,
   LibraryPreviewNavigationContext
 } from './previews/library-reference-actions'
 import { requestComposerFocus } from './composer-focus-events'
-import type {
-  LiteratureReference,
-  ResearchMembership
-} from '../../../../shared/session-persistence'
+import type { LiteratureReference } from '../../../../shared/session-persistence'
+import { NotebookMemoryNoticeBridge } from './NotebookMemoryNoticeBridge'
 import { SessionDiagnosticsDialog } from './SessionDiagnosticsDialog'
 import { sessionDiagnosticsAvailable } from '@/lib/session-diagnostics'
 import type { SessionDiagnosticIdentity } from '../../../../shared/session-diagnostics'
@@ -24,17 +26,18 @@ import {
   useWorkspaceElicitation
 } from '@/lib/acp/useWorkspaceElicitation'
 import { usePreviewPersistence } from '@/lib/preview-persistence/preview-persistence'
+import type { SessionWriteIssue } from '@/lib/session-persistence/session-write-recovery'
 import {
-  deleteSession,
   hydratePersistedSessionIfPresent,
   loadPersistedSession,
   retryPendingArtifactFinalization,
   saveSessionInOrder
 } from '@/lib/session-persistence/session-persistence'
 import { forkSession, sessionForkAvailable } from '@/lib/session-fork'
+import { ensureSessionContentLoaded } from '@/lib/session-persistence/session-history'
 import { exportSessionPackage, sessionPackageExportAvailable } from '@/lib/session-package-export'
 import { packageOperationActive, usePackageOperationStore } from '@/stores/package-operation-store'
-import { createSessionActionBindings } from './session-action-menu'
+import { createSessionActionBindings, isImportedSession } from './session-action-menu'
 import { useMemoryStore } from '@/stores/memory-store'
 import { useNavigationStore } from '@/stores/navigation-store'
 import { useProjectStore } from '@/stores/project-store'
@@ -45,6 +48,8 @@ import {
   createProjectComputePreviewItem,
   createProjectFilesPreviewItem,
   createProjectLibraryPreviewItem,
+  createProjectMarketplacePreviewItem,
+  PROJECT_MARKETPLACE_PREVIEW_ID,
   PROJECT_COMPUTE_PREVIEW_ID,
   PROJECT_FILES_PREVIEW_ID,
   PROJECT_LIBRARY_PREVIEW_ID,
@@ -84,18 +89,8 @@ import {
   starterHistorySessionSelector
 } from './composer/composer-history'
 import { ConversationPanel } from './ConversationPanel'
+import { DISCUSSION_DRAFT_CONFLICT } from './workspace-session-actions'
 import { useWorkspaceSessionDiscussion } from './workspace-session-discussion'
-import { useResearchWorkspaceStore } from '@/stores/research-workspace-store'
-import { ordinaryDraftKey, researchDraftKey, sameResearch } from './research-draft-identity'
-import { researchSourceFromSession } from './workspace-discussion-navigation'
-import {
-  ensureResearchPreview,
-  releaseAutomaticResearchPreview
-} from './research-preview-navigation'
-import {
-  readResearchProjectDestination,
-  rememberResearchProjectDestination
-} from '@/lib/research-project-entry'
 import { useConversationSubmissions } from './use-conversation-submissions'
 import type { LibraryMentionScopeRequest } from './WorkspaceMessageItem'
 import { ConversationExportDialog } from './ConversationExportDialog'
@@ -109,6 +104,7 @@ import { SessionNotebookDialog } from './SessionNotebookDialog'
 import { BookmarksProvider } from './bookmarks/BookmarksProvider'
 import { PdfAnnotationsProvider } from './pdf-annotations/PdfAnnotationsProvider'
 import { JobDetailModal } from '@/components/JobDetailModal'
+import { ErrorNotice } from '@/components/error-notice'
 import { useProjectFormDialog } from '@/hooks/useProjectFormDialog'
 import { startWslSetupConversation } from '@/lib/wsl-support-handoff'
 import { ProjectFormDialog } from '../home/ProjectFormDialog'
@@ -116,7 +112,6 @@ import { getVisiblePermissionRequests } from './session-permissions'
 import { WorkspaceSidebarContainer } from './WorkspaceSidebarContainer'
 import { WorkspacePanelLayout } from './workspace-panel-layout'
 import { useWorkspaceComposerController } from './workspace-composer-controller'
-import { useRunObservationQuestion } from './use-run-observation-question'
 import { useAgentAuthenticationRecovery } from './use-agent-authentication-recovery'
 import { useWorkspaceConversationController } from './workspace-conversation-controller'
 import { useWorkspaceSessionController } from './workspace-session-controller'
@@ -127,13 +122,18 @@ import { createWorkspaceComputeHostAccessController } from './workspace-compute-
 import { useWorkspaceSessionAgentConfiguration } from './workspace-session-agent-configuration-controller'
 import { resolveWorkspaceAgentControlAvailability } from './workspace-agent-control-availability'
 import { useWorkspaceSessionDelegationControlOwner } from './workspace-session-delegation-control-owner'
+import { VISION_MODEL_NOT_CONFIGURED_MESSAGE } from '../../../../shared/failure/messages'
 import { annotationValidationMessage } from './annotations/annotation-validation-message'
 import { annotationRequiresImageInput } from '../../../../shared/annotations'
 
 type WorkspacePageProps = {
   isSessionPersistenceHydrated: boolean
   isSessionPersistenceReady: boolean
+  sessionLoadErrorsBySession?: Readonly<Record<string, string>>
+  retrySessionLoad?: (projectId: string, sessionId: string) => void
   persistenceBlockedSessionIds?: readonly string[]
+  persistenceWriteIssues?: readonly SessionWriteIssue[]
+  onReviewPersistence?: () => void
   onSessionSizeLimit?: (sessionId: string) => void
   canDeleteConversations: boolean
   isPreviewPresentationActive?: boolean
@@ -144,6 +144,7 @@ type ManualReviewRequestState = Readonly<{
   error: string | null
 }>
 
+const newConversationDraftKeyFor = (projectId: string): string => `new:${projectId}`
 const OPEN_DIALOG_SELECTOR =
   '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
 const planProjectionRecoveryPorts = {
@@ -158,10 +159,28 @@ const planProjectionRecoveryPorts = {
   finishRun: (sessionId: string) => useSessionStore.getState().finishRun(sessionId)
 }
 
+const persistBookmarkSessionTextSource = async (
+  projectId: string,
+  sessionId: string
+): Promise<void> => {
+  const state = useSessionStore.getState()
+  const session = state.sessions.find(
+    (candidate) => candidate.id === sessionId && candidate.projectId === projectId
+  )
+  if (!session || session.isPending || session.packageOrigin) {
+    throw new Error('Bookmark Session is not available.')
+  }
+  await saveSessionInOrder(toPersistedSession(session, state.streamingMessages))
+}
+
 const WorkspacePage = ({
   isSessionPersistenceHydrated,
   isSessionPersistenceReady,
+  sessionLoadErrorsBySession = {},
+  retrySessionLoad,
   persistenceBlockedSessionIds = [],
+  persistenceWriteIssues = [],
+  onReviewPersistence,
   onSessionSizeLimit = () => undefined,
   canDeleteConversations,
   isPreviewPresentationActive = true
@@ -206,6 +225,23 @@ const WorkspacePage = ({
   // The store starts disabled, so new conversations fail closed until the global setting loads.
   const isGlobalMemoryEnabled = memoryGloballyEnabled
   const scopedProjectId = activeProjectId ?? ''
+  const navigationRevision = useNavigationStore((state) => state.explicitNavigationRevision)
+  const [scheduleSelection, setScheduleSelection] = useState<{
+    task: ScheduleSummary
+    navigationRevision: number
+  }>()
+  const scheduleDetail =
+    scheduleSelection?.navigationRevision === navigationRevision
+      ? scheduleSelection.task
+      : undefined
+  const setScheduleDetail = (task?: ScheduleSummary): void =>
+    setScheduleSelection(
+      task
+        ? { task, navigationRevision: useNavigationStore.getState().explicitNavigationRevision }
+        : undefined
+    )
+  const scheduleScope = useNavigationStore((state) => state.scheduleScope)
+  const scheduleProject = scheduleScope?.projectId
   const activeProject = useProjectStore((state) =>
     state.projects.find((project) => project.id === scopedProjectId)
   )
@@ -217,109 +253,8 @@ const WorkspacePage = ({
   const specialistCatalogLoaded = useSpecialistStore((state) => state.isLoaded)
   const loadSpecialists = useSpecialistStore((state) => state.load)
   const selectedSessionId = useSessionStore((state) => state.selectedSessionId)
-  const draftResearch = useResearchWorkspaceStore(
-    (state) => state.draftResearchByProject[scopedProjectId]
-  )
-  const selectedSourceSession = useSessionStore((state) => {
-    if (activeProject?.archivedAt !== undefined) return undefined
-    return state.sessions.find(
-      (session) =>
-        session.id === selectedSessionId &&
-        session.projectId === scopedProjectId &&
-        session.archivedAt === undefined &&
-        Boolean(session.packageOrigin || session.importedResearch)
-    )
-  })
-  const inlineResearch = useMemo(
-    () => researchSourceFromSession(selectedSourceSession),
-    [selectedSourceSession]
-  )
-  const activeDraftResearch = inlineResearch ?? (selectedSessionId ? undefined : draftResearch)
-  const newConversationDraftKey = ordinaryDraftKey(scopedProjectId)
-  const currentDraftKey = activeDraftResearch
-    ? researchDraftKey(activeDraftResearch)
-    : (selectedSessionId ?? newConversationDraftKey)
-  const selectedResearchMembership = useSessionStore(
-    (state) =>
-      state.sessions.find((session) => session.id === selectedSessionId)?.researchMembership
-  )
-  const previousDestination = useRef<
-    | {
-        projectId: string
-        sessionId?: string
-        researchDraft: boolean
-      }
-    | undefined
-  >(undefined)
-  useEffect(() => {
-    const previous = previousDestination.current
-    previousDestination.current = {
-      projectId: scopedProjectId,
-      sessionId: selectedSessionId,
-      researchDraft: Boolean(activeDraftResearch)
-    }
-    // First send materializes an ordinary draft without invoking openSession. Advance only
-    // that preference, never overwrite an explicit research entry or a navigation elsewhere.
-    if (
-      selectedSessionId &&
-      previous?.projectId === scopedProjectId &&
-      !previous.sessionId &&
-      !previous.researchDraft &&
-      readResearchProjectDestination(scopedProjectId)?.kind === 'draft'
-    ) {
-      const sessions = useSessionStore.getState().sessions
-      const selected = sessions.find(
-        (session) => session.id === selectedSessionId && session.projectId === scopedProjectId
-      )
-      if (
-        selected &&
-        !selected.packageOrigin &&
-        !selected.importedResearch &&
-        !selected.researchMembership
-      )
-        rememberResearchProjectDestination(
-          scopedProjectId,
-          { kind: 'session', sessionId: selectedSessionId },
-          sessions
-        )
-    }
-  }, [scopedProjectId, selectedSessionId, activeDraftResearch])
-  useEffect(() => {
-    const source = selectedResearchMembership ?? activeDraftResearch
-    if (!source) {
-      releaseAutomaticResearchPreview(scopedProjectId)
-      return
-    }
-    if (selectedSessionId && selectedResearchMembership) {
-      useResearchWorkspaceStore.getState().rememberDiscussion(source, selectedSessionId)
-      // First send selects its new discussion without calling openSession. Persist that
-      // concrete destination so reopening the project restores the conversation just sent.
-      const selected = useSessionStore
-        .getState()
-        .sessions.find(
-          (session) => session.id === selectedSessionId && session.projectId === scopedProjectId
-        )
-      if (
-        selected &&
-        selected.archivedAt === undefined &&
-        !selected.packageOrigin &&
-        !selected.importedResearch
-      )
-        rememberResearchProjectDestination(
-          scopedProjectId,
-          { kind: 'session', sessionId: selectedSessionId },
-          useSessionStore.getState().sessions
-        )
-    }
-    ensureResearchPreview(
-      {
-        projectId: source.sourceProjectId,
-        sourceSessionId: source.sourceSessionId,
-        sourceTitle: source.sourceTitle
-      },
-      scopedProjectId
-    )
-  }, [selectedSessionId, selectedResearchMembership, activeDraftResearch, scopedProjectId])
+  const newConversationDraftKey = newConversationDraftKeyFor(scopedProjectId)
+  const currentDraftKey = selectedSessionId ?? newConversationDraftKey
   const clearSelection = useSessionStore((state) => state.clearSelection)
   const setAutoReviewEnabled = useSessionStore((state) => state.setAutoReviewEnabled)
   const setFixLoopActive = useSessionStore((state) => state.setFixLoopActive)
@@ -405,6 +340,7 @@ const WorkspacePage = ({
   const runtime = useWorkspaceAgentRuntime()
   const {
     actionError,
+    clearActionError,
     pendingPermissions,
     permissionProfiles,
     permissionGrants,
@@ -414,11 +350,15 @@ const WorkspacePage = ({
     sendPreparationInFlightSessionIds = [],
     saveAsSkillInFlightSessionIds = [],
     nativeContextCompactionSessionIds,
+    sessionCleanups,
     compactContext,
     respondToPermission,
     setPermissionProfile,
     revokePermissionGrant
   } = runtime
+  const projectSessionCleanups = Object.values(sessionCleanups).filter(
+    (cleanup) => cleanup.projectId === scopedProjectId
+  )
   const { respondToElicitation } = useWorkspaceElicitation(
     runtime.resolveSessionRuntimeSelection,
     onSessionSizeLimit
@@ -492,20 +432,19 @@ const WorkspacePage = ({
         review.checks.some((check) => check.status === 'warn' || check.status === 'fail')
     )
   })
-  const displayedSession = useMemo(
+  const activeSession = useMemo(
     () =>
       storedActiveSession && hasPersistedActiveFixLoop && !storedActiveSession.fixLoopActive
         ? { ...storedActiveSession, fixLoopActive: true }
         : storedActiveSession,
     [hasPersistedActiveFixLoop, storedActiveSession]
   )
-  // Source transcripts are display-only. Every mutating controller receives the new
-  // discussion draft instead of the imported Session, including model and permission controls.
-  const researchSourceSession = inlineResearch ? displayedSession : undefined
-  const activeSession = researchSourceSession ? undefined : displayedSession
+  const activeSessionLoadError = activeSession
+    ? sessionLoadErrorsBySession[`${activeSession.projectId}\0${activeSession.id}`]
+    : undefined
   // Preserve the new composer through its pending-to-durable Session binding. Other
   // selections still remount the panel so local dialogs/details cannot cross Sessions.
-  const panelSessionId = displayedSession?.id
+  const panelSessionId = activeSession?.id
   const [panelIdentity, setPanelIdentity] = useState(() => ({
     projectId: scopedProjectId,
     sessionId: panelSessionId,
@@ -527,7 +466,7 @@ const WorkspacePage = ({
     })
   }
   const isReviewHistoryUnavailable =
-    activeSession !== undefined &&
+    storedActiveSession !== undefined &&
     (persistedReviewSnapshot === undefined || reviewLoadError !== undefined)
   const {
     activeAgentConfiguration,
@@ -539,8 +478,7 @@ const WorkspacePage = ({
   // Starter history is only consumed when no session is active, so this subscription collapses to
   // a stable empty list while a session is selected — background session updates then never
   // re-render the page through it.
-  const hideStarterHistory =
-    displayedSession !== undefined || activeProject?.archivedAt !== undefined
+  const hideStarterHistory = activeSession !== undefined || activeProject?.archivedAt !== undefined
   const starterHistorySessions = useSessionStore(
     useShallow(starterHistorySessionSelector(scopedProjectId, hideStarterHistory))
   )
@@ -553,11 +491,6 @@ const WorkspacePage = ({
   )
   // Composer ports are lazy event-time callbacks. The controller does not invoke them while its hook
   // initializes, so the composer owner below is established before any archive/delete action can run.
-  const deletingResearchDrafts = useRef(new Map<string, ResearchMembership>())
-  const researchDraftForSession = (sessionId: string): ResearchMembership | undefined =>
-    researchSourceFromSession(
-      useSessionStore.getState().sessions.find((session) => session.id === sessionId)
-    )
   const sessionController = useWorkspaceSessionController({
     activeSession,
     selectedSessionId,
@@ -570,40 +503,11 @@ const WorkspacePage = ({
     promptInFlightSessionIds,
     sendPreparationInFlightSessionIds,
     saveAsSkillInFlightSessionIds,
-    hasUnfinishedTransfers: (sessionId) => {
-      const source = researchDraftForSession(sessionId)
-      return (
-        composer.lifecycle.hasUnfinishedTransfers(sessionId) ||
-        Boolean(source && composer.lifecycle.hasUnfinishedTransfers(researchDraftKey(source)))
-      )
-    },
-    beginSessionDeletion: (sessionId) => {
-      // Freeze the source identity before durable deletion removes it from the Session store.
-      // Both keys use the same composer owner for transfer cancellation and attachment release.
-      const source = researchDraftForSession(sessionId)
-      if (!composer.lifecycle.beginSessionDeletion(sessionId, source?.sourceProjectId)) return false
-      if (source) {
-        if (
-          !composer.lifecycle.beginSessionDeletion(researchDraftKey(source), source.sourceProjectId)
-        ) {
-          composer.lifecycle.settleSessionDeletion(sessionId, false)
-          return false
-        }
-        deletingResearchDrafts.current.set(sessionId, source)
-      }
-      return true
-    },
-    settleSessionDeletion: (sessionId, deleted) => {
-      const source = deletingResearchDrafts.current.get(sessionId)
-      deletingResearchDrafts.current.delete(sessionId)
-      composer.lifecycle.settleSessionDeletion(sessionId, deleted)
-      if (!source) return
-      composer.lifecycle.settleSessionDeletion(researchDraftKey(source), deleted)
-      const research = useResearchWorkspaceStore.getState()
-      if (deleted && sameResearch(research.draftResearchByProject[source.sourceProjectId], source))
-        research.leaveDraft(source.sourceProjectId)
-    },
-    deleteSession,
+    hasUnfinishedTransfers: (sessionId) => composer.lifecycle.hasUnfinishedTransfers(sessionId),
+    beginSessionDeletion: (sessionId) => composer.lifecycle.beginSessionDeletion(sessionId),
+    settleSessionDeletion: (sessionId, deleted) =>
+      composer.lifecycle.settleSessionDeletion(sessionId, deleted),
+    deleteSession: runtime.deleteSession,
     onSessionSizeLimit
   })
   const deleteSessionProjectName = useProjectStore(
@@ -665,10 +569,10 @@ const WorkspacePage = ({
       activeSessionHasSendPreparation ||
       activeSessionSaveAsSkillPending
     : false
+  const importedSession = !!activeSession && isImportedSession(activeSession)
   const canEditDraft =
     isSessionPersistenceReady &&
-    !activeSession?.packageOrigin &&
-    !activeSession?.importedResearch &&
+    !importedSession &&
     !activeSessionHasSendPreparation &&
     activeSession?.status !== 'waiting-plan-approval'
   const recoveryPhase = useDesktopRuntimeRecoveryStore((state) => state.phase)
@@ -680,7 +584,7 @@ const WorkspacePage = ({
     canEditDraft ||
     (hadPersistenceReady &&
       recoveryPhase !== 'connected' &&
-      !activeSession?.packageOrigin &&
+      !importedSession &&
       !activeSessionHasSendPreparation &&
       activeSession?.status !== 'waiting-plan-approval')
   const composerHistoryPolicy = useMemo(
@@ -706,7 +610,6 @@ const WorkspacePage = ({
   )
   const composer = useWorkspaceComposerController({
     currentDraftKey,
-    researchMembership: activeDraftResearch,
     newConversationDraftKey,
     activeProjectId,
     pendingCustomizePrefill,
@@ -721,25 +624,17 @@ const WorkspacePage = ({
     uploads: window.api.uploads,
     onSessionSizeLimit
   })
-  const { doc: draftDoc, error: attachmentError } = composer.view
+  const { doc: draftDoc, error: composerError } = composer.view
+  const attachmentError = composerError === DISCUSSION_DRAFT_CONFLICT ? null : composerError
   const { changeDoc: changeComposerDraftDoc, setError: setAttachmentError } = composer.actions
-  useRunObservationQuestion({
-    projectId: activeProjectId,
-    sessionId: activeSession?.id,
+  const savingDiscussion = useWorkspaceSessionDiscussion({
+    composer,
     draftKey: currentDraftKey,
-    editable: canEditDraft,
-    appendText: composer.actions.appendText
+    editable: canEditDraft
   })
-  const { sourceContextPending, sourceContextError, retrySourceContext } =
-    useWorkspaceSessionDiscussion({
-      composer,
-      draftKey: currentDraftKey,
-      editable: canEditDraft,
-      source: inlineResearch
-    })
   const delegationControl = useWorkspaceSessionDelegationControlOwner({
     activeSession,
-    selectedSessionId: researchSourceSession ? undefined : selectedSessionId,
+    selectedSessionId,
     selectedFrameworkId: selectedAgentFrameworkId,
     frameworks: agentFrameworks,
     setError: setAttachmentError,
@@ -749,7 +644,7 @@ const WorkspacePage = ({
     activeAnnotations: composer.view.annotations,
     onAddAnnotation: (annotation: Parameters<typeof composer.actions.addAnnotation>[0]) => {
       if (annotationRequiresImageInput(annotation) && supportsImageInput !== true) {
-        composer.actions.setError(annotationValidationMessage('visual-model-required', t))
+        composer.actions.setError(VISION_MODEL_NOT_CONFIGURED_MESSAGE)
         return 'visual-model-required' as const
       }
       const error = composer.actions.addAnnotation(annotation)
@@ -761,7 +656,11 @@ const WorkspacePage = ({
     onUndoAnnotation: composer.actions.undo,
     onRedoAnnotation: composer.actions.redo,
     onAnnotationError: (error: Parameters<typeof annotationValidationMessage>[0]) =>
-      composer.actions.setError(annotationValidationMessage(error, t)),
+      composer.actions.setError(
+        error === 'visual-model-required'
+          ? VISION_MODEL_NOT_CONFIGURED_MESSAGE
+          : annotationValidationMessage(error, t)
+      ),
     onLinkReadingContext: composer.actions.linkReadingContext,
     onUnlinkReadingContext: composer.actions.unlinkReadingContext
   }
@@ -819,10 +718,7 @@ const WorkspacePage = ({
             : undefined
       })
     : undefined
-  const displayedNotebookSessionId = displayedSession?.id
-  const activeNotebookReference = displayedNotebookSessionId
-    ? notebookReferences[displayedNotebookSessionId]
-    : undefined
+  const activeNotebookReference = activeSession ? notebookReferences[activeSession.id] : undefined
   const activePermissionProfile =
     activeSession?.permissionProfile ?? newConversationPermissionProfile
   const activePermissionProfileState = activeSession
@@ -885,7 +781,15 @@ const WorkspacePage = ({
       actionTarget: authenticationOperationTarget
     }
   )
+  const labSignInExpired = useSettingsStore((state) => {
+    if (state.lab?.state !== 'expired') return false
+    const providerId = activeAgentConfiguration?.providerId
+    return Boolean(
+      providerId && state.providers.find((provider) => provider.id === providerId)?.type === 'lab'
+    )
+  })
   const conversation = useWorkspaceConversationController({
+    cancelInFlightRun: labSignInExpired,
     activeSession,
     projectId: scopedProjectId,
     currentDraftKey,
@@ -899,7 +803,7 @@ const WorkspacePage = ({
     permissionProfile: activePermissionProfile,
     isReviewing: isReviewBusy,
     isTurnAdmissionBlocked:
-      isReviewHistoryUnavailable || sourceContextPending || authenticationRecovery.required,
+      savingDiscussion || isReviewHistoryUnavailable || authenticationRecovery.required,
     promptInFlightSessionIds,
     sendPreparationInFlightSessionIds,
     saveAsSkillInFlightSessionIds,
@@ -926,7 +830,7 @@ const WorkspacePage = ({
       setPanelIdentity((current) =>
         current.projectId === scopedProjectId &&
         current.generation === panelIdentity.generation &&
-        (!current.sessionId || current.sessionId === researchSourceSession?.id)
+        !current.sessionId
           ? { ...current, sessionId: message.sessionId, pendingMessageId: message.messageId }
           : current
       )
@@ -980,6 +884,8 @@ const WorkspacePage = ({
     return false
   })
   const handleReviewUpdate = useReviewStore((state) => state.handleReviewUpdate)
+  const canMentionArtifact =
+    canEditDraft && docArtifactCount(draftDoc) < MAX_COMPOSER_ARTIFACT_MENTIONS
   // Make the composer-owned mention capability available to Global Search without exposing its draft.
   // The value is transient and Project-scoped; cleanup prevents a stale Project from accepting an
   // Artifact after navigation.
@@ -990,10 +896,10 @@ const WorkspacePage = ({
     }
     setArtifactMentionAvailability({
       projectId: activeProjectId,
-      canMention: canEditDraft && docArtifactCount(draftDoc) < MAX_COMPOSER_ARTIFACT_MENTIONS
+      canMention: canMentionArtifact
     })
     return () => setArtifactMentionAvailability(undefined)
-  }, [activeProjectId, canEditDraft, draftDoc, setArtifactMentionAvailability])
+  }, [activeProjectId, canMentionArtifact, setArtifactMentionAvailability])
 
   // Global Search can only request a same-Project mention. Consume it once in the composer owner so
   // a palette never reaches into this page's local draft state or carries a reference across routing.
@@ -1197,11 +1103,7 @@ const WorkspacePage = ({
         ...references,
         [notebook.sessionId]: notebook
       }))
-      if (
-        notebook.projectId !== scopedProjectId ||
-        notebook.sessionId !== displayedNotebookSessionId
-      )
-        return
+      if (notebook.projectId !== scopedProjectId || notebook.sessionId !== activeSessionId) return
       cancelPendingRegistration()
       cancelPendingRegistration = registerNotebookWhenProjectActive(notebook)
     })
@@ -1210,7 +1112,7 @@ const WorkspacePage = ({
       removeNotebookAvailableListener()
       cancelPendingRegistration()
     }
-  }, [displayedNotebookSessionId, scopedProjectId])
+  }, [activeSessionId, scopedProjectId])
 
   useEffect(() => {
     return window.api.notebook.onChanged?.(invalidateSessionNotebookCache) ?? (() => undefined)
@@ -1267,18 +1169,18 @@ const WorkspacePage = ({
   // The availability event only fires while the agent is live, so a session opened after relaunch
   // would lose its notebook entry until the next call. Probe persisted run.json on selection to
   // restore the composer entry immediately for any session that has used the notebook before.
-  const activeSessionCwd = displayedSession?.cwd
+  const activeSessionCwd = activeSession?.cwd
   // Notebooks are stored per project id (notebooks/<projectId>/<sessionId>), so the probe must pass
   // the session's project or it would look under the default project name and never find run.json.
-  const activeSessionProjectId = displayedSession?.projectId
+  const activeSessionProjectId = activeSession?.projectId
   useEffect(() => {
-    if (!displayedNotebookSessionId) return
+    if (!activeSessionId) return
 
     let cancelled = false
 
     void window.api.notebook
       .getReference({
-        sessionId: displayedNotebookSessionId,
+        sessionId: activeSessionId,
         workspaceCwd: activeSessionCwd ?? '',
         projectId: activeSessionProjectId
       })
@@ -1287,9 +1189,7 @@ const WorkspacePage = ({
 
         // Never clobber a reference the live availability event may have set in the meantime.
         setNotebookReferences((references) =>
-          references[displayedNotebookSessionId]
-            ? references
-            : { ...references, [displayedNotebookSessionId]: reference }
+          references[activeSessionId] ? references : { ...references, [activeSessionId]: reference }
         )
       })
       .catch((error) => {
@@ -1299,7 +1199,7 @@ const WorkspacePage = ({
     return () => {
       cancelled = true
     }
-  }, [displayedNotebookSessionId, activeSessionCwd, activeSessionProjectId])
+  }, [activeSessionId, activeSessionCwd, activeSessionProjectId])
 
   const resetNewConversationDelegation = delegationControl.resetNewConversation
 
@@ -1308,6 +1208,8 @@ const WorkspacePage = ({
     if (!isSessionPersistenceReady) return
 
     // The draft effect saves the outgoing doc/attachments and restores the new-conversation state.
+    clearActionError()
+    sessionController.actions.clearExportError()
     setAttachmentError(null)
     setNewConversationPermissionProfile(defaultPermissionProfile)
     setNewConversationAutoReviewEnabled(false)
@@ -1317,21 +1219,15 @@ const WorkspacePage = ({
     resetNewConversationDelegation()
     resetNewConversationConfiguration()
     useNavigationStore.getState().recordUserNavigation()
-    useResearchWorkspaceStore.getState().leaveDraft(scopedProjectId)
     sessionController.actions.resetNewConversationSpecialist()
     clearSelection()
-    rememberResearchProjectDestination(
-      scopedProjectId,
-      { kind: 'draft' },
-      useSessionStore.getState().sessions
-    )
   }, [
+    clearActionError,
     clearSelection,
     defaultPermissionProfile,
     isSessionPersistenceReady,
     resetNewConversationConfiguration,
     resetNewConversationDelegation,
-    scopedProjectId,
     sessionController.actions,
     setAttachmentError
   ])
@@ -1411,9 +1307,7 @@ const WorkspacePage = ({
         }
       }
       libraryLoadIntent.current = undefined
-      const draftKey =
-        sessionId ??
-        (sourceSessionId && !researchSourceSession ? newConversationDraftKey : currentDraftKey)
+      const draftKey = sessionId ?? newConversationDraftKey
       const enqueue = (): void =>
         setPendingLibraryReferences((pending) => ({
           projectId,
@@ -1428,7 +1322,7 @@ const WorkspacePage = ({
       if (sessionId && sessionId !== sourceSessionId) {
         useNavigationStore.getState().openSession(projectId, sessionId, 'user', enqueue)
       } else {
-        if (!sessionId && sourceSessionId && !researchSourceSession) openNewConversation()
+        if (!sessionId && sourceSessionId) openNewConversation()
         enqueue()
       }
     }
@@ -1485,7 +1379,7 @@ const WorkspacePage = ({
     t
   ])
 
-  const activeSessionHasMessages = (displayedSession?.messages.length ?? 0) > 0
+  const activeSessionHasMessages = (activeSession?.messages.length ?? 0) > 0
 
   useEffect(() => {
     const openNewConversationFromShortcut = (event: KeyboardEvent): void => {
@@ -1575,7 +1469,18 @@ const WorkspacePage = ({
       return
     }
 
-    setAutoReviewEnabled(activeSession.id, enabled)
+    if (activeSession.contentLoaded === false) {
+      void ensureSessionContentLoaded({
+        projectId: activeSession.projectId,
+        sessionId: activeSession.id
+      })
+        .then((loaded) => {
+          if (loaded && !loaded.packageOrigin) setAutoReviewEnabled(loaded.id, enabled)
+        })
+        .catch((error: unknown) =>
+          setAttachmentError(error instanceof Error ? error.message : String(error))
+        )
+    } else setAutoReviewEnabled(activeSession.id, enabled)
   }
 
   const changeMemoryEnabled = (enabled: boolean): void => {
@@ -1591,10 +1496,6 @@ const WorkspacePage = ({
   const requestManualReview = (): void => {
     if (!activeSession || isReviewHistoryUnavailable) return
 
-    const request = assembleReviewRunRequest(activeSession.id)
-
-    if (!request) return
-
     const sessionId = activeSession.id
     if (manualReviewPendingSessionIdsRef.current.has(sessionId)) return
 
@@ -1608,6 +1509,10 @@ const WorkspacePage = ({
     void (async () => {
       let error: string | null = null
       try {
+        if (activeSession.contentLoaded === false)
+          await ensureSessionContentLoaded({ projectId: activeSession.projectId, sessionId })
+        const request = assembleReviewRunRequest(sessionId)
+        if (!request) return
         const result = await window.api.reviewer.run({ ...request, origin: 'manual' })
         if (!result.started && result.reason !== 'already-in-flight') {
           error = t('Review could not start. Try again.')
@@ -1704,12 +1609,27 @@ const WorkspacePage = ({
     return usePreviewWorkbenchStore.getState().activeItemId === PROJECT_LIBRARY_PREVIEW_ID
   }
 
+  const toggleSchedule = (): void => {
+    setScheduleDetail(undefined)
+    const navigation = useNavigationStore.getState()
+    if (scheduleScope?.projectId === scopedProjectId) navigation.closeSchedule()
+    else navigation.openSchedule(scopedProjectId)
+  }
   const openComputePreview = (): void => {
     if (!isSessionPersistenceReady) return
     usePreviewWorkbenchStore.getState().upsertAndActivateItem(createProjectComputePreviewItem())
   }
+
+  const openMarketplacePreview = (): boolean => {
+    if (!isSessionPersistenceReady) return false
+    usePreviewWorkbenchStore.getState().upsertAndActivateItem(createProjectMarketplacePreviewItem())
+    return usePreviewWorkbenchStore.getState().activeItemId === PROJECT_MARKETPLACE_PREVIEW_ID
+  }
   const canOpenProjectCompute =
     typeof window.api.notebook?.getProjectActivity === 'function' &&
+    typeof window.api.notebook?.getProjectResources === 'function' &&
+    typeof window.api.notebook?.releaseSessionResources === 'function' &&
+    typeof window.api.notebook?.retryResourceRelease === 'function' &&
     typeof window.api.notebook?.onChanged === 'function' &&
     typeof window.api.compute?.jobsList === 'function' &&
     typeof window.api.compute?.onJobUpdated === 'function'
@@ -1730,22 +1650,67 @@ const WorkspacePage = ({
     <main
       ref={previewFocusFallbackRef}
       tabIndex={-1}
-      className="h-[100dvh] overflow-hidden bg-bg-10 text-[13px] leading-normal text-text-000 md:h-screen md:p-[10px]"
+      className="grid h-[100dvh] grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-bg-10 text-[13px] leading-normal text-text-000 md:h-screen md:p-[10px]"
     >
+      <div
+        className={
+          projectSessionCleanups.length > 0
+            ? 'mb-2 max-h-[30vh] space-y-2 overflow-y-auto'
+            : undefined
+        }
+      >
+        <NotebookMemoryNoticeBridge
+          projectId={activeProjectId}
+          canManage={isSessionPersistenceReady && canOpenProjectCompute}
+          sendMessage={
+            typeof window.api.acp?.continueNotebookExecution === 'function'
+              ? runtime.sendMessage
+              : undefined
+          }
+          onContinue={(event) => {
+            const session = useSessionStore
+              .getState()
+              .sessions.find(
+                ({ id, projectId }) => id === event.sessionId && projectId === event.projectId
+              )
+            if (!session)
+              throw new Error(
+                t('Open the affected project to retry or manage its Notebook resources.')
+              )
+            setCheckSession(session)
+          }}
+        />
+        {projectSessionCleanups.map((cleanup) => (
+          <ErrorNotice
+            key={cleanup.sessionId}
+            title={t('Session cleanup needs attention')}
+            description={
+              cleanup.result.status === 'deleted'
+                ? t('The Session was deleted, but some cleanup could not be completed.')
+                : t(
+                    'An unsent Session could not be cleaned up. Retry cleanup to finish removing it.'
+                  )
+            }
+            errorCode={[cleanup.sessionId, cleanup.error].filter(Boolean).join('\n')}
+            diagnosticsLabel={t('Details')}
+            primaryButton={{
+              label: t('Retry cleanup'),
+              onClick: () =>
+                void runtime.retrySessionCleanup({
+                  projectId: cleanup.projectId,
+                  sessionId: cleanup.sessionId
+                }),
+              disabled: !canDeleteConversations || !isSessionPersistenceReady,
+              loading: cleanup.retrying
+            }}
+          />
+        ))}
+      </div>
       <BookmarksProvider
         projectId={bookmarkSession?.projectId}
         sessionId={bookmarkSession?.id}
         writable={bookmarksWritable}
-        persistSessionTextSource={async (projectId, sessionId) => {
-          const state = useSessionStore.getState()
-          const session = state.sessions.find(
-            (candidate) => candidate.id === sessionId && candidate.projectId === projectId
-          )
-          if (!session || session.isPending || session.packageOrigin) {
-            throw new Error('Bookmark Session is not available.')
-          }
-          await saveSessionInOrder(toPersistedSession(session, state.streamingMessages))
-        }}
+        persistSessionTextSource={persistBookmarkSessionTextSource}
       >
         <PdfAnnotationsProvider
           loadAnnotations={false}
@@ -1755,6 +1720,9 @@ const WorkspacePage = ({
         >
           <WorkspacePanelLayout
             hasPreviewItems={previewItems.length > 0}
+            sidebarOpenRequest={
+              scheduleProject === scopedProjectId ? scheduleScope?.revision : undefined
+            }
             isPreviewPresentationActive={isPreviewPresentationActive}
             onPdfContextError={setAttachmentError}
             restoredPlanResponder={{
@@ -1787,6 +1755,17 @@ const WorkspacePage = ({
                 onOpenFiles={openFilesPreview}
                 isLibraryOpen={activePreviewItemId === PROJECT_LIBRARY_PREVIEW_ID}
                 onOpenLiterature={openLibraryPreview}
+                isMarketplaceOpen={activePreviewItemId === PROJECT_MARKETPLACE_PREVIEW_ID}
+                onOpenMarketplace={isSessionPersistenceReady ? openMarketplacePreview : undefined}
+                scheduleDetailId={
+                  scheduleDetail?.target.projectId === scopedProjectId
+                    ? scheduleDetail.id
+                    : undefined
+                }
+                onScheduleDetail={setScheduleDetail}
+                isScheduleOpen={scheduleProject === scopedProjectId}
+                scheduleSessionId={scheduleScope?.sessionId}
+                onOpenSchedule={isSessionPersistenceReady ? toggleSchedule : undefined}
                 isComputeOpen={
                   canOpenProjectCompute && activePreviewItemId === PROJECT_COMPUTE_PREVIEW_ID
                 }
@@ -1855,6 +1834,23 @@ const WorkspacePage = ({
                 onOpenLiterature={() => {
                   if (openLibraryPreview()) close()
                 }}
+                isMarketplaceOpen={activePreviewItemId === PROJECT_MARKETPLACE_PREVIEW_ID}
+                onOpenMarketplace={
+                  isSessionPersistenceReady
+                    ? () => {
+                        if (openMarketplacePreview()) close()
+                      }
+                    : undefined
+                }
+                scheduleDetailId={
+                  scheduleDetail?.target.projectId === scopedProjectId
+                    ? scheduleDetail.id
+                    : undefined
+                }
+                onScheduleDetail={setScheduleDetail}
+                isScheduleOpen={scheduleProject === scopedProjectId}
+                scheduleSessionId={scheduleScope?.sessionId}
+                onOpenSchedule={isSessionPersistenceReady ? toggleSchedule : undefined}
                 isComputeOpen={
                   canOpenProjectCompute && activePreviewItemId === PROJECT_COMPUTE_PREVIEW_ID
                 }
@@ -1959,183 +1955,226 @@ const WorkspacePage = ({
               isPreviewPanelCollapsed,
               togglePreviewPanel: togglePreviewPanelFromLayout,
               openMobileSidebar
-            }) => (
-              <ConversationPanel
-                key={JSON.stringify([scopedProjectId, panelIdentity.generation])}
-                submissions={conversationSubmissions}
-                view={{
-                  activeSession,
-                  researchSourceSession,
-                  researchSourceContextError: sourceContextError,
-                  retryResearchSourceContext: retrySourceContext,
-                  composerFocusKey: currentDraftKey,
-                  canEditDraft,
-                  canEditLocalDraft,
-                  persistenceBlocked: persistenceBlockedSessionIds.includes(
-                    activeSession?.id ?? ''
-                  ),
-                  actionError: visibleActionError,
-                  authenticationRecovery,
-                  sideChatDisabledReason,
-                  sessionImport: {
-                    projectId: scopedProjectId,
-                    projectName: activeProject?.name ?? t('Project'),
-                    canImport: canImportSessionPackage
-                  }
-                }}
-                composer={composer}
-                conversation={conversation}
-                sideChat={sideChat}
-                specialist={sessionController}
-                layout={{
-                  isPreviewPanelCollapsed,
-                  togglePreviewPanel: togglePreviewPanelFromLayout,
-                  openSidebar: openMobileSidebar,
-                  onOpenLibraryMention
-                }}
-                permissions={{
-                  requests: visiblePermissionRequests,
-                  credentialRequests: visibleCredentialRequests,
-                  permissionProfile: activePermissionProfile,
-                  permissionProfileState: activePermissionProfileState,
-                  permissionGrants: activePermissionGrants,
-                  canChangePermissionProfile,
-                  respond: respondToVisiblePermission,
-                  changeProfile: changePermissionProfile,
-                  revokeGrant: revokeActivePermissionGrant,
-                  clearGrants: clearActivePermissionGrants
-                }}
-                elicitation={{
-                  requests: visibleElicitationRequests,
-                  respond: respondToElicitation
-                }}
-                agentControls={{
-                  ...agentControlAvailability,
-                  canChangeMemory:
-                    agentControlAvailability.canChangeMemory && isGlobalMemoryEnabled,
-                  modelConfiguration: activeAgentConfiguration,
-                  modelUnavailable: agentConfigurationUnavailable,
-                  changeModelConfiguration: changeAgentConfiguration,
-                  autoReviewEnabled: activeAutoReviewEnabled,
-                  memoryEnabled: activeMemoryEnabled,
-                  delegationEnabled: delegationControl.enabled,
-                  delegationPending: delegationControl.pending,
-                  delegationHasLiveAttempts: delegationControl.hasLiveDelegatedAttempts,
-                  canChangeDelegation:
-                    isSessionPersistenceReady &&
-                    delegationControl.frameworkSupported &&
-                    delegationControl.sessionAuthoritative,
-                  delegationDisabledReason: delegationControl.frameworkSupported
-                    ? undefined
-                    : t('The selected agent framework does not support delegated work.'),
-                  memoryDisabledReason: isGlobalMemoryEnabled
-                    ? undefined
-                    : t(
-                        'Memory is off in Settings. Turn it on to use Memory in this conversation.'
-                      ),
-                  enabledComputeHosts: computeHostAccess.enabledProviderIds,
-                  selectedComputeHosts: computeHostAccess.selectedProviderIds,
-                  toggleAutoReview: changeAutoReviewEnabled,
-                  toggleMemory: changeMemoryEnabled,
-                  toggleDelegation: delegationControl.change,
-                  setComputeHostEnabled: computeHostAccess.setHostEnabled,
-                  setComputeHostSelected: computeHostAccess.setHostSelected
-                }}
-                contextWindow={{
-                  usage: activeContextUsage,
-                  canCompact: canCompactContext,
-                  compactDisabledReason: compactContextDisabledReason,
-                  compact: compactActiveContext
-                }}
-                workflows={{
-                  artifactFinalization: {
-                    running: artifactFinalizationRetry !== undefined,
-                    retryingPromptMessageId:
-                      artifactFinalizationRetry?.sessionId === activeSession?.id
-                        ? artifactFinalizationRetry?.promptMessageId
+            }) => {
+              if (
+                scheduleProject === scopedProjectId &&
+                scheduleDetail?.target.projectId === scopedProjectId
+              )
+                return (
+                  <ScheduleRunPanel
+                    key={scheduleDetail.id}
+                    task={scheduleDetail}
+                    openMobileSidebar={openMobileSidebar}
+                    onOpenSession={() => setScheduleDetail(undefined)}
+                  />
+                )
+              const conversationPanel = (
+                <ConversationPanel
+                  key={JSON.stringify([scopedProjectId, panelIdentity.generation])}
+                  submissions={conversationSubmissions}
+                  view={{
+                    activeSession,
+                    sessionLoadError: activeSessionLoadError
+                      ? t(activeSessionLoadError)
+                      : undefined,
+                    onRetrySessionLoad:
+                      activeSession && activeSessionLoadError && retrySessionLoad
+                        ? () => retrySessionLoad(activeSession.projectId, activeSession.id)
                         : undefined,
-                    request: requestArtifactFinalizationRetry
-                  },
-                  review: {
-                    disabled: isRequestReviewDisabled,
-                    running: isReviewBusy,
-                    request: requestManualReview
-                  },
-                  saveAsSkill: {
-                    disabled: !saveAsSkillAvailability.enabled,
-                    disabledReason: saveAsSkillAvailability.disabledReason,
-                    running: activeSessionSaveAsSkillRunning,
-                    request: requestSaveAsSkill
-                  },
-                  wslSetup: {
-                    start: () => startWslSetupConversation(scopedProjectId, t)
-                  }
-                }}
-                sessionTools={{
-                  menuBindings: createSessionActionBindings({
-                    canMutateConversations: isSessionPersistenceReady,
-                    canDeleteConversations: false,
-                    canDownloadArtifacts: false,
-                    canArchiveSession,
-                    packageBusy,
-                    onTogglePin: sessionController.actions.togglePin,
-                    onRenameSession: (session) => {
-                      sessionInfoReturnFocusRef.current = document.querySelector<HTMLElement>(
-                        '[data-testid="session-header-menu-trigger"]'
-                      )
-                      sessionController.actions.openEdit(session)
+                    composerFocusKey: currentDraftKey,
+                    canEditDraft,
+                    canEditLocalDraft,
+                    sendPreparing: activeSessionHasSendPreparation,
+                    persistenceBlocked: persistenceBlockedSessionIds.includes(
+                      activeSession?.id ?? ''
+                    ),
+                    persistenceIssue: persistenceWriteIssues.find(
+                      ({ sessionId }) => sessionId === activeSession?.id
+                    ),
+                    actionError: visibleActionError,
+                    actionErrorCode:
+                      !activeSession && visibleActionError === actionError
+                        ? runtime.actionErrorCode
+                        : undefined,
+                    authenticationRecovery,
+                    sideChatDisabledReason,
+                    sessionImport: {
+                      projectId: scopedProjectId,
+                      projectName: activeProject?.name ?? t('Project'),
+                      canImport: canImportSessionPackage
+                    }
+                  }}
+                  composer={composer}
+                  conversation={conversation}
+                  sideChat={sideChat}
+                  specialist={sessionController}
+                  layout={{
+                    isPreviewPanelCollapsed,
+                    togglePreviewPanel: togglePreviewPanelFromLayout,
+                    openSidebar: openMobileSidebar,
+                    onOpenLibraryMention
+                  }}
+                  permissions={{
+                    requests: visiblePermissionRequests,
+                    credentialRequests: visibleCredentialRequests,
+                    permissionProfile: activePermissionProfile,
+                    permissionProfileState: activePermissionProfileState,
+                    permissionGrants: activePermissionGrants,
+                    canChangePermissionProfile,
+                    respond: respondToVisiblePermission,
+                    changeProfile: changePermissionProfile,
+                    revokeGrant: revokeActivePermissionGrant,
+                    clearGrants: clearActivePermissionGrants
+                  }}
+                  elicitation={{
+                    requests: visibleElicitationRequests,
+                    respond: respondToElicitation
+                  }}
+                  agentControls={{
+                    ...agentControlAvailability,
+                    canChangeMemory:
+                      agentControlAvailability.canChangeMemory && isGlobalMemoryEnabled,
+                    modelConfiguration: activeAgentConfiguration,
+                    modelUnavailable: agentConfigurationUnavailable,
+                    changeModelConfiguration: changeAgentConfiguration,
+                    autoReviewEnabled: activeAutoReviewEnabled,
+                    memoryEnabled: activeMemoryEnabled,
+                    delegationEnabled: delegationControl.enabled,
+                    delegationPending: delegationControl.pending,
+                    delegationHasLiveAttempts: delegationControl.hasLiveDelegatedAttempts,
+                    canChangeDelegation:
+                      isSessionPersistenceReady &&
+                      delegationControl.frameworkSupported &&
+                      delegationControl.sessionAuthoritative,
+                    delegationDisabledReason: delegationControl.frameworkSupported
+                      ? undefined
+                      : t('The selected agent framework does not support delegated work.'),
+                    memoryDisabledReason: isGlobalMemoryEnabled
+                      ? undefined
+                      : t(
+                          'Memory is off in Settings. Turn it on to use Memory in this conversation.'
+                        ),
+                    enabledComputeHosts: computeHostAccess.enabledProviderIds,
+                    selectedComputeHosts: computeHostAccess.selectedProviderIds,
+                    toggleAutoReview: changeAutoReviewEnabled,
+                    toggleMemory: changeMemoryEnabled,
+                    toggleDelegation: delegationControl.change,
+                    setComputeHostEnabled: computeHostAccess.setHostEnabled,
+                    setComputeHostSelected: computeHostAccess.setHostSelected
+                  }}
+                  contextWindow={{
+                    usage: activeContextUsage,
+                    canCompact: canCompactContext,
+                    compactDisabledReason: compactContextDisabledReason,
+                    compact: compactActiveContext
+                  }}
+                  workflows={{
+                    artifactFinalization: {
+                      running: artifactFinalizationRetry !== undefined,
+                      retryingPromptMessageId:
+                        artifactFinalizationRetry?.sessionId === activeSession?.id
+                          ? artifactFinalizationRetry?.promptMessageId
+                          : undefined,
+                      request: requestArtifactFinalizationRetry
                     },
-                    onForkSession: sessionForkAvailable() ? forkSession : undefined,
-                    onExportSession:
-                      typeof window.api.sessions?.exportConversation === 'function'
-                        ? sessionController.actions.openExportConversation
-                        : undefined,
-                    onExportPackage: sessionPackageExportAvailable()
-                      ? openPackageExport
-                      : undefined,
-                    onExportDiagnostics: sessionDiagnosticsAvailable()
-                      ? openDiagnostics
-                      : undefined,
-                    onArchiveSession: sessionController.actions.archive
-                  }),
-                  exportDiagnostics: sessionDiagnosticsAvailable() ? openDiagnostics : undefined,
-                  togglePin: isSessionPersistenceReady
-                    ? sessionController.actions.togglePin
-                    : undefined,
-                  editSession: isSessionPersistenceReady
-                    ? (session) => {
-                        sessionInfoReturnFocusRef.current = document.activeElement as HTMLElement
+                    review: {
+                      disabled: isRequestReviewDisabled,
+                      running: isReviewBusy,
+                      request: requestManualReview
+                    },
+                    saveAsSkill: {
+                      disabled: !saveAsSkillAvailability.enabled,
+                      disabledReason: saveAsSkillAvailability.disabledReason,
+                      running: activeSessionSaveAsSkillRunning,
+                      request: requestSaveAsSkill
+                    },
+                    wslSetup: {
+                      start: () => startWslSetupConversation(scopedProjectId, t)
+                    }
+                  }}
+                  sessionTools={{
+                    newConversation: openNewConversation,
+                    reviewPersistence: onReviewPersistence,
+                    menuBindings: createSessionActionBindings({
+                      canMutateConversations: isSessionPersistenceReady,
+                      canDeleteConversations: false,
+                      canDownloadArtifacts: false,
+                      canTogglePin: !activeSession || !isImportedSession(activeSession),
+                      canArchiveSession,
+                      packageBusy,
+                      onTogglePin: sessionController.actions.togglePin,
+                      onRenameSession: (session) => {
+                        sessionInfoReturnFocusRef.current = document.querySelector<HTMLElement>(
+                          '[data-testid="session-header-menu-trigger"]'
+                        )
                         sessionController.actions.openEdit(session)
-                      }
-                    : undefined,
-                  openSession: (sessionId) => void openForkSource(sessionId),
-                  notebookReference: activeNotebookReference,
-                  openNotebook: openNotebookPreview,
-                  openJobs: sessionController.actions.openJobList,
-                  openJob: sessionController.actions.openJob
-                }}
-                subagents={{
-                  unavailable: activeSession
-                    ? delegatedWorkUnavailableBySession[activeSession.id]
-                    : undefined,
-                  stop: async () => {
-                    if (!activeSession) return
-                    // Main selects the Stop scope from the durable branch, so commit the visible
-                    // selection before cancellation can overtake the coalesced background save.
-                    await saveSessionInOrder(
-                      toPersistedSession(
-                        activeSession,
-                        useSessionStore.getState().streamingMessages
+                      },
+                      onForkSession: sessionForkAvailable() ? forkSession : undefined,
+                      onExportSession:
+                        typeof window.api.sessions?.exportConversation === 'function'
+                          ? sessionController.actions.openExportConversation
+                          : undefined,
+                      onExportPackage: sessionPackageExportAvailable()
+                        ? openPackageExport
+                        : undefined,
+                      onExportDiagnostics: sessionDiagnosticsAvailable()
+                        ? openDiagnostics
+                        : undefined,
+                      onArchiveSession: sessionController.actions.archive
+                    }),
+                    exportDiagnostics: sessionDiagnosticsAvailable() ? openDiagnostics : undefined,
+                    togglePin: isSessionPersistenceReady
+                      ? sessionController.actions.togglePin
+                      : undefined,
+                    editSession: isSessionPersistenceReady
+                      ? (session) => {
+                          sessionInfoReturnFocusRef.current = document.activeElement as HTMLElement
+                          sessionController.actions.openEdit(session)
+                        }
+                      : undefined,
+                    openSession: (sessionId) => void openForkSource(sessionId),
+                    notebookReference: activeNotebookReference,
+                    openNotebook: openNotebookPreview,
+                    openJobs: sessionController.actions.openJobList,
+                    openJob: sessionController.actions.openJob
+                  }}
+                  subagents={{
+                    unavailable: activeSession
+                      ? delegatedWorkUnavailableBySession[activeSession.id]
+                      : undefined,
+                    stop: async () => {
+                      if (!activeSession) return
+                      // Main selects the Stop scope from the durable branch, so commit the visible
+                      // selection before cancellation can overtake the coalesced background save.
+                      await saveSessionInOrder(
+                        toPersistedSession(
+                          activeSession,
+                          useSessionStore.getState().streamingMessages
+                        )
                       )
-                    )
-                    await window.api.acp.cancel({
-                      sessionId: activeSession.id,
-                      scope: 'subagents'
-                    })
+                      await window.api.acp.cancel({
+                        sessionId: activeSession.id,
+                        scope: 'subagents'
+                      })
+                    }
+                  }}
+                />
+              )
+              return (
+                <ScheduleStarterPanel
+                  key={scopedProjectId}
+                  active={
+                    scheduleProject === scopedProjectId &&
+                    scheduleScope?.revision === navigationRevision
                   }
-                }}
-              />
-            )}
+                  projectId={scopedProjectId}
+                  openMobileSidebar={openMobileSidebar}
+                  onOpenTask={setScheduleDetail}
+                >
+                  {conversationPanel}
+                </ScheduleStarterPanel>
+              )
+            }}
           />
 
           <EditSessionDialog
@@ -2229,7 +2268,7 @@ const WorkspacePage = ({
         isSessionPersistenceReady && activeProjectId
           ? {
               projectId: scopedProjectId,
-              currentSessionId: activeSession?.id,
+              currentSessionId: selectedSessionId ?? undefined,
               canAddToCurrent: canEditDraft && activeSession?.contentLoaded !== false,
               add: addLibraryReferences
             }
@@ -2237,7 +2276,7 @@ const WorkspacePage = ({
       }
     >
       <LibraryPreviewNavigationContext.Provider value={onOpenLibraryMention}>
-        {content}
+        <ImageEditingProvider>{content}</ImageEditingProvider>
       </LibraryPreviewNavigationContext.Provider>
     </LibraryReferenceActionsContext.Provider>
   )

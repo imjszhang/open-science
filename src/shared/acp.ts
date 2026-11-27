@@ -1,3 +1,5 @@
+import type { ClassifiedFailure } from './failure/contract'
+import type { WebInvocationMetadata } from './web-tools'
 import type { ToolCallContent, ToolCallLocation, ToolKind, Usage } from '@agentclientprotocol/sdk'
 import type { AcpMessageImage, AcpReplayMessageImage } from './acp-image-contract'
 import { ACP_MESSAGE_IMAGE_EVENT_TEXT, sanitizeAcpMessageImage } from './acp-image-contract'
@@ -417,13 +419,6 @@ type AcpRuntimeEventBase = {
   // prompt text deliberately remain in the main-process recovery store, not this event.
   handoffFailure?: AcpHandoffFailure
   planProjection?: import('./session-plan/contract').ActivePlanProjection
-  // Set on an error event whose failure originates upstream of the app — the agent relayed a
-  // model/provider error (bad key, rate limit, quota, provider 5xx/overloaded, wrong model id). The
-  // renderer uses this to withhold the "Report error" affordance: a provider-side problem is the user's
-  // or provider's to resolve, not an app bug worth a GitHub issue. Absent (falsy) means the failure came
-  // from the ACP layer itself (our runtime) and stays reportable unless it is one of our own crafted,
-  // actionable reminder messages.
-  providerError?: boolean
   // Main-owned terminal classification, independent of provider error wording.
   interruptionCause?: 'app-restart' | 'connection-lost' | 'terminal-commit-failed'
   // Live-only release after bounded terminal persistence retries. Never written to Session JSON.
@@ -438,7 +433,7 @@ type AcpRuntimeEventBase = {
     messageBranchId: string
     runtimeSegmentId: string
   }
-  errorReportable?: boolean
+  failure?: ClassifiedFailure
   // A post-terminal Artifact failure still belongs to the original prompt.
   artifactFailure?: true
   // Main has durably committed this event's Message/Artifact projection before publication.
@@ -454,12 +449,13 @@ type AcpRuntimeEventBase = {
   toolCallId?: string
   // App-owned authorization outcome. It stays separate from provider tool status so a rejected or
   // otherwise closed permission request cannot be presented as an execution failure.
-  toolDisposition?: 'declined' | 'permission-closed'
+  toolDisposition?: 'declined' | 'permission-closed' | 'cancelled'
   // App-owned one-shot identity for exact Notebook activity/Run correlation. Provider payloads
   // cannot supply it; the permission and authenticated RPC owners issue and consume it.
   executionInvocationId?: string
   // Set only by the main-process permission owner, never by provider metadata.
   appOwned?: true
+  webInvocation?: WebInvocationMetadata
   providerToolName?: string
   toolKind?: ToolKind
   toolContent?: ToolCallContent[]
@@ -763,6 +759,11 @@ export type AcpSaveAsSkillRequest = {
 export type AcpSetPermissionProfileRequest = {
   sessionId: string
   profile: PermissionProfileId
+}
+
+export type AcpContinueNotebookExecutionRequest = AcpPromptRequest & {
+  projectId: string
+  refusalId: string
 }
 
 export type AcpPromptRequest = {

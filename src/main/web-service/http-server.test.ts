@@ -1,3 +1,6 @@
+import { TaskSubmissions } from '../tasks/task-submissions'
+// @ts-expect-error The CLI is a published JavaScript entry.
+import { parseCliArgs, runTaskCommand } from '../../../packages/open-science/cli.mjs'
 // @ts-expect-error The published ESM entry uses a sibling index.d.ts.
 import { OpenScienceClient } from '../../../packages/open-science/index.mjs'
 import { createHash } from 'node:crypto'
@@ -5,8 +8,8 @@ import { RemoteSessionPairingManager } from '../remote-access/pairing'
 import { RemoteAccessRepository } from '../remote-access/repository'
 import { requirePairingManager } from '../remote-access/ipc'
 import { remoteAccessApplicationCommandContracts } from '../../shared/remote-access'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { request as httpRequest, IncomingMessage, ServerResponse, Server } from 'node:http'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { request as httpRequest, IncomingMessage, ServerResponse } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,10 +27,6 @@ vi.mock('electron', () => ({
 
 import { WEB_INVOKE_CHANNELS } from '../../shared/web-api-map.generated'
 import { ApplicationCommandError } from '../../shared/application-command-contract'
-import {
-  prepareManagedEnvironmentRequestSchema,
-  type PrepareManagedEnvironmentRequest
-} from '../../shared/managed-execution'
 import { TASK_EVENT_STREAM_PROTOCOL_VERSION } from '../../shared/task-api'
 import {
   isWebRpcChannel,
@@ -39,17 +38,6 @@ import { ApplicationEventHub } from '../application-events'
 import { toAcpRuntimeEvent } from '../acp/runtime-events'
 import type { CallerContext } from '../caller-context'
 import { createLogger, flushLogs, initLogger } from '@aipoch/diagnostics/node'
-import {
-  createManagedExecutionExternalPort,
-  type ManagedExecutionExternalMethod
-} from '../managed-execution-external-port'
-import {
-  prepareResearchMaterials,
-  ResearchMaterialUnavailableError,
-  ResearchMaterialVersionSelectionError,
-  RESEARCH_MATERIAL_VERSION_SELECTION_MESSAGE,
-  type ResearchMaterialAuthority
-} from '../notebook/research-materials'
 import { PermissionApprovalPresence } from '../permission-approval-presence'
 import {
   REMOTE_LOCAL_ONLY_RPC_CHANNELS,
@@ -59,6 +47,7 @@ import {
   type RunningWebServer
 } from './http-server'
 import { HeadlessTaskApi, TaskApiError } from './task-api'
+import { createNotebookEnvironmentLifecycle } from '../notebook/environment-lifecycle-workflows'
 import { ManagedPreviewResources } from '../managed-preview-resources'
 import { createManagedPreviewOwnerRegistry } from '../managed-preview-ipc'
 import type { ApplicationCommandByNameDispatcher } from '../application-command-composition'
@@ -66,6 +55,7 @@ import type {
   AcquireManagedPreviewRequest,
   ReadManagedPreviewRangeRequest
 } from '../../shared/preview-resources'
+import { packWebAssets } from '../../../scripts/pack-web-assets.mjs'
 
 const roots: string[] = []
 const servers: RunningWebServer[] = []
@@ -918,6 +908,69 @@ describe('startWebHttpServer', () => {
     expect(moduleResponse.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
   })
 
+  it('serves packed Desktop web assets through HTTP after packaging removes the assets directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'open-science-packed-web-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const staticRoot = join(root, 'package', 'web')
+    const html = '<!doctype html><script type="module" src="/assets/app.js"></script>'
+    const script = `window.__packed = "${'a'.repeat(5_000)}"`
+    const css = 'body { color: teal; }'
+    await mkdir(join(source, 'assets'), { recursive: true })
+    await Promise.all([
+      writeFile(join(source, 'index.html'), html),
+      writeFile(join(source, 'assets', 'app.js'), script),
+      writeFile(join(source, 'assets', 'app.css'), css)
+    ])
+    await packWebAssets(source, staticRoot)
+    await expect(readFile(join(staticRoot, 'assets', 'app.js'))).rejects.toMatchObject({
+      code: 'ENOENT'
+    })
+    const server = await startTestWebHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'test-token',
+      staticRoot,
+      rpc: { channels: () => [], invoke: vi.fn() },
+      bootstrap: {
+        appName: 'Open-Science',
+        appVersion: '0.0.0',
+        configRoot: '/fake/root',
+        platform: 'test',
+        versions: { electron: '1', chrome: '1', node: '1' }
+      }
+    })
+    servers.push(server)
+    const base = `http://127.0.0.1:${server.port}`
+    const headers = { authorization: 'Bearer test-token', 'accept-encoding': 'identity' }
+    for (const [path, content, mime] of [
+      ['/assets/app.js', script, 'text/javascript; charset=utf-8'],
+      ['/assets/app.css', css, 'text/css; charset=utf-8']
+    ]) {
+      const response = await fetch(`${base}${path}`, { headers })
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toBe(mime)
+      expect(response.headers.get('cache-control')).toBe('public, max-age=31536000')
+      expect(response.headers.get('content-security-policy')).toContain("default-src 'self'")
+      expect(await response.text()).toBe(content)
+    }
+    const head = await fetch(`${base}/assets/app.js`, { method: 'HEAD', headers })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
+    expect(Number(head.headers.get('content-length'))).toBe(Buffer.byteLength(script))
+    expect(await head.text()).toBe('')
+    const compressed = await fetch(`${base}/assets/app.js`, {
+      headers: { ...headers, 'accept-encoding': 'gzip' }
+    })
+    expect(compressed.headers.get('content-encoding')).toBe('gzip')
+    expect(compressed.headers.get('vary')).toBe('Accept-Encoding')
+    expect(await compressed.text()).toBe(script)
+    const navigation = await fetch(`${base}/projects/fixture`, { headers })
+    expect(navigation.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(navigation.headers.get('cache-control')).toBe('no-store')
+    expect(await navigation.text()).toBe(html)
+  })
+
   it('dispatches local Web RPC through the narrow application command view', async () => {
     const unusedFallbackInvoke = vi.fn()
     const directInvoke = vi.fn(
@@ -1019,6 +1072,8 @@ describe('startWebHttpServer', () => {
       ['command-unavailable', 404],
       ['session-details-conflict', 409],
       ['session-revision-conflict', 409],
+      ['session-package-busy', 409],
+      ['session-package-operation-conflict', 409],
       ['csl-undefined-macro', 400]
     ] as const) {
       directInvoke.mockRejectedValueOnce(
@@ -1163,8 +1218,7 @@ describe('startWebHttpServer', () => {
         getRun: vi.fn(),
         cancelRun: vi.fn(),
         listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn()
+        acquireArtifact: vi.fn()
       },
       bootstrap: {
         appName: 'Open-Science',
@@ -1227,8 +1281,7 @@ describe('startWebHttpServer', () => {
         getRun: vi.fn(),
         cancelRun: vi.fn(),
         listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn()
+        acquireArtifact: vi.fn()
       },
       rpc: {
         channels: () => [],
@@ -1327,7 +1380,7 @@ describe('startWebHttpServer', () => {
       rpcProtocolVersion: WEB_RPC_PROTOCOL_VERSION,
       rpcCapabilities: WEB_RPC_CAPABILITIES,
       rpcChannels: ['projects:list'],
-      taskCapabilities: ['permission-prompts-none']
+      taskCapabilities: ['permission-prompts-none', 'task-artifacts']
     })
 
     const compressedStatic = await fetch(`${base}/app.js`, {
@@ -2738,6 +2791,77 @@ describe('startWebHttpServer', () => {
     await vi.waitFor(() => expect(callerSignal?.aborted).toBe(true))
   })
 
+  it('shares remote Task and RPC client capacity and retires the Task caller after idle', async () => {
+    let commandSignal: AbortSignal | undefined
+    let finish!: () => void
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const tasks = new HeadlessTaskApi({
+      commands: {
+        commandNames: () => [],
+        invoke: async (_name, { callerLease }) => {
+          if (!commandSignal) {
+            commandSignal = callerLease.signal
+            await gate
+          }
+          return []
+        }
+      },
+      agent: {} as never
+    })
+    const server = await startTestWebHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'local-token',
+      staticRoot: '/unused',
+      tasks,
+      webClientRetention: { maxClientsPerPrincipal: 1, httpIdleTtlMs: 20 },
+      externalAccess: {
+        authorizeHttp: async () => accessOnlyExternalAccess(),
+        authorizeWebSocket: async () => undefined
+      },
+      rpc: { channels: () => ['projects:list'], invoke: async () => [] },
+      bootstrap: {
+        appName: 'Open-Science',
+        appVersion: 'test',
+        configRoot: '/unused',
+        platform: 'test',
+        versions: { node: 'test' }
+      }
+    })
+    servers.push(server)
+    const base = `http://127.0.0.1:${server.port}`
+    const rpc = (client: string): Promise<Response> =>
+      fetch(base + '/rpc/projects%3Alist', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-open-science-client': client },
+        body: JSON.stringify({ protocolVersion: WEB_RPC_PROTOCOL_VERSION, args: [] })
+      })
+    const first = fetch(base + '/api/v1/projects', {
+      headers: { 'x-open-science-client': 'first' }
+    })
+    try {
+      await vi.waitFor(() => expect(commandSignal).toBeDefined())
+      expect((await rpc('first')).status).toBe(200)
+      expect((await rpc('second')).status).toBe(429)
+      const busy = await fetch(base + '/api/v1/projects', {
+        headers: { 'x-open-science-client': 'second' }
+      })
+      expect(busy.status).toBe(429)
+      expect(await busy.json()).toMatchObject({ error: { code: 'client_busy' } })
+      expect(commandSignal?.aborted).toBe(false)
+      finish()
+      expect((await first).status).toBe(200)
+      await vi.waitFor(() => expect(commandSignal?.aborted).toBe(true))
+      expect((await rpc('second')).status).toBe(200)
+    } finally {
+      finish()
+      await first
+      await tasks.dispose()
+    }
+  })
+
   it('bounds close when an active HTTP request does not finish', async () => {
     const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
     roots.push(staticRoot)
@@ -2996,8 +3120,7 @@ describe('startWebHttpServer', () => {
       getRun: vi.fn(),
       cancelRun: vi.fn(),
       listArtifacts: vi.fn(),
-      acquireArtifact: vi.fn(),
-      releaseArtifact: vi.fn()
+      acquireArtifact: vi.fn()
     }
     const server = await startTestWebHttpServer({
       host: '127.0.0.1',
@@ -3141,60 +3264,68 @@ describe('startWebHttpServer', () => {
     }
   )
 
-  it('rejects a delayed doctor result after remote authorization is revoked', async () => {
-    let current = true
-    let markDoctorStarted!: () => void
-    const doctorStarted = new Promise<void>((resolve) => {
-      markDoctorStarted = resolve
-    })
-    let finishDoctor!: () => void
-    const doctorPending = new Promise<void>((resolve) => {
-      finishDoctor = resolve
-    })
-    const doctor = vi.fn(async () => {
-      markDoctorStarted()
-      await doctorPending
-      return { ready: true, checks: {}, next: [], private: 'private-result-marker' }
-    })
-    const server = await startTestWebHttpServer({
-      host: '127.0.0.1',
-      port: 0,
-      token: 'local-token',
-      staticRoot: '/unused',
-      rpc: { channels: () => [], invoke: vi.fn() },
-      tasks: {
-        runWithCallerContext: (_context: CallerContext, operation: () => unknown) => operation(),
-        subscribeProgress: () => () => undefined,
-        doctor
-      } as never,
-      externalAccess: {
-        authorizeHttp: async () => ({
-          kind: 'authorized' as const,
-          principalId: 'paired-browser',
-          isCurrent: () => current
-        }),
-        authorizeWebSocket: async () => undefined
-      },
-      bootstrap: {
-        appName: 'Open-Science',
-        appVersion: '0.0.0',
-        configRoot: '/fake/root',
-        platform: 'test',
-        versions: { electron: '1', chrome: '1', node: '1' }
-      }
-    })
-    servers.push(server)
+  it.each(['doctor', 'projects', 'project-error'])(
+    'withholds a delayed Task response after revocation: %s',
+    async (route) => {
+      let current = true
+      let markDoctorStarted!: () => void
+      const doctorStarted = new Promise<void>((resolve) => {
+        markDoctorStarted = resolve
+      })
+      let finishDoctor!: () => void
+      const doctorPending = new Promise<void>((resolve) => {
+        finishDoctor = resolve
+      })
+      const operation = vi.fn(async () => {
+        markDoctorStarted()
+        await doctorPending
+        if (route === 'project-error')
+          throw new TaskApiError('invalid_request', 'private-result-marker')
+        return { ready: true, checks: {}, next: [], private: 'private-result-marker' }
+      })
+      const server = await startTestWebHttpServer({
+        host: '127.0.0.1',
+        port: 0,
+        token: 'local-token',
+        staticRoot: '/unused',
+        rpc: { channels: () => [], invoke: vi.fn() },
+        tasks: {
+          runWithCallerContext: (_context: CallerContext, operation: () => unknown) => operation(),
+          subscribeProgress: () => () => undefined,
+          doctor: operation,
+          listProjects: operation
+        } as never,
+        externalAccess: {
+          authorizeHttp: async () => ({
+            kind: 'authorized' as const,
+            principalId: 'paired-browser',
+            isCurrent: () => current
+          }),
+          authorizeWebSocket: async () => undefined
+        },
+        bootstrap: {
+          appName: 'Open-Science',
+          appVersion: '0.0.0',
+          configRoot: '/fake/root',
+          platform: 'test',
+          versions: { electron: '1', chrome: '1', node: '1' }
+        }
+      })
+      servers.push(server)
 
-    const responsePromise = fetch(`http://127.0.0.1:${server.port}/api/v1/doctor`)
-    await doctorStarted
-    current = false
-    finishDoctor()
+      const responsePromise = fetch(
+        `http://127.0.0.1:${server.port}/api/v1/${route === 'doctor' ? 'doctor' : 'projects'}`
+      )
+      await doctorStarted
+      current = false
+      finishDoctor()
 
-    const response = await responsePromise
-    expect(response.status).toBe(401)
-    expect(await response.text()).not.toContain('private-result-marker')
-    expect(doctor).toHaveBeenCalledOnce()
-  })
+      const response = await responsePromise
+      expect(response.status).toBe(401)
+      expect(await response.text()).not.toContain('private-result-marker')
+      expect(operation).toHaveBeenCalledOnce()
+    }
+  )
 
   it('keeps host-management RPC local while preserving the local Web client', async () => {
     const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
@@ -3320,7 +3451,76 @@ describe('startWebHttpServer', () => {
     })
     expect(localResponse.status).toBe(200)
     expect(localInvoke).toHaveBeenCalledOnce()
+    for (const [headers, authorities] of [
+      [{ authorization: 'Bearer local-token' }, ['import-local-package-path']],
+      [{ cookie: 'open_science_web_token=local-token' }, []],
+      [{ authorization: 'Bearer local-token', origin: `http://127.0.0.1:${server.port}` }, []]
+    ] as const) {
+      const imported = await fetch(rpcUrl('sessions:import-package'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({
+          protocolVersion: WEB_RPC_PROTOCOL_VERSION,
+          args: [{ projectName: 'New' }, '/backups/session.science', { nonInteractive: true }]
+        })
+      })
+      expect(imported.status).toBe(200)
+      expect(localInvoke).toHaveBeenLastCalledWith(
+        'sessions:import-package',
+        expect.objectContaining({
+          callerContext: expect.objectContaining({ authorities })
+        })
+      )
+    }
     expect(rpc.invoke).not.toHaveBeenCalled()
+  })
+
+  it('keeps Notebook continuation out of Web RPC for every local credential kind', async () => {
+    const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
+    roots.push(staticRoot)
+    const channel = 'acp:continue-notebook-execution'
+    const invoke = vi.fn(async () => ({ accepted: true }))
+    const server = await startTestWebHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'local-token',
+      staticRoot,
+      rpc: { channels: () => [channel], invoke: vi.fn(), releaseClient: vi.fn(), dispose: vi.fn() },
+      applicationCommands: {
+        localWeb: { commandNames: () => [channel], invoke },
+        remoteWeb: { commandNames: () => [], rejectedCommandNames: () => [], invoke: vi.fn() }
+      },
+      bootstrap: {
+        appName: 'Open-Science',
+        appVersion: '0.0.0',
+        configRoot: '/fake/root',
+        platform: 'test',
+        versions: { electron: '1', chrome: '1', node: '1' }
+      }
+    })
+    servers.push(server)
+    const url = `http://127.0.0.1:${server.port}`
+    const call = (headers: Record<string, string>, suffix = ''): Promise<Response> =>
+      fetch(`${url}/rpc/${encodeURIComponent(channel)}${suffix}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({
+          protocolVersion: WEB_RPC_PROTOCOL_VERSION,
+          args: [{ projectId: 'p1', sessionId: 's1', refusalId: 'r1', text: 'Continue.' }]
+        })
+      })
+    for (const response of [
+      await call({ cookie: 'open_science_web_token=local-token', origin: url }),
+      await call({ authorization: 'Bearer local-token' }),
+      await call({}, '?token=local-token')
+    ]) {
+      expect(response.status).toBe(404)
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        error: { code: 'method_not_found' }
+      })
+    }
+    expect(invoke).not.toHaveBeenCalled()
   })
 
   it('pins the remote Web Notebook capability matrix', () => {
@@ -3337,24 +3537,34 @@ describe('startWebHttpServer', () => {
 
     expect(localOnly(notebookChannels)).toEqual([
       'notebook:export-ipynb',
-      'notebook:export-ipynb-all'
+      'notebook:export-ipynb-all',
+      'notebook:process-monitor',
+      'notebook:terminate-monitored-process'
     ])
     expect(
       notebookChannels.filter((channel) => !localOnly(notebookChannels).includes(channel))
     ).toEqual([
       'notebook:abort-code-cell',
       'notebook:append-code-cell',
+      'notebook:background-tasks',
       'notebook:begin-code-cell',
       'notebook:cancel-background-run',
       'notebook:execute',
       'notebook:finish-code-cell',
       'notebook:background-run',
+      'notebook:memory-policy-state',
       'notebook:project-activity',
+      'notebook:project-resources',
       'notebook:reference',
+      'notebook:resource-release',
       'notebook:inspect-namespace',
       'notebook:read-input-preview',
+      'notebook:release-session-resources',
       'notebook:restart',
+      'notebook:retry-resource-release',
       'notebook:run-cell',
+      'notebook:run-evidence',
+      'notebook:run-figure',
       'notebook:run-index',
       'notebook:shutdown',
       'notebook:state'
@@ -3400,6 +3610,7 @@ describe('startWebHttpServer', () => {
       .map(([, channel]) => channel)
       .sort()
     expect(acpChannels).toHaveLength(20)
+    expect(acpChannels).not.toContain('acp:continue-notebook-execution')
     const permissionChannels = [
       'permissions:extend-undo',
       'permissions:list',
@@ -3886,8 +4097,7 @@ describe('startWebHttpServer', () => {
           getRun: vi.fn(),
           cancelRun: vi.fn(),
           listArtifacts: vi.fn(),
-          acquireArtifact: vi.fn(),
-          releaseArtifact: vi.fn()
+          acquireArtifact: vi.fn()
         },
         bootstrap: {
           appName: 'Open-Science',
@@ -3992,8 +4202,7 @@ describe('startWebHttpServer', () => {
         getRun: vi.fn(),
         cancelRun: vi.fn(),
         listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn()
+        acquireArtifact: vi.fn()
       },
       externalAccess: {
         authorizeHttp: vi.fn().mockResolvedValue(accessOnlyExternalAccess()),
@@ -4052,8 +4261,7 @@ describe('startWebHttpServer', () => {
         getRun: vi.fn(),
         cancelRun: vi.fn(),
         listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn()
+        acquireArtifact: vi.fn()
       },
       externalAccess: {
         authorizeHttp: vi.fn(async (request: IncomingMessage) =>
@@ -4240,6 +4448,8 @@ describe('startWebHttpServer', () => {
         lifecycle: 'awaiting_approval'
       }),
       respondSessionPlan: vi.fn().mockResolvedValue({ changed: true }),
+      supportsTaskQuestions: () => true,
+      answerQuestion: vi.fn().mockResolvedValue({ changed: true }),
       startRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -4274,7 +4484,6 @@ describe('startWebHttpServer', () => {
       }),
       listArtifacts: vi.fn().mockResolvedValue([{ id: 'artifact/1', name: 'report.md' }]),
       acquireArtifact: vi.fn(),
-      releaseArtifact: vi.fn(),
       dispose: vi.fn()
     }
     const server = await startTestWebHttpServer({
@@ -4311,6 +4520,31 @@ describe('startWebHttpServer', () => {
     })
     expect(unauthorizedBootstrap.status).toBe(401)
     expect(tasks.bootstrap).toHaveBeenCalledOnce()
+
+    const cookie = { cookie: 'open_science_web_token=test-token' }
+    const browserProviderSetup = await fetch(`${base}/api/v1/bootstrap`, {
+      method: 'POST',
+      headers: cookie,
+      body: JSON.stringify({ action: 'provider-options' })
+    })
+    expect(browserProviderSetup.status).toBe(403)
+    const browserCredentialTarget = await fetch(`${base}/api/v1/bootstrap`, {
+      method: 'POST',
+      headers: cookie,
+      body: JSON.stringify({ action: 'provider-credential-target' })
+    })
+    expect(browserCredentialTarget.status).toBe(403)
+    expect(tasks.bootstrap).toHaveBeenCalledOnce()
+    const browserDiscovery = await fetch(`${base}/api/bootstrap`, { headers: cookie })
+    const browserCapabilities = (await browserDiscovery.json()).taskCapabilities
+    expect(browserCapabilities).not.toContain('provider-setup')
+    expect(browserCapabilities).not.toContain('provider-terminal-setup')
+    expect(browserCapabilities).not.toContain('task-questions')
+    expect((await sdk.health()).taskCapabilities).toEqual(
+      expect.arrayContaining(['provider-setup', 'provider-terminal-setup'])
+    )
+    expect(await sdk.bootstrap({ action: 'provider-options' })).toEqual({ ok: true })
+    expect(tasks.bootstrap).toHaveBeenLastCalledWith({ action: 'provider-options' })
 
     const doctor = await fetch(`${base}/api/v1/doctor`, { headers })
     expect(doctor.status).toBe(200)
@@ -4435,22 +4669,27 @@ describe('startWebHttpServer', () => {
     expect(await sessions.json()).toEqual({ data: [{ id: 'session/1', title: 'Review' }] })
     expect(tasks.listSessions).toHaveBeenCalledWith('project-1')
 
-    const session = await fetch(`${base}/api/v1/sessions/session%2F1`, { headers })
-    expect(await session.json()).toEqual({ data: { id: 'session/1', title: 'Review' } })
-    expect(tasks.getSession).toHaveBeenCalledWith('session/1')
-
-    const sessionConfiguration = await fetch(`${base}/api/v1/sessions/session%2F1/config`, {
+    const session = await fetch(`${base}/api/v1/sessions/session%2F1?project=project%2F1`, {
       headers
     })
+    expect(await session.json()).toEqual({ data: { id: 'session/1', title: 'Review' } })
+    expect(tasks.getSession).toHaveBeenCalledWith('session/1', 'project/1')
+
+    const sessionConfiguration = await fetch(
+      `${base}/api/v1/sessions/session%2F1/config?project=project%2F1`,
+      { headers }
+    )
     expect(await sessionConfiguration.json()).toMatchObject({ data: { revision: 3 } })
+    expect(tasks.getSessionConfiguration).toHaveBeenCalledWith('session/1', 'project/1')
     const updatedSessionConfiguration = await fetch(`${base}/api/v1/sessions/session%2F1/config`, {
       method: 'PATCH',
       headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ expectedRevision: 3, memoryEnabled: false })
+      body: JSON.stringify({ expectedRevision: 3, projectId: 'project/1', memoryEnabled: false })
     })
     expect(await updatedSessionConfiguration.json()).toMatchObject({ data: { revision: 4 } })
     expect(tasks.updateSessionConfiguration).toHaveBeenCalledWith('session/1', {
       expectedRevision: 3,
+      projectId: 'project/1',
       memoryEnabled: false
     })
 
@@ -4484,14 +4723,18 @@ describe('startWebHttpServer', () => {
       body: JSON.stringify({
         decision: 'approved',
         artifactVersionId: 'plan-version',
-        expectedRevision: 2
+        expectedRevision: 2,
+        expectedBranchId: 'branch-1',
+        source: 'user_relay'
       })
     })
     expect(await approvedPlan.json()).toEqual({ data: { changed: true } })
     expect(tasks.respondSessionPlan).toHaveBeenCalledWith('session/1', {
       decision: 'approved',
       artifactVersionId: 'plan-version',
-      expectedRevision: 2
+      expectedRevision: 2,
+      expectedBranchId: 'branch-1',
+      source: 'user_relay'
     })
 
     tasks.respondSessionPlan.mockClear()
@@ -4516,6 +4759,40 @@ describe('startWebHttpServer', () => {
       })
     }
     expect(tasks.respondSessionPlan).not.toHaveBeenCalled()
+
+    expect((await sdk.health()).taskCapabilities).toContain('task-questions')
+    const answerUrl = `${base}/api/v1/interactions/question%3Aquestion-1/answer?runId=run-1`
+    const answer = {
+      expectedRevision: 2,
+      expectedBranchId: 'branch-1',
+      source: 'user_relay',
+      action: 'accept',
+      answers: [{ fieldId: 'group', value: 'Control' }]
+    }
+    const unauthorizedAnswer = await fetch(answerUrl, {
+      method: 'POST',
+      headers: { ...cookie, 'content-type': 'application/json' },
+      body: JSON.stringify(answer)
+    })
+    expect(unauthorizedAnswer.status).toBe(403)
+    const forgedAnswer = await fetch(answerUrl, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ ...answer, fields: [] })
+    })
+    expect(forgedAnswer.status).toBe(400)
+    expect(tasks.answerQuestion).not.toHaveBeenCalled()
+    const acceptedAnswer = await fetch(answerUrl, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify(answer)
+    })
+    expect(await acceptedAnswer.json()).toEqual({ data: { changed: true } })
+    expect(tasks.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+      'question:question-1',
+      { runId: 'run-1' },
+      answer
+    )
 
     const artifacts = await fetch(`${base}/api/v1/sessions/session%2F1/artifacts`, { headers })
     expect(await artifacts.json()).toEqual({
@@ -4661,7 +4938,7 @@ describe('startWebHttpServer', () => {
     }
   })
 
-  it('streams an acquired artifact and always releases its capability', async () => {
+  it.each([false, true])('serves artifacts with failed release: %s', async (releaseFails) => {
     const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
     roots.push(staticRoot)
     await writeFile(join(staticRoot, 'index.html'), '<!doctype html>')
@@ -4670,6 +4947,7 @@ describe('startWebHttpServer', () => {
         headers: { 'content-type': 'text/plain', 'content-length': '14' }
       })
     )
+    const release = vi.fn().mockResolvedValue(undefined)
     const tasks = {
       runWithCallerContext,
       subscribeProgress: () => () => undefined,
@@ -4683,13 +4961,18 @@ describe('startWebHttpServer', () => {
       cancelRun: vi.fn(),
       listArtifacts: vi.fn(),
       acquireArtifact: vi.fn().mockResolvedValue({
+        release,
         resourceId: 'resource-1',
         url: 'open-science-preview://resource-1/report.txt',
         name: 'report.txt',
         mimeType: 'text/plain',
         size: 14
-      }),
-      releaseArtifact: vi.fn().mockResolvedValue(undefined)
+      })
+    }
+    if (releaseFails) {
+      release.mockRejectedValueOnce(
+        Object.assign(new Error('Capability release failed.'), { code: 'EIO' })
+      )
     }
     const server = await startTestWebHttpServer({
       host: '127.0.0.1',
@@ -4717,11 +5000,231 @@ describe('startWebHttpServer', () => {
       `http://127.0.0.1:${server.port}/api/v1/artifacts/artifact-1/content`,
       { headers: { authorization: 'Bearer test-token' } }
     )
+    expect(download.status).toBe(200)
     expect(await download.text()).toBe('artifact bytes')
     expect(download.headers.get('content-disposition')).toContain('report.txt')
     expect(tasks.acquireArtifact).toHaveBeenCalledWith('artifact-1')
-    expect(tasks.releaseArtifact).toHaveBeenCalledWith('resource-1')
+    expect(release).toHaveBeenCalledOnce()
+    const nextResponse = await fetch(`http://127.0.0.1:${server.port}/api/bootstrap`, {
+      headers: { authorization: 'Bearer test-token' }
+    })
+    expect(nextResponse.status).toBe(200)
+    expect(await nextResponse.json()).toMatchObject({ appName: 'Open-Science' })
   })
+
+  it('serves HTML artifacts inline while keeping the default download disposition', async () => {
+    const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
+    roots.push(staticRoot)
+    await writeFile(join(staticRoot, 'index.html'), '<!doctype html>')
+    const release = vi.fn().mockResolvedValue(undefined)
+    const tasks = {
+      runWithCallerContext,
+      subscribeProgress: () => () => undefined,
+      listProjects: vi.fn(),
+      createProject: vi.fn(),
+      updateProject: vi.fn(),
+      listSessions: vi.fn(),
+      getSession: vi.fn(),
+      startRun: vi.fn(),
+      getRun: vi.fn(),
+      cancelRun: vi.fn(),
+      listArtifacts: vi.fn(),
+      acquireArtifact: vi.fn().mockResolvedValue({
+        release,
+        resourceId: 'resource-html',
+        url: 'open-science-preview://resource-html/report.html',
+        name: 'report.html',
+        mimeType: 'text/html',
+        size: 14
+      })
+    }
+    const server = await startTestWebHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'test-token',
+      staticRoot,
+      rpc: { channels: () => [], invoke: vi.fn(), releaseClient: vi.fn(), dispose: vi.fn() },
+      tasks,
+      bootstrap: {
+        appName: 'Open-Science',
+        appVersion: '0.0.0',
+        configRoot: '/fake/root',
+        platform: 'test',
+        versions: { electron: '1', chrome: '1', node: '1' }
+      }
+    })
+    servers.push(server)
+    const endpoint = `http://127.0.0.1:${server.port}/api/v1/artifacts/artifact-html/content`
+    const inlineEndpoint = `${endpoint}?disposition=inline&version=1`
+    const headers = { authorization: 'Bearer test-token' }
+
+    vi.mocked(net.fetch).mockResolvedValue(
+      new Response('<!doctype html>', {
+        headers: { 'content-type': 'text/plain', 'content-length': '15' }
+      })
+    )
+    const download = await fetch(endpoint, { headers })
+    expect(download.status).toBe(200)
+    expect(download.headers.get('content-disposition')).toContain('attachment')
+    expect(download.headers.get('content-type')).toBe('text/plain')
+
+    vi.mocked(net.fetch).mockResolvedValue(
+      new Response('<!doctype html>', {
+        headers: { 'content-type': 'text/plain', 'content-length': '15' }
+      })
+    )
+    const inline = await fetch(inlineEndpoint, { headers })
+    expect(inline.status).toBe(200)
+    expect(inline.headers.get('content-disposition')).toBe('inline')
+    expect(inline.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(inline.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(await inline.text()).toBe('<!doctype html>')
+
+    tasks.acquireArtifact.mockResolvedValueOnce({
+      release,
+      resourceId: 'resource-html-mime',
+      url: 'open-science-preview://resource-html-mime/report.txt',
+      name: 'report.txt',
+      mimeType: 'text/html; charset=utf-8',
+      size: 14
+    })
+    vi.mocked(net.fetch).mockResolvedValue(
+      new Response('<!doctype html>', {
+        headers: { 'content-type': 'application/octet-stream', 'content-length': '16' }
+      })
+    )
+    const mimeInline = await fetch(inlineEndpoint, { headers })
+    expect(mimeInline.status).toBe(200)
+    expect(mimeInline.headers.get('content-disposition')).toBe('inline')
+    expect(mimeInline.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(mimeInline.headers.get('referrer-policy')).toBe('no-referrer')
+
+    vi.mocked(net.fetch).mockResolvedValue(
+      new Response(null, {
+        status: 200,
+        headers: { 'content-type': 'text/plain', 'content-length': '15' }
+      })
+    )
+    const head = await fetch(inlineEndpoint, { method: 'HEAD', headers })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('content-disposition')).toBe(inline.headers.get('content-disposition'))
+    expect(head.headers.get('content-type')).toBe(inline.headers.get('content-type'))
+    expect(head.headers.get('content-length')).toBe(inline.headers.get('content-length'))
+    expect(head.headers.get('referrer-policy')).toBe(inline.headers.get('referrer-policy'))
+  })
+
+  it('rejects inline display for non-HTML artifacts', async () => {
+    const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
+    roots.push(staticRoot)
+    await writeFile(join(staticRoot, 'index.html'), '<!doctype html>')
+    const release = vi.fn().mockResolvedValue(undefined)
+    const tasks = {
+      runWithCallerContext,
+      subscribeProgress: () => () => undefined,
+      listProjects: vi.fn(),
+      createProject: vi.fn(),
+      updateProject: vi.fn(),
+      listSessions: vi.fn(),
+      getSession: vi.fn(),
+      startRun: vi.fn(),
+      getRun: vi.fn(),
+      cancelRun: vi.fn(),
+      listArtifacts: vi.fn(),
+      acquireArtifact: vi.fn().mockResolvedValue({
+        release,
+        resourceId: 'resource-text',
+        url: 'open-science-preview://resource-text/report.txt',
+        name: 'report.txt',
+        mimeType: 'text/plain',
+        size: 4
+      })
+    }
+    const server = await startTestWebHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'test-token',
+      staticRoot,
+      rpc: { channels: () => [], invoke: vi.fn(), releaseClient: vi.fn(), dispose: vi.fn() },
+      tasks,
+      bootstrap: {
+        appName: 'Open-Science',
+        appVersion: '0.0.0',
+        configRoot: '/fake/root',
+        platform: 'test',
+        versions: { electron: '1', chrome: '1', node: '1' }
+      }
+    })
+    servers.push(server)
+    const response = await fetch(
+      `http://127.0.0.1:${server.port}/api/v1/artifacts/artifact-text/content?disposition=inline&version=1`,
+      { headers: { authorization: 'Bearer test-token' } }
+    )
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'invalid_request',
+        message: 'Inline artifact display is only supported for HTML files.'
+      }
+    })
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it.each(['before', 'after'])(
+    'checks remote Preview authorization at header commit (%s)',
+    async (when) => {
+      let current = true
+      let body!: ReadableStreamDefaultController<Uint8Array>
+      const cancel = vi.fn()
+      const server = await startTestWebHttpServer({
+        host: '127.0.0.1',
+        port: 0,
+        token: 'local-token',
+        staticRoot: '/unused',
+        externalAccess: {
+          authorizeHttp: async () => ({
+            kind: 'authorized',
+            principalId: 'fixture',
+            isCurrent: () => current
+          }),
+          authorizeWebSocket: async () => undefined
+        },
+        rpc: { channels: () => [], invoke: vi.fn() },
+        fetchPreview: async () => {
+          if (when === 'before') current = false
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                body = controller
+                controller.enqueue(Uint8Array.of(1))
+              },
+              cancel
+            })
+          )
+        },
+        bootstrap: {
+          appName: 'Open-Science',
+          appVersion: 'test',
+          configRoot: '/unused',
+          platform: 'test',
+          versions: { node: 'test' }
+        }
+      })
+      servers.push(server)
+      const url = `http://127.0.0.1:${server.port}/preview/fixture`
+      const response = await fetch(url)
+      if (when === 'before') {
+        expect(response.status).toBe(401)
+        expect(cancel).toHaveBeenCalledOnce()
+      } else {
+        expect(response.status).toBe(200)
+        current = false
+        body.enqueue(Uint8Array.of(2))
+        body.close()
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(Uint8Array.of(1, 2))
+        expect((await fetch(url, { headers: { range: 'bytes=1-1' } })).status).toBe(401)
+      }
+    }
+  )
 
   it('cancels the artifact stream and releases its capability when the client disconnects', async () => {
     const staticRoot = await mkdtemp(join(tmpdir(), 'open-science-web-static-'))
@@ -4739,6 +5242,7 @@ describe('startWebHttpServer', () => {
         { headers: { 'content-type': 'application/octet-stream' } }
       )
     )
+    const release = vi.fn().mockResolvedValue(undefined)
     const tasks = {
       runWithCallerContext,
       subscribeProgress: () => () => undefined,
@@ -4752,13 +5256,13 @@ describe('startWebHttpServer', () => {
       cancelRun: vi.fn(),
       listArtifacts: vi.fn(),
       acquireArtifact: vi.fn().mockResolvedValue({
+        release,
         resourceId: 'resource-disconnect',
         url: 'open-science-preview://resource-disconnect/report.bin',
         name: 'report.bin',
         mimeType: 'application/octet-stream',
         size: 2 * 1024 * 1024
-      }),
-      releaseArtifact: vi.fn().mockResolvedValue(undefined)
+      })
     }
     const server = await startTestWebHttpServer({
       host: '127.0.0.1',
@@ -4799,7 +5303,7 @@ describe('startWebHttpServer', () => {
 
     await vi.waitFor(() => {
       expect(cancelStream).toHaveBeenCalledOnce()
-      expect(tasks.releaseArtifact).toHaveBeenCalledWith('resource-disconnect')
+      expect(release).toHaveBeenCalledOnce()
     })
   })
 })
@@ -4894,6 +5398,161 @@ describe('Web preview reconnect owner contract', () => {
       for (const socket of sockets) socket.close()
     }
   })
+})
+
+it('advertises managed Notebook setup locally and returns the outcome for the original operation', async () => {
+  const lifecycle = createNotebookEnvironmentLifecycle({
+    root: '/unused',
+    provisioner: undefined,
+    projectProgress: () => undefined
+  })
+  const tasks = new HeadlessTaskApi({
+    commands: { commandNames: () => [], invoke: async () => undefined },
+    agent: {} as never,
+    notebookEnvironment: lifecycle.managedSetup
+  })
+  const server = await startTestWebHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'test-token',
+    staticRoot: '/unused',
+    tasks,
+    externalAccess: {
+      authorizeHttp: async () => accessOnlyExternalAccess(),
+      authorizeWebSocket: async () => undefined
+    },
+    rpc: { channels: () => [], invoke: async () => undefined },
+    bootstrap: {
+      appName: 'Open-Science',
+      appVersion: 'test',
+      configRoot: '/unused',
+      platform: 'test',
+      versions: { node: 'test' }
+    }
+  })
+  servers.push(server)
+  const baseUrl = `http://127.0.0.1:${server.port}`
+  const client = new OpenScienceClient({ baseUrl, token: 'test-token' })
+  const target = { language: 'r', operationId: 'r-setup' } as const
+  try {
+    expect((await client.health()).taskCapabilities).toContain('notebook-setup-operations')
+    const remote = new OpenScienceClient({ baseUrl, token: 'remote-token' })
+    expect((await remote.health()).taskCapabilities).not.toContain('notebook-setup-operations')
+    await expect(
+      remote.startNotebookEnvironmentOperation({ ...target, action: 'prepare' })
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(client.getNotebookEnvironmentOperation(target)).resolves.toMatchObject({
+      status: 'unconfirmed'
+    })
+
+    await expect(
+      client.startNotebookEnvironmentOperation({ ...target, action: 'prepare' })
+    ).resolves.toMatchObject({
+      ...target,
+      status: 'preparing'
+    })
+    await expect(client.getNotebookEnvironmentOperation(target)).resolves.toEqual({
+      ...target,
+      action: 'prepare',
+      status: 'failed',
+      reason: 'notebook_setup_failed'
+    })
+    await expect(
+      client.startNotebookEnvironmentOperation({ ...target, action: 'repair' })
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'notebook_environment_operation_conflict'
+    })
+    await expect(
+      client.cancelNotebookEnvironmentOperation({ ...target, language: 'python' })
+    ).resolves.toMatchObject({ status: 'unconfirmed' })
+  } finally {
+    await tasks.dispose()
+  }
+})
+
+it('enables only an explicitly selected available Notebook runtime on the local Task connection', async () => {
+  const existing = {
+    language: 'r',
+    envId: '/existing/bin/R',
+    interpreterPath: '/existing/bin/R',
+    label: 'External R',
+    provenance: 'user-own',
+    version: '4.5.0',
+    runnable: true
+  } as const
+  const enablement = { enabled: {} as Record<string, boolean>, installAuthorized: {} }
+  const tasks = new HeadlessTaskApi({
+    commands: { commandNames: () => [], invoke: async () => undefined },
+    agent: {} as never,
+    notebookRuntimes: {
+      listLanguageEnvironments: async (language) => (language === 'r' ? [existing] : []),
+      registerCheckedInterpreter: async ({ language, path }) =>
+        language === 'r' && path === existing.interpreterPath ? existing : undefined,
+      getEnablement: async () => enablement,
+      setEnvironmentEnabled: async ({ envId, enabled }) => {
+        enablement.enabled[envId] = enabled
+        return enablement
+      }
+    }
+  })
+  const server = await startTestWebHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'test-token',
+    staticRoot: '/unused',
+    tasks,
+    externalAccess: {
+      authorizeHttp: async () => accessOnlyExternalAccess(),
+      authorizeWebSocket: async () => undefined
+    },
+    rpc: { channels: () => [], invoke: async () => undefined },
+    bootstrap: {
+      appName: 'Open-Science',
+      appVersion: 'test',
+      configRoot: '/unused',
+      platform: 'test',
+      versions: { node: 'test' }
+    }
+  })
+  servers.push(server)
+  const baseUrl = `http://127.0.0.1:${server.port}`
+  const local = new OpenScienceClient({ baseUrl, token: 'test-token' })
+  const remote = new OpenScienceClient({ baseUrl, token: 'remote-token' })
+  const target = { language: 'r', runtimeId: existing.envId }
+  try {
+    expect((await local.health()).taskCapabilities).toContain('notebook-runtime-selection')
+    expect((await remote.health()).taskCapabilities).not.toContain('notebook-runtime-selection')
+    await expect(remote.enableNotebookRuntime(target)).rejects.toMatchObject({ status: 403 })
+    await expect(
+      local.registerNotebookInterpreter({ language: 'r', path: '/wrong/path' })
+    ).rejects.toMatchObject({ code: 'notebook_runtime_unavailable' })
+    await expect(
+      local.registerNotebookInterpreter({ language: 'r', path: existing.interpreterPath })
+    ).resolves.toMatchObject({ ...target, enabled: false, source: 'external' })
+    await expect(
+      local.enableNotebookRuntime({ ...target, language: 'python' })
+    ).rejects.toMatchObject({ code: 'notebook_runtime_unavailable' })
+    const response = await fetch(`${baseUrl}/api/v1/notebook-runtimes`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'enable', ...target, installAuthorized: true })
+    })
+    expect(response.status).toBe(400)
+    await expect(local.listNotebookRuntimes('r')).resolves.toMatchObject([
+      { ...target, enabled: false }
+    ])
+    await expect(local.enableNotebookRuntime(target)).resolves.toMatchObject({
+      ...target,
+      enabled: true
+    })
+    await expect(local.listNotebookRuntimes('python')).resolves.toEqual([])
+    await expect(local.listNotebookRuntimes('r')).resolves.toMatchObject([
+      { ...target, enabled: true }
+    ])
+  } finally {
+    await tasks.dispose()
+  }
 })
 
 describe('Connector Task HTTP routes', () => {
@@ -5024,865 +5683,6 @@ describe('Agent runtime Task HTTP routes', () => {
       { framework: 'codebuddy', status: 'missing' }
     ])
     await tasks.dispose()
-  })
-})
-
-describe('managed execution HTTP API', () => {
-  const setup = async (
-    options: { remote?: boolean; budget?: boolean; unavailable?: boolean } = {}
-  ): Promise<{
-    base: string
-    call: ReturnType<typeof vi.fn>
-    contexts: CallerContext[]
-  }> => {
-    const call = vi.fn().mockResolvedValue({ status: 'running', requestId: 'run-1' })
-    const contexts: CallerContext[] = []
-    const server = await startTestWebHttpServer({
-      host: '127.0.0.1',
-      port: 0,
-      token: 'execution-token',
-      staticRoot: '/unused',
-      rpc: { channels: () => [], invoke: vi.fn() },
-      ...(options.budget
-        ? {
-            requestBodyBudgets: {
-              perRequestBytes: 64,
-              perClientInFlightBytes: 128,
-              serverInFlightBytes: 256
-            }
-          }
-        : {}),
-      ...(options.remote
-        ? {
-            externalAccess: {
-              authorizeHttp: vi.fn().mockResolvedValue(accessOnlyExternalAccess()),
-              authorizeWebSocket: vi
-                .fn()
-                .mockResolvedValue({ principalId: 'remote', isCurrent: () => true })
-            }
-          }
-        : {}),
-      tasks: {
-        runWithCallerContext: (context, operation) => {
-          contexts.push(context)
-          return operation()
-        },
-        subscribeProgress: vi.fn(() => vi.fn()),
-        listProjects: vi.fn(),
-        createProject: vi.fn(),
-        updateProject: vi.fn(),
-        listSessions: vi.fn(),
-        getSession: vi.fn(),
-        startRun: vi.fn(),
-        getRun: vi.fn(),
-        cancelRun: vi.fn(),
-        listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn(),
-        ...(options.unavailable
-          ? {}
-          : { callManagedExecution: call, callRunObservation: call, callProjectRecordings: call })
-      },
-      bootstrap: {
-        appName: 'Open-Science',
-        appVersion: '0.0.0',
-        configRoot: '/fake/root',
-        platform: 'test',
-        versions: { electron: '1', chrome: '1', node: '1' }
-      }
-    })
-    servers.push(server)
-    return { base: `http://127.0.0.1:${server.port}`, call, contexts }
-  }
-  const post = (
-    base: string,
-    method: string,
-    body: unknown,
-    extraHeaders: Record<string, string> = {}
-  ): Promise<Response> =>
-    fetch(`${base}/api/v1/execution/${method}`, {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer execution-token',
-        'content-type': 'application/json',
-        ...extraHeaders
-      },
-      body: JSON.stringify(body)
-    })
-
-  it('dispatches observation requests through the scoped local adapter without execution', async () => {
-    const { base, call, contexts } = await setup()
-    for (const method of [
-      'open',
-      'snapshot',
-      'history',
-      'changes',
-      'select',
-      'selection',
-      'revoke'
-    ]) {
-      const body = { viewerId: 'viewer-fixture' }
-      const response = await fetch(`${base}/api/v1/observations/${method}`, {
-        method: 'POST',
-        headers: { authorization: 'Bearer execution-token', 'content-type': 'application/json' },
-        body: JSON.stringify(body)
-      })
-      expect(response.status).toBe(200)
-      expect(call).toHaveBeenLastCalledWith(method, body)
-    }
-    expect(contexts.every((context) => context.location === 'local')).toBe(true)
-  })
-
-  it('keeps the observation route authenticated, local and budgeted', async () => {
-    const local = await setup({ budget: true })
-    const invoke = (base: string, body: unknown, authenticated = true): Promise<Response> =>
-      fetch(`${base}/api/v1/observations/open`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(authenticated ? { authorization: 'Bearer execution-token' } : {})
-        },
-        body: JSON.stringify(body)
-      })
-    expect((await invoke(local.base, {}, false)).status).toBe(401)
-    expect((await invoke(local.base, [])).status).toBe(400)
-    expect((await invoke(local.base, { payload: 'x'.repeat(200) })).status).toBe(413)
-    expect(local.call).not.toHaveBeenCalled()
-    const remote = await setup({ remote: true })
-    const denied = await fetch(`${remote.base}/api/v1/observations/open`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{}'
-    })
-    expect(denied.status).toBe(403)
-    expect(remote.call).not.toHaveBeenCalled()
-    const unavailable = await setup({ unavailable: true })
-    expect((await invoke(unavailable.base, {})).status).toBe(503)
-  })
-
-  it('dispatches project recordings only through authenticated local and budgeted requests', async () => {
-    const local = await setup({ budget: true })
-    const invoke = (
-      base: string,
-      method: string,
-      body: unknown,
-      authenticated = true
-    ): Promise<Response> =>
-      fetch(`${base}/api/v1/project-recordings/${method}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(authenticated ? { authorization: 'Bearer execution-token' } : {})
-        },
-        body: JSON.stringify(body)
-      })
-    expect((await invoke(local.base, 'inspect', {}, false)).status).toBe(401)
-    expect((await invoke(local.base, 'start', [])).status).toBe(400)
-    expect((await invoke(local.base, 'start', { data: 'x'.repeat(200) })).status).toBe(413)
-    expect(local.call).not.toHaveBeenCalled()
-    for (const method of [
-      'inspect',
-      'start',
-      'status',
-      'pause',
-      'resume',
-      'stop',
-      'read',
-      'openRecorded',
-      'selectMoment',
-      'selection'
-    ]) {
-      expect((await invoke(local.base, method, { viewerId: 'viewer' })).status).toBe(200)
-      expect(local.call).toHaveBeenLastCalledWith(method, { viewerId: 'viewer' })
-    }
-    expect(local.contexts.every((context) => context.location === 'local')).toBe(true)
-    const remote = await setup({ remote: true })
-    expect((await invoke(remote.base, 'inspect', {}, false)).status).toBe(403)
-    expect(remote.call).not.toHaveBeenCalled()
-    const unavailable = await setup({ unavailable: true })
-    expect((await invoke(unavailable.base, 'inspect', {})).status).toBe(503)
-  })
-
-  const materialRequest = (
-    materials: PrepareManagedEnvironmentRequest['materials']
-  ): PrepareManagedEnvironmentRequest =>
-    prepareManagedEnvironmentRequestSchema.parse({
-      projectId: 'project',
-      sessionId: 'discussion',
-      requestId: 'prepare-materials',
-      sourceSessionId: 'research',
-      sourceIdentity: 'source',
-      runtimeId: 'b'.repeat(64),
-      materials
-    })
-  const materialClient = async (
-    prepare: (request: PrepareManagedEnvironmentRequest) => Promise<unknown>
-  ): Promise<OpenScienceClient> => {
-    const { base, call, contexts } = await setup()
-    const adapter = createManagedExecutionExternalPort({
-      service: {
-        runtimes: vi.fn(),
-        createSession: vi.fn(),
-        preflight: vi.fn(),
-        requestConfiguration: vi.fn(),
-        getConfiguration: vi.fn(),
-        inspectMaterials: vi.fn(),
-        inspectOfflinePlans: vi.fn(),
-        executeOfflinePlan: vi.fn(),
-        prepare: (value) => prepare(prepareManagedEnvironmentRequestSchema.parse(value)),
-        execute: vi.fn(),
-        getOperation: vi.fn(),
-        cancelOperation: vi.fn(),
-        waitOperation: vi.fn(),
-        getEnvironment: vi.fn(),
-        releaseEnvironment: vi.fn(),
-        collectOutputs: vi.fn(),
-        discardOutputs: vi.fn()
-      },
-      assertOpen: () => undefined,
-      withDataRootWrite: (work) => work()
-    })
-    call.mockImplementation((method: ManagedExecutionExternalMethod, payload: unknown) =>
-      adapter.call(method, payload, contexts.at(-1))
-    )
-    return new OpenScienceClient({ baseUrl: base, token: 'execution-token' })
-  }
-
-  it.each([
-    [
-      'missing',
-      'The selected research material is unavailable. Inspect the research materials and select an available version.'
-    ],
-    [
-      'withheld',
-      'The selected research material was withheld from the package. Select materials that were shared.'
-    ],
-    [
-      'external',
-      'The selected research material is external to the package and is not available for preparation.'
-    ],
-    [
-      'mismatch',
-      'The available research material does not match the declared version. Inspect the research materials and select a matching version.'
-    ]
-  ] as const)(
-    'reports diagnosed %s materials through the real preparation, adapter, HTTP and SDK',
-    async (reason, message) => {
-      const root = await mkdtemp(join(tmpdir(), 'execution-materials-http-'))
-      roots.push(root)
-      const payload = Buffer.from('original')
-      const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
-      const descriptor = Buffer.from(
-        JSON.stringify({
-          format: 'open-science-reproduction-description',
-          descriptionVersion: 1,
-          title: 'Material check',
-          materials: [
-            reason === 'external' || reason === 'withheld'
-              ? {
-                  key: 'source',
-                  role: 'source',
-                  availability: reason,
-                  description: '/private/research/secret'
-                }
-              : {
-                  key: 'source',
-                  role: 'source',
-                  availability: 'included',
-                  filename: 'data.csv',
-                  sha256: sha(payload),
-                  sizeBytes: payload.length,
-                  restorePath: 'data.csv'
-                }
-          ],
-          plans: [
-            {
-              key: 'inspect',
-              title: 'Inspect',
-              scope: 'engineering-check',
-              materialKeys: ['source'],
-              claim: 'Engineering only',
-              limitations: []
-            }
-          ]
-        })
-      )
-      const readVersion = vi.fn(async (id: string) => (id === 'descriptor' ? descriptor : payload))
-      const authority: ResearchMaterialAuthority = {
-        source: { projectId: 'project', sessionId: 'research', identity: 'source' },
-        versions: [
-          {
-            versionId: 'descriptor',
-            sourceIdentity: 'source',
-            filename: 'research-reproduction.json',
-            sha256: sha(descriptor),
-            sizeBytes: descriptor.length
-          },
-          ...(reason === 'mismatch'
-            ? [
-                {
-                  versionId: 'data',
-                  sourceIdentity: 'source',
-                  filename: 'data.csv',
-                  sha256: 'a'.repeat(64),
-                  sizeBytes: payload.length
-                }
-              ]
-            : [])
-        ],
-        readVersion
-      }
-      const request = materialRequest({
-        descriptorVersionId: 'descriptor',
-        materialKeys: ['source']
-      })
-      const client = await materialClient((received) =>
-        prepareResearchMaterials(authority, {
-          stagingDirectory: root,
-          ...received.materials
-        })
-      )
-      await expect(client.execution.prepare(request)).rejects.toMatchObject({
-        status: 409,
-        code: 'conflict',
-        message
-      })
-      expect(readVersion.mock.calls.map(([id]) => id)).toEqual(['descriptor'])
-    }
-  )
-
-  it('requires an explicit matching Version through preparation, HTTP and the SDK without choosing equal bytes', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'execution-material-selection-http-'))
-    roots.push(root)
-    const payload = Buffer.from('fixed experiment input')
-    const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
-    const descriptor = Buffer.from(
-      JSON.stringify({
-        format: 'open-science-reproduction-description',
-        descriptionVersion: 1,
-        title: 'Repeated immutable inputs',
-        materials: [
-          {
-            key: 'input',
-            role: 'data',
-            availability: 'included',
-            filename: 'input.txt',
-            sha256: sha(payload),
-            sizeBytes: payload.length,
-            restorePath: 'input.txt'
-          }
-        ],
-        plans: [
-          {
-            key: 'inspect',
-            title: 'Inspect',
-            scope: 'engineering-check',
-            materialKeys: ['input'],
-            claim: 'Engineering only',
-            limitations: []
-          }
-        ]
-      })
-    )
-    const readVersion = vi.fn(async (id: string) => (id === 'descriptor' ? descriptor : payload))
-    const authority: ResearchMaterialAuthority = {
-      source: { projectId: 'project', sessionId: 'research', identity: 'source' },
-      versions: [
-        { versionId: 'descriptor', filename: 'research-reproduction.json', bytes: descriptor },
-        { versionId: 'original-input', filename: 'input.txt', bytes: payload },
-        { versionId: 'recorded-input', filename: 'recorded.txt', bytes: payload }
-      ].map(({ bytes, ...version }) => ({
-        ...version,
-        sourceIdentity: 'source',
-        sha256: sha(bytes),
-        sizeBytes: bytes.length
-      })),
-      readVersion
-    }
-    const client = await materialClient((received) =>
-      prepareResearchMaterials(authority, { stagingDirectory: root, ...received.materials })
-    )
-    const materials = { descriptorVersionId: 'descriptor', materialKeys: ['input'] }
-    for (const selection of [undefined, { input: 'unrelated' }]) {
-      await expect(
-        client.execution.prepare(materialRequest({ ...materials, materialVersions: selection }))
-      ).rejects.toMatchObject({
-        status: 400,
-        code: 'invalid_request',
-        message: RESEARCH_MATERIAL_VERSION_SELECTION_MESSAGE
-      })
-    }
-    expect(readVersion.mock.calls.map(([id]) => id)).toEqual(['descriptor', 'descriptor'])
-    const prepared = await client.execution.prepare(
-      materialRequest({ ...materials, materialVersions: { input: 'recorded-input' } })
-    )
-    expect(prepared).toMatchObject({
-      inputs: [{ versionId: 'descriptor' }, { versionId: 'recorded-input', materialKey: 'input' }]
-    })
-    expect(await readFile(join(root, 'input.txt'), 'utf8')).toBe('fixed experiment input')
-  })
-
-  it.each([
-    'io',
-    'content-verification',
-    'size-verification',
-    'same-name-error',
-    'same-selection-name-error'
-  ] as const)(
-    'keeps %s failures internal without exposing private details as material guidance',
-    async (reason) => {
-      const root = await mkdtemp(join(tmpdir(), 'execution-materials-internal-'))
-      roots.push(root)
-      const bytes = Buffer.from('expected')
-      const failure = new Error('missing /private/research/secret')
-      if (reason === 'same-name-error') failure.name = 'ResearchMaterialUnavailableError'
-      if (reason === 'same-selection-name-error')
-        failure.name = 'ResearchMaterialVersionSelectionError'
-      const authority: ResearchMaterialAuthority = {
-        source: { projectId: 'project', sessionId: 'research', identity: 'source' },
-        versions: [
-          {
-            versionId: 'data',
-            sourceIdentity: 'source',
-            filename: 'data.csv',
-            sha256: createHash('sha256').update(bytes).digest('hex'),
-            sizeBytes: bytes.length
-          }
-        ],
-        readVersion: async () => {
-          if (reason === 'content-verification') return Buffer.from('tampered')
-          if (reason === 'size-verification') return Buffer.from('truncated')
-          throw failure
-        }
-      }
-      const request = materialRequest({ files: [{ versionId: 'data', restorePath: 'data.csv' }] })
-      const client = await materialClient((received) =>
-        prepareResearchMaterials(authority, {
-          stagingDirectory: root,
-          ...received.materials
-        })
-      )
-      await expect(client.execution.prepare(request)).rejects.toMatchObject({
-        status: 500,
-        code: 'internal_error',
-        message: 'Internal server error'
-      })
-    }
-  )
-
-  it('reconstructs material guidance from its known reason rather than forwarding Error text', async () => {
-    const error = new ResearchMaterialUnavailableError('missing')
-    error.message = 'missing /private/research/secret'
-    const client = await materialClient(async () => {
-      throw error
-    })
-    await expect(
-      client.execution.prepare(
-        materialRequest({
-          files: [{ versionId: 'data', restorePath: 'data.csv' }]
-        })
-      )
-    ).rejects.toMatchObject({
-      status: 409,
-      code: 'conflict',
-      message:
-        'The selected research material is unavailable. Inspect the research materials and select an available version.'
-    })
-  })
-
-  it('returns fixed selection guidance without exposing modified internal error text', async () => {
-    const error = new ResearchMaterialVersionSelectionError()
-    error.message = 'select /private/research/secret'
-    const client = await materialClient(async () => {
-      throw error
-    })
-    await expect(
-      client.execution.prepare(
-        materialRequest({ descriptorVersionId: 'descriptor', materialKeys: ['input'] })
-      )
-    ).rejects.toMatchObject({
-      status: 400,
-      code: 'invalid_request',
-      message: RESEARCH_MATERIAL_VERSION_SELECTION_MESSAGE
-    })
-  })
-
-  it('authenticates all methods and retains a local automation caller', async () => {
-    const { base, call, contexts } = await setup()
-    const denied = await fetch(`${base}/api/v1/execution/runtimes`)
-    expect(denied.status).toBe(401)
-    expect(call).not.toHaveBeenCalled()
-    for (const method of [
-      'runtimes',
-      'createSession',
-      'inspectMaterials',
-      'preflight',
-      'requestConfiguration',
-      'getConfiguration',
-      'inspectOfflinePlans',
-      'executeOfflinePlan',
-      'prepare',
-      'execute',
-      'getOperation',
-      'cancelOperation',
-      'waitOperation',
-      'getEnvironment',
-      'releaseEnvironment',
-      'collectOutputs',
-      'discardOutputs'
-    ]) {
-      const response = await post(base, method, { requestId: 'run-1' })
-      expect(response.status).toBe(
-        ['execute', 'executeOfflinePlan', 'collectOutputs'].includes(method) ? 202 : 200
-      )
-      expect(await response.json()).toMatchObject({ data: { status: 'running' } })
-    }
-    expect(call).toHaveBeenCalledTimes(17)
-    expect(
-      contexts.every(
-        (context) =>
-          context.surface === 'task' &&
-          context.location === 'local' &&
-          context.principalKind === 'automation'
-      )
-    ).toBe(true)
-    expect(
-      (
-        await fetch(`${base}/api/v1/execution/runtimes`, {
-          headers: { authorization: 'Bearer execution-token' }
-        })
-      ).status
-    ).toBe(200)
-    expect((await post(base, 'notAMethod', {})).status).toBe(404)
-  })
-
-  it.each(['execute', 'collectOutputs', 'discardOutputs'])(
-    'rejects remote %s even when web authorization accepts it',
-    async (method) => {
-      const { base, call } = await setup({ remote: true })
-      const response = await fetch(`${base}/api/v1/execution/${method}`, {
-        method: 'POST',
-        headers: {
-          host: 'remote.example.test',
-          origin: 'https://remote.example.test',
-          'content-type': 'application/json'
-        },
-        body: '{}'
-      })
-      expect(response.status).toBe(403)
-      expect(await response.json()).toMatchObject({ error: { code: 'unsupported_location' } })
-      expect(call).not.toHaveBeenCalled()
-    }
-  )
-
-  it('rejects a non-loopback peer even with a local Host header and valid token', async () => {
-    const { base, call } = await setup()
-    const emit = Server.prototype.emit
-    const peer = vi.spyOn(Server.prototype, 'emit').mockImplementation(function (
-      this: Server,
-      event: string | symbol,
-      ...args: unknown[]
-    ): boolean {
-      if (event === 'request')
-        Object.defineProperty((args[0] as IncomingMessage).socket, 'remoteAddress', {
-          configurable: true,
-          value: '203.0.113.10'
-        })
-      return Reflect.apply(emit, this, [event, ...args])
-    })
-    try {
-      const response = await post(base, 'execute', {})
-      expect(response.status).toBe(403)
-      expect(await response.json()).toMatchObject({ error: { code: 'unsupported_location' } })
-      expect(call).not.toHaveBeenCalled()
-    } finally {
-      peer.mockRestore()
-    }
-  })
-
-  it('validates collection identities through the authenticated adapter without accepting caller authority', async () => {
-    const { base, call, contexts } = await setup()
-    const collectOutputs = vi.fn().mockResolvedValue({ status: 'running', requestId: 'collect-1' })
-    const discardOutputs = vi.fn().mockResolvedValue({ state: 'ready' })
-    const execute = vi.fn()
-    const releaseEnvironment = vi.fn()
-    const adapter = createManagedExecutionExternalPort({
-      service: {
-        runtimes: vi.fn(),
-        createSession: vi.fn(),
-        preflight: vi.fn(),
-        requestConfiguration: vi.fn(),
-        getConfiguration: vi.fn(),
-        inspectMaterials: vi.fn(),
-        inspectOfflinePlans: vi.fn(),
-        executeOfflinePlan: vi.fn(),
-        prepare: vi.fn(),
-        execute,
-        getOperation: vi.fn(),
-        cancelOperation: vi.fn(),
-        waitOperation: vi.fn(),
-        getEnvironment: vi.fn(),
-        releaseEnvironment,
-        collectOutputs,
-        discardOutputs
-      },
-      assertOpen: () => undefined,
-      withDataRootWrite: (work) => work()
-    })
-    call.mockImplementation((method: ManagedExecutionExternalMethod, payload: unknown) =>
-      adapter.call(method, payload, contexts.at(-1))
-    )
-    const client = new OpenScienceClient({ baseUrl: base, token: 'execution-token' })
-    const reference = {
-      projectId: 'project',
-      sessionId: 'session',
-      environmentId: 'a'.repeat(64),
-      collectionId: 'b'.repeat(64)
-    }
-    const collect = { ...reference, requestId: 'collect-1' }
-    for (const method of ['collectOutputs', 'discardOutputs']) {
-      const input = method === 'collectOutputs' ? collect : reference
-      const unauthenticated = await fetch(`${base}/api/v1/execution/${method}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(input)
-      })
-      expect(unauthenticated.status).toBe(401)
-      for (const authority of ['provenance', 'recoveryAuthority', 'writeAttempt']) {
-        const response = await post(base, method, { ...input, [authority]: {} })
-        expect(response.status).toBe(400)
-        expect(await response.json()).toMatchObject({ error: { code: 'invalid_request' } })
-      }
-      expect((await post(base, method, { ...input, collectionId: '' })).status).toBe(400)
-    }
-    expect(collectOutputs).not.toHaveBeenCalled()
-    expect(discardOutputs).not.toHaveBeenCalled()
-    const accepted = await post(base, 'collectOutputs', collect)
-    expect(accepted.status).toBe(202)
-    expect(await accepted.json()).toMatchObject({
-      data: { status: 'running', requestId: 'collect-1' }
-    })
-    await expect(client.execution.discardOutputs(reference)).resolves.toEqual({ state: 'ready' })
-    expect(collectOutputs).toHaveBeenCalledExactlyOnceWith(collect)
-    expect(discardOutputs).toHaveBeenCalledExactlyOnceWith(reference)
-    expect(execute).not.toHaveBeenCalled()
-    expect(releaseEnvironment).not.toHaveBeenCalled()
-  })
-
-  it('uses the real SDK over authenticated HTTP for retry-safe managed requests', async () => {
-    const { base, call } = await setup()
-    const client = new OpenScienceClient({ baseUrl: base, token: 'execution-token' })
-    const request = {
-      projectId: 'project',
-      sessionId: 'session',
-      environmentId: 'environment',
-      requestId: 'run-1',
-      command: 'node --version'
-    }
-    await client.execution.execute(request, { idempotencyKey: 'managed-sdk-retry' })
-    await client.execution.execute(request, { idempotencyKey: 'managed-sdk-retry' })
-    expect(call).toHaveBeenCalledOnce()
-    expect(call).toHaveBeenCalledWith('execute', request)
-    await client.execution.waitOperation({
-      projectId: 'project',
-      sessionId: 'session',
-      requestId: 'run-1',
-      timeoutMs: 1
-    })
-    expect(call).toHaveBeenLastCalledWith('waitOperation', {
-      projectId: 'project',
-      sessionId: 'session',
-      requestId: 'run-1',
-      timeoutMs: 1
-    })
-  })
-
-  it('deduplicates mutations while status and wait always observe current state', async () => {
-    const { base, call } = await setup()
-    const headers = { 'idempotency-key': 'retry-1' }
-    const body = { requestId: 'request-1' }
-    for (const method of ['createSession', 'prepare', 'execute', 'collectOutputs']) {
-      const responses = await Promise.all([
-        post(base, method, body, headers),
-        post(base, method, body, headers)
-      ])
-      expect(await responses[0].json()).toEqual(await responses[1].json())
-      expect((await post(base, method, { requestId: 'other' }, headers)).status).toBe(409)
-    }
-    expect(call).toHaveBeenCalledTimes(4)
-    for (const method of ['getOperation', 'waitOperation', 'getEnvironment']) {
-      await post(base, method, body, headers)
-      await post(base, method, body, headers)
-    }
-    expect(call).toHaveBeenCalledTimes(10)
-  })
-
-  it('retains existing request budgets and rejects invalid wait deadlines before dispatch', async () => {
-    const { base, call } = await setup({ budget: true })
-    expect((await post(base, 'prepare', { text: 'x'.repeat(100) })).status).toBe(413)
-    for (const timeoutMs of [0, -1, 60_001, 1.5, '10'])
-      expect((await post(base, 'waitOperation', { timeoutMs })).status).toBe(400)
-    expect((await post(base, 'prepare', [])).status).toBe(400)
-    expect(call).not.toHaveBeenCalled()
-    expect((await post(base, 'waitOperation', { timeoutMs: 60_000 })).status).toBe(200)
-  })
-
-  it('reports an unavailable optional port without routing through Agent work', async () => {
-    const { base, call } = await setup({ unavailable: true })
-    expect((await post(base, 'prepare', {})).status).toBe(503)
-    expect(call).not.toHaveBeenCalled()
-  })
-})
-
-describe('headless package HTTP API', () => {
-  const setup = async (
-    options: { remote?: boolean; unavailable?: boolean } = {}
-  ): Promise<{ base: string; call: ReturnType<typeof vi.fn> }> => {
-    const call = vi.fn().mockResolvedValue({ preflightId: 'preview' })
-    const server = await startTestWebHttpServer({
-      host: '127.0.0.1',
-      port: 0,
-      token: 'package-token',
-      staticRoot: '/unused',
-      rpc: { channels: () => [], invoke: vi.fn() },
-      requestBodyBudgets: {
-        perRequestBytes: 1024,
-        perClientInFlightBytes: 2048,
-        serverInFlightBytes: 4096
-      },
-      ...(options.remote
-        ? {
-            externalAccess: {
-              authorizeHttp: vi.fn().mockResolvedValue(accessOnlyExternalAccess()),
-              authorizeWebSocket: vi
-                .fn()
-                .mockResolvedValue({ principalId: 'remote', isCurrent: () => true })
-            }
-          }
-        : {}),
-      tasks: {
-        runWithCallerContext: (_context, operation) => operation(),
-        subscribeProgress: vi.fn(() => vi.fn()),
-        listProjects: vi.fn(),
-        createProject: vi.fn(),
-        updateProject: vi.fn(),
-        listSessions: vi.fn(),
-        getSession: vi.fn(),
-        startRun: vi.fn(),
-        getRun: vi.fn(),
-        cancelRun: vi.fn(),
-        listArtifacts: vi.fn(),
-        acquireArtifact: vi.fn(),
-        releaseArtifact: vi.fn(),
-        ...(options.unavailable ? {} : { callSessionPackages: call })
-      },
-      bootstrap: {
-        appName: 'Open-Science',
-        appVersion: '0.0.0',
-        configRoot: '/fake/root',
-        platform: 'test',
-        versions: { electron: '1', chrome: '1', node: '1' }
-      }
-    })
-    servers.push(server)
-    return { base: `http://127.0.0.1:${server.port}`, call }
-  }
-  const post = (
-    base: string,
-    method: string,
-    body: unknown,
-    headers: Record<string, string> = {}
-  ): Promise<Response> =>
-    fetch(`${base}/api/v1/packages/${method}`, {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer package-token',
-        'content-type': 'application/json',
-        ...headers
-      },
-      body: JSON.stringify(body)
-    })
-
-  it('uses the real SDK for explicit authenticated preflight, commit, cancel and export with retry protection', async () => {
-    const { base, call } = await setup()
-    expect(
-      (await fetch(`${base}/api/v1/packages/preflightImport`, { method: 'POST', body: '{}' }))
-        .status
-    ).toBe(401)
-    expect(call).not.toHaveBeenCalled()
-    const client = new OpenScienceClient({ baseUrl: base, token: 'package-token' })
-    const request = { filePath: '/research.science', target: { projectName: 'Research' } }
-    await client.packages.preflightImport(request, { idempotencyKey: 'preview-retry' })
-    await client.packages.preflightImport(request, { idempotencyKey: 'preview-retry' })
-    expect(call).toHaveBeenCalledExactlyOnceWith('preflightImport', request)
-    await client.packages.commitImport({ preflightId: 'preview' })
-    await client.packages.cancelImport({ preflightId: 'preview' })
-    await client.packages.export({ projectId: 'p', sessionId: 's', filePath: '/output.science' })
-    expect(call.mock.calls.map(([method]) => method)).toEqual([
-      'preflightImport',
-      'commitImport',
-      'cancelImport',
-      'export'
-    ])
-    expect(
-      (
-        await post(
-          base,
-          'preflightImport',
-          { ...request, filePath: '/changed.science' },
-          { 'idempotency-key': 'preview-retry' }
-        )
-      ).status
-    ).toBe(409)
-  })
-
-  it('preserves request budgets and rejects non-object or unknown inputs before dispatch', async () => {
-    const { base, call } = await setup()
-    expect((await post(base, 'export', { text: 'x'.repeat(2000) })).status).toBe(413)
-    expect((await post(base, 'export', [])).status).toBe(400)
-    expect((await post(base, 'importWithoutReview', {})).status).toBe(404)
-    expect(call).not.toHaveBeenCalled()
-    const missing = await setup({ unavailable: true })
-    expect((await post(missing.base, 'export', {})).status).toBe(503)
-  })
-
-  it('rejects paired remote callers even if the established authentication accepts them', async () => {
-    const { base, call } = await setup({ remote: true })
-    const reply = await fetch(`${base}/api/v1/packages/export`, {
-      method: 'POST',
-      headers: {
-        host: 'remote.example.test',
-        origin: 'https://remote.example.test',
-        'content-type': 'application/json'
-      },
-      body: '{}'
-    })
-    expect(reply.status).toBe(403)
-    expect(await reply.json()).toMatchObject({ error: { code: 'unsupported_location' } })
-    expect(call).not.toHaveBeenCalled()
-  })
-
-  it('uses the actual socket peer rather than trusting a local Host header', async () => {
-    const { base, call } = await setup()
-    const emit = Server.prototype.emit
-    const peer = vi.spyOn(Server.prototype, 'emit').mockImplementation(function (
-      this: Server,
-      event: string | symbol,
-      ...args: unknown[]
-    ): boolean {
-      if (event === 'request')
-        Object.defineProperty((args[0] as IncomingMessage).socket, 'remoteAddress', {
-          configurable: true,
-          value: '203.0.113.10'
-        })
-      return Reflect.apply(emit, this, [event, ...args])
-    })
-    try {
-      expect((await post(base, 'export', {})).status).toBe(403)
-      expect(call).not.toHaveBeenCalled()
-    } finally {
-      peer.mockRestore()
-    }
   })
 })
 
@@ -6067,5 +5867,124 @@ it('preserves the existing Web single-frame framing allowance', async () => {
     expect(actual === text).toBe(true)
   } finally {
     socket.terminate()
+  }
+})
+
+it('recovers a lost submission response through the real SDK and CLI without starting twice', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'submission-http-'))
+  roots.push(root)
+  let finish!: () => void
+  const preparation = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const run = {
+    id: 'run-receipt',
+    requestId: 'request-receipt',
+    projectId: 'project',
+    sessionId: 'session',
+    cwd: root,
+    status: 'completed' as const,
+    startedAt: 1,
+    completedAt: 2,
+    artifacts: [],
+    preferredComputeHostIds: []
+  }
+  const startRun = vi.fn(async () => {
+    await preparation
+    return run
+  })
+  const owner = new TaskSubmissions(root, { loadRuns: async () => [], startRun })
+  const server = await startTestWebHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'test-token',
+    staticRoot: root,
+    rpc: { channels: () => [], invoke: vi.fn() },
+    tasks: {
+      runWithCallerContext: (_context, operation) => operation(),
+      supportsSubmissions: () => true,
+      submitRun: (id, request) => owner.submit(id, request),
+      getSubmission: (id) => owner.get(id),
+      subscribeProgress: () => () => undefined,
+      listProjects: vi.fn(),
+      createProject: vi.fn(),
+      updateProject: vi.fn(),
+      listSessions: vi.fn(),
+      getSession: vi.fn(),
+      startRun: vi.fn(),
+      getRun: async () => run,
+      cancelRun: vi.fn(),
+      listArtifacts: vi.fn(),
+      acquireArtifact: vi.fn()
+    },
+    externalAccess: {
+      authorizeHttp: async () => authorizedExternalAccess(),
+      authorizeWebSocket: vi.fn()
+    },
+    bootstrap: {
+      appName: 'Open-Science',
+      appVersion: 'test',
+      configRoot: root,
+      platform: 'test',
+      versions: { node: 'test' }
+    }
+  })
+  servers.push(server)
+  const baseUrl = `http://127.0.0.1:${server.port}`
+  const client = new OpenScienceClient({ baseUrl, token: 'test-token' })
+  const lostResponse = new OpenScienceClient({
+    baseUrl,
+    token: 'test-token',
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await fetch(input, init)
+      if (init?.method === 'PUT') {
+        await response.arrayBuffer()
+        throw Object.assign(new Error('Response connection lost after admission.'), {
+          code: 'timeout'
+        })
+      }
+      return response
+    }
+  })
+  try {
+    await expect(
+      lostResponse.startRun(
+        { project: 'project', prompt: 'Research', otelTraces: true },
+        { requestId: 'request-receipt' }
+      )
+    ).rejects.toMatchObject({ code: 'timeout', requestId: 'request-receipt' })
+    const identical = { project: 'project', prompt: 'Research', otelTraces: true }
+    const [first, duplicate] = await Promise.all([
+      client.submitRun('request-receipt', identical),
+      client.submitRun('request-receipt', {
+        prompt: 'Research',
+        project: 'project',
+        otelTraces: true
+      })
+    ])
+    expect(first).toMatchObject({ requestId: 'request-receipt', status: 'pending' })
+    expect(duplicate).toEqual(first)
+    await expect(
+      client.submitRun('request-receipt', { ...identical, prompt: 'Changed study' })
+    ).rejects.toMatchObject({ code: 'submission_conflict', requestId: 'request-receipt' })
+    expect(startRun).toHaveBeenCalledOnce()
+    expect(startRun).toHaveBeenCalledWith(identical, 'request-receipt')
+    expect((await fetch(`${baseUrl}/api/v1/run-submissions/request-receipt`)).status).toBe(403)
+    finish()
+    const log = vi.fn()
+    await runTaskCommand(
+      parseCliArgs(['run', 'wait', '--request-id', 'request-receipt', '--json']),
+      {
+        connect: async () => client,
+        log,
+        stdinIsTTY: true
+      }
+    )
+    expect(log).toHaveBeenCalledOnce()
+    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({ id: run.id, status: 'completed' })
+    expect(startRun).toHaveBeenCalledOnce()
+  } finally {
+    finish()
+    await owner.dispose()
   }
 })

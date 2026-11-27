@@ -29,6 +29,8 @@ import {
 } from '../../../../shared/permission-profiles'
 import {
   isSessionSizeLimitError,
+  type DeleteSessionRequest,
+  type SessionDeletionResult,
   type MessagePdfContextSnapshot
 } from '../../../../shared/session-persistence'
 import type { AgentFrameworkId, SessionAgentConfiguration } from '../../../../shared/settings'
@@ -40,6 +42,7 @@ import {
 import type { PendingPdfContext } from '../../stores/preview-workbench-contract'
 import { useSessionStore } from '../../stores/session-store'
 import type { ChatSession } from '../../stores/session-store-contract'
+import { ensureSessionContentLoaded } from '../session-persistence/session-history'
 import { selectVisionRelayAvailable, useSettingsStore } from '../../stores/settings-store'
 import { isRuntimeWriter } from './runtime-writer-client'
 import { useAcpRuntime } from './useAcpRuntime'
@@ -53,6 +56,8 @@ import {
 } from './workspace-permission-response-attempt-owner'
 import {
   resendEditedWorkspaceMessage,
+  deleteWorkspaceSession,
+  NotebookContinuationBranchError,
   sendWorkspaceMessage,
   type ResendEditedMessageInput,
   type SendWorkspaceMessageIntent,
@@ -78,6 +83,11 @@ import {
   type WorkspaceSessionRuntimeSelection
 } from './workspace-runtime-selection-owner'
 import { createWorkspaceRuntimeSessionLifecycleOwner } from './workspace-runtime-session-lifecycle-owner'
+import {
+  retryWorkspaceSessionCleanup,
+  useWorkspaceSessionCleanups,
+  type WorkspaceSessionCleanup
+} from './workspace-runtime-session-cleanup-owner'
 import {
   createSubagentTranscriptOwner,
   useSubagentRuntimePresentation,
@@ -122,6 +132,11 @@ const setWorkspacePermissionProfile = async (
   sessionId: string,
   profile: PermissionProfileId
 ): Promise<boolean> => {
+  const source = useSessionStore.getState().sessions.find(({ id }) => id === sessionId)
+  if (source?.contentLoaded === false) {
+    const loaded = await ensureSessionContentLoaded({ projectId: source.projectId, sessionId })
+    if (!loaded) return false
+  }
   let persistedProfile = profile
   if (runtime.state.sessionIds.includes(sessionId)) {
     const snapshot = await runtime.setPermissionProfile(sessionId, profile)
@@ -134,6 +149,8 @@ const setWorkspacePermissionProfile = async (
 }
 
 type WorkspaceAgentRuntime = {
+  actionErrorCode?: ReturnType<typeof useAcpRuntime>['actionErrorCode']
+  clearActionError: () => void
   actionError: string | null
   isConnecting: boolean
   pendingPermissions: AcpPermissionRequest[]
@@ -146,6 +163,7 @@ type WorkspaceAgentRuntime = {
   saveAsSkillInFlightSessionIds: string[]
   nativeContextCompactionSessionIds: string[]
   subagentTranscripts: SubagentTranscriptOwner
+  sessionCleanups: Readonly<Record<string, WorkspaceSessionCleanup>>
   compactContext: (sessionId: string) => Promise<boolean>
   ensureSessionReady: (sessionId: string) => Promise<void>
   saveAsSkill: (
@@ -160,6 +178,8 @@ type WorkspaceAgentRuntime = {
     input: ResendEditedMessageInput
   ) => Promise<boolean>
   cancelRun: (sessionId: string) => Promise<void>
+  deleteSession: (request: DeleteSessionRequest) => Promise<SessionDeletionResult>
+  retrySessionCleanup: (request: DeleteSessionRequest) => Promise<void>
   steerFollowUp: (
     request: AcpSteerFollowUpRequest & {
       agentConfiguration?: SessionAgentConfiguration
@@ -179,6 +199,7 @@ const useOwnedWorkspaceAgentRuntime = (
   onSessionSizeLimit?: (sessionId: string) => void
 ): WorkspaceAgentRuntime => {
   const runtime = useAcpRuntime()
+  const sessionCleanups = useWorkspaceSessionCleanups((state) => state.cleanups)
   const [subagentTranscripts] = useState(createSubagentTranscriptOwner)
   const restoredPermissionProjectionKey = useSessionStore((state) =>
     JSON.stringify(
@@ -612,7 +633,9 @@ const useOwnedWorkspaceAgentRuntime = (
   )
 
   return {
+    clearActionError: runtime.clearActionError,
     actionError: runtime.actionError,
+    actionErrorCode: runtime.actionErrorCode,
     isConnecting: runtime.isConnecting,
     pendingPermissions: visiblePendingPermissions,
     permissionProfiles: runtime.state.permissionProfiles,
@@ -624,6 +647,7 @@ const useOwnedWorkspaceAgentRuntime = (
     saveAsSkillInFlightSessionIds,
     nativeContextCompactionSessionIds: runtime.state.nativeContextCompactionSessionIds ?? [],
     subagentTranscripts,
+    sessionCleanups,
     compactContext,
     ensureSessionReady,
     setMemoryEnabled,
@@ -631,6 +655,8 @@ const useOwnedWorkspaceAgentRuntime = (
     sendMessage,
     resendEditedMessage,
     cancelRun,
+    deleteSession: deleteWorkspaceSession,
+    retrySessionCleanup: retryWorkspaceSessionCleanup,
     steerFollowUp,
     resumeInterruptedSession,
     respondToPermission,
@@ -672,6 +698,7 @@ export {
   createWorkspaceRuntimeEventProcessor,
   drainWorkspaceRuntimeEventsForPersistence,
   getResumeFailureMessage,
+  NotebookContinuationBranchError,
   pendingWorkspacePermissions,
   processVisibleWorkspaceRuntimeEvents,
   setWorkspacePermissionProfile,

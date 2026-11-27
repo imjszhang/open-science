@@ -1,13 +1,15 @@
+import { compilePowerShellCommand } from './powershell-native-capture'
+import { releaseNotebookResources, type NotebookOwnedResource } from './owned-resources'
+import { NotebookExecutionAdmissionError } from './execution-admission'
 import { ExecutionDeadline } from './execution-deadline'
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { dirname } from 'node:path'
 import type { NotebookExecutionRecovery } from '../../shared/execution-recovery'
 import { nodeRuntimeEnvironment } from '../node-process-host'
-import { createManagedOutputRedactor, redactManagedOutput } from './managed-output-redaction'
-import { resolveManagedShellExecutionCapability } from './managed-shell-execution'
 import { augmentedPathEnv } from '../settings/shell-path'
-import { ShellCellSession } from './shell-cell-session'
-import { assertShellSearchScope } from './shell-search-scope'
+import { ShellCellSession, ShellCellTimeout } from './shell-cell-session'
+import { createWslExecutionMemoryPolicy } from './memory-policy-wsl'
+import type { IdleInterpreter } from './idle-reclamation'
 import type { NotebookShellProcessRequest, NotebookShellResult } from './shell-process-contract'
 import type { ShellProcessLaunchOwnership } from './shell-process-ownership.windows-posix'
 
@@ -23,6 +25,7 @@ import { NOTEBOOK_SHELL_DEFAULT_TIMEOUT_MS } from '../../shared/notebook'
 import {
   ProcessTreeUnavailableError,
   assertProcessTreeSupport,
+  capturePosixProcessTreeIdentity,
   createPosixProcessTreeOwnership,
   terminateProcessTree,
   trackOwnedPosixProcessTree,
@@ -56,6 +59,8 @@ import {
 } from './shell-runtime'
 import {
   resolveWindowsNotebookRuntime,
+  resolveWindowsNotebookNodeRuntime,
+  windowsNotebookNodeEnvironment,
   windowsNotebookRuntimeEnvironment
 } from './windows-notebook-runtime'
 
@@ -70,14 +75,19 @@ const SHELL_NETWORK_TRANSPORT_UNSUPPORTED_PREFIX = 'WSL2_NETWORK_TRANSPORT_UNSUP
 
 // Runtime-private port: platform invocation, encoding, env projection, and teardown stay in its adapter.
 type NotebookShellProcess = {
+  memoryPolicy?(
+    executionScope: string
+  ): import('./execution-admission').NotebookMemoryPolicyPort | undefined
+  resources?: () => NotebookOwnedResource[]
+  monitoredProcesses?: () => import('./process-monitor').MonitoredInterpreter[]
+  idleProcesses?: () => Array<IdleInterpreter & { laneKey?: string }>
   execute(request: NotebookShellProcessRequest): Promise<NotebookShellResult>
-  confirmManagedCleanup?(
-    scope: { projectId: string; sessionId: string; runId: string },
-    retry?: boolean
-  ): Promise<{
-    state: 'verified' | 'running' | 'cleanup-pending' | 'unknown'
-    reaped: boolean
-  }>
+  prepareEnvironment?(
+    request: Pick<
+      NotebookShellProcessRequest,
+      'handoffDir' | 'runtimeRoot' | 'runtimeBinding' | 'signal'
+    >
+  ): Promise<NodeJS.ProcessEnv>
   shutdown?(scope: {
     projectId?: string
     sessionId?: string
@@ -90,8 +100,6 @@ type NotebookShellProcess = {
 }
 
 type PreparedShellLaunch = {
-  onOutput?: import('./managed-shell-execution').ManagedShellExecutionPolicy['onOutput']
-  privateServiceValues?: readonly string[]
   platform: NodeJS.Platform
   invocation: ShellInvocation
   baseEnv: NodeJS.ProcessEnv
@@ -106,7 +114,8 @@ const buildShellEnv = (
   sourceEnv: NodeJS.ProcessEnv = process.env,
   runtimeRoot?: string,
   workloadCacheEnv?: NodeJS.ProcessEnv,
-  binding: ShellRuntimeBinding = defaultShellRuntimeBinding(platform)
+  binding: ShellRuntimeBinding = defaultShellRuntimeBinding(platform),
+  hostPlatform: NodeJS.Platform = platform
 ): NodeJS.ProcessEnv => {
   const env = buildShellProcessEnvironment(
     platform,
@@ -118,9 +127,10 @@ const buildShellEnv = (
   if (runtimeRoot) {
     Object.assign(env, workloadCacheEnv ?? notebookWorkloadCacheEnv(runtimeRoot))
   }
-  return binding.kind === 'powershell' && binding.version === '7.6'
+  if (hostPlatform !== 'win32' || binding.kind !== 'powershell') return env
+  return binding.version === '7.6'
     ? windowsNotebookRuntimeEnvironment(env, resolveWindowsNotebookRuntime())
-    : env
+    : windowsNotebookNodeEnvironment(env, resolveWindowsNotebookNodeRuntime())
 }
 
 const POWERSHELL_CLIXML_BLOCK = /#< CLIXML\r?\n<Objs\b[\s\S]*?<\/Objs>(?:\r?\n)?/gu
@@ -178,7 +188,10 @@ type ShellInvocation = {
 
 // PowerShell receives a UTF-16LE wrapper around a separately encoded UTF-8 script block, isolating
 // trailing syntax from UTF-8 setup and the $?/$LASTEXITCODE normalization.
-const encodePowerShellCommand = (command: string): string => {
+const powerShellCommandArgs = (
+  command: string,
+  binding: Extract<ShellRuntimeBinding, { kind: 'powershell' }>
+): string[] => {
   const encodedCommand = Buffer.from(command, 'utf8').toString('base64')
   const script = [
     'try {',
@@ -200,7 +213,7 @@ const encodePowerShellCommand = (command: string): string => {
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Stop'",
     '$openScienceCommandText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($openScienceCommandBase64))',
-    '$openScienceCommand = [ScriptBlock]::Create($openScienceCommandText)',
+    `$openScienceCommand = ${compilePowerShellCommand(command, '$openScienceCommandText', binding)}`,
     '& $openScienceCommand',
     '$openScienceSucceeded = $?',
     '$openScienceNativeExitCode = $LASTEXITCODE',
@@ -212,7 +225,18 @@ const encodePowerShellCommand = (command: string): string => {
     'exit 1'
   ].join('\n')
 
-  return Buffer.from(script, 'utf16le').toString('base64')
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  // Use UTF-8 for a large 5.1 launch so adding the capture adapter does not consume the
+  // Windows command-line budget of a previously valid cell. The argument contains only
+  // a fixed decoder and Base64 data, independent of user quoting or trailing syntax.
+  if (binding.version === '5.1' && command.includes('2>') && encoded.length >= 30_000) {
+    const utf8 = Buffer.from(script, 'utf8').toString('base64')
+    return [
+      '-Command',
+      `. ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${utf8}'))))`
+    ]
+  }
+  return ['-EncodedCommand', encoded]
 }
 
 // Resolve the command interpreter explicitly instead of using shell:true. Node's Windows default is
@@ -232,8 +256,7 @@ const resolveShellInvocation = (
           '-NoLogo',
           '-NoProfile',
           '-NonInteractive',
-          '-EncodedCommand',
-          encodePowerShellCommand(command)
+          ...powerShellCommandArgs(command, binding)
         ]
       }
     : {
@@ -284,6 +307,32 @@ class ShellPreparationError extends Error {
   }
 }
 
+const prepareWindowsShellRuntime = async (
+  platform: NodeJS.Platform,
+  binding: ShellRuntimeBinding,
+  processSandbox?: NotebookProcessSandbox,
+  signal?: AbortSignal
+): Promise<boolean | undefined> => {
+  if (platform !== 'win32' || binding.kind !== 'powershell') return undefined
+  try {
+    const runtime = await processSandbox?.resolveWindowsRuntime?.({
+      runtime: 'bash',
+      binding,
+      signal
+    })
+    return runtime === undefined ? undefined : runtime !== null
+  } catch (error) {
+    throw new ShellPreparationError({
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+      exitCode: null,
+      runtimeStatus: 'unavailable',
+      errorCode: 'shell-runtime-unavailable',
+      recovery: { execution: 'not-started', retryAfter: 'runtime-ready' }
+    })
+  }
+}
+
 const prepareShellLaunch = async (
   options: NotebookShellProcessRequest & {
     previewAvailable?: () => boolean
@@ -308,16 +357,6 @@ const prepareShellLaunchOptions = async (
   }
 ): Promise<PreparedShellLaunch> => {
   const hostPlatform = options.platform ?? process.platform
-  const managed = options.managedExecution
-    ? resolveManagedShellExecutionCapability(options.managedExecution, options)
-    : undefined
-  if (
-    managed &&
-    (!options.processSandbox ||
-      (options.runtimeBinding ?? defaultShellRuntimeBinding(hostPlatform)).kind !== 'native-posix')
-  ) {
-    throw new Error('Managed Shell execution requires the native process sandbox.')
-  }
   try {
     assertProcessTreeSupport(hostPlatform)
   } catch (error) {
@@ -331,26 +370,12 @@ const prepareShellLaunchOptions = async (
     })
   }
   const runtimeBinding = options.runtimeBinding ?? defaultShellRuntimeBinding(hostPlatform)
-  let windowsProtectionRequired: boolean | undefined
-  if (hostPlatform === 'win32' && runtimeBinding.kind === 'powershell') {
-    try {
-      const runtime = await options.processSandbox?.resolveWindowsRuntime?.({
-        runtime: 'bash',
-        binding: runtimeBinding,
-        signal: options.signal
-      })
-      if (runtime !== undefined) windowsProtectionRequired = runtime !== null
-    } catch (error) {
-      throw new ShellPreparationError({
-        stdout: '',
-        stderr: error instanceof Error ? error.message : String(error),
-        exitCode: null,
-        runtimeStatus: 'unavailable',
-        errorCode: 'shell-runtime-unavailable',
-        recovery: { execution: 'not-started', retryAfter: 'runtime-ready' }
-      })
-    }
-  }
+  const windowsProtectionRequired = await prepareWindowsShellRuntime(
+    hostPlatform,
+    runtimeBinding,
+    options.processSandbox,
+    options.signal
+  )
   if (
     runtimeBinding.kind === 'wsl2-bash' &&
     (!(options.previewAvailable ?? (() => wsl2BashPreviewStatus().available))() ||
@@ -366,101 +391,85 @@ const prepareShellLaunchOptions = async (
     })
   }
   const runtimePlatform = shellRuntimePlatform(runtimeBinding, hostPlatform)
-  if (managed) {
-    await assertShellSearchScope(
-      options.command,
-      options.cwd,
-      options.grantedRoots ?? [],
-      runtimePlatform,
-      options.signal,
-      runtimeBinding,
-      {
-        projectId: managed.projectId,
-        sessionId: managed.sessionId,
-        executionInvocationId: managed.executionInvocationId,
-        capability: options.managedExecution!
-      }
-    )
-  }
 
   let shellEnv: NodeJS.ProcessEnv
   let workloadCacheEnv: NodeJS.ProcessEnv
   let npmReadRoots: string[] = []
-  let localService: import('./process-sandbox').NotebookLocalService | undefined
   try {
-    if (managed) {
-      // No host environment, shared npm/cache storage, or implicit workspace grants enter this run.
-      shellEnv = { ...managed.environment, ...managed.privateEnvironment }
-      workloadCacheEnv = {}
-      if (managed.localService) {
-        if (hostPlatform !== 'darwin' || !options.runId) {
-          throw new Error('Managed local services require a native macOS Run owner.')
-        }
-        // Load the native service adapter only for this capability. Ordinary Notebook consumers
-        // (including recovery subprocesses) do not require this ESM-only runtime package.
-        const { validateLocalService } = await import('@aipoch/notebook-network-sandbox')
-        options.signal?.throwIfAborted()
-        const socketPath = await managed.localService.prepareSocket({
-          runId: options.runId,
-          signal: options.signal
-        })
-        options.signal?.throwIfAborted()
-        localService = validateLocalService(
-          { executionId: options.runId, socketPath },
+    workloadCacheEnv = prepareNotebookWorkloadCache(options.runtimeRoot)
+    shellEnv = options.environment
+      ? { ...options.environment }
+      : buildShellEnv(
+          options.handoffDir,
+          runtimePlatform,
+          process.env,
+          options.runtimeRoot,
+          workloadCacheEnv,
+          runtimeBinding,
           hostPlatform
         )
-        shellEnv.OPEN_SCIENCE_SERVICE_SOCKET = localService.socketPath
-        shellEnv.OPEN_SCIENCE_SERVICE_PORT = String(managed.localService.logicalPort)
-        if (managed.localService.proof) {
-          shellEnv.OPEN_SCIENCE_SERVICE_PROOF = managed.localService.proof.value
-          shellEnv.OPEN_SCIENCE_SERVICE_PROOF_PATH = managed.localService.proof.path
-        }
-      }
-    } else {
-      workloadCacheEnv = prepareNotebookWorkloadCache(options.runtimeRoot)
-      shellEnv = options.environment
-        ? { ...options.environment }
-        : buildShellEnv(
-            options.handoffDir,
-            runtimePlatform,
-            process.env,
-            options.runtimeRoot,
-            workloadCacheEnv,
-            runtimeBinding
-          )
-      // Resolve host npm before injecting the workload-writable global bin into PATH.
-      if (options.processSandbox && runtimeBinding.kind === 'native-posix') {
-        npmReadRoots = shellNpmReadRoots(shellEnv, runtimePlatform)
-      }
-      shellEnv = prepareShellNpmEnvironment(options.runtimeRoot, runtimePlatform, shellEnv)
-      if (options.inputRoot) shellEnv.OPEN_SCIENCE_INPUT_DIR = options.inputRoot
-      else delete shellEnv.OPEN_SCIENCE_INPUT_DIR
+    if (options.environment && hostPlatform === 'win32' && runtimeBinding.kind === 'powershell') {
+      shellEnv =
+        runtimeBinding.version === '7.6'
+          ? windowsNotebookRuntimeEnvironment(shellEnv, resolveWindowsNotebookRuntime())
+          : windowsNotebookNodeEnvironment(shellEnv, resolveWindowsNotebookNodeRuntime())
     }
+    // Resolve host npm before injecting the workload-writable global bin into PATH.
+    if (options.processSandbox && runtimeBinding.kind === 'native-posix') {
+      npmReadRoots = shellNpmReadRoots(shellEnv, runtimePlatform)
+    }
+    shellEnv = prepareShellNpmEnvironment(options.runtimeRoot, runtimePlatform, shellEnv)
+    if (hostPlatform === 'win32' && runtimeBinding.kind === 'powershell') {
+      shellEnv =
+        runtimeBinding.version === '7.6'
+          ? windowsNotebookRuntimeEnvironment(shellEnv, resolveWindowsNotebookRuntime())
+          : windowsNotebookNodeEnvironment(shellEnv, resolveWindowsNotebookNodeRuntime())
+    }
+    if (options.inputRoot) shellEnv.OPEN_SCIENCE_INPUT_DIR = options.inputRoot
+    else delete shellEnv.OPEN_SCIENCE_INPUT_DIR
   } catch (error) {
     throw new ShellPreparationError({
       stdout: '',
       stderr: error instanceof Error ? error.message : String(error),
-      exitCode: null,
-      ...(managed
-        ? {
-            runtimeStatus: 'unavailable' as const,
-            errorCode: 'shell-runtime-unavailable' as const,
-            recovery: { execution: 'not-started' as const, retryAfter: 'runtime-ready' as const },
-            ...(options.signal?.aborted ? { cancelled: true } : {})
-          }
-        : {})
+      exitCode: null
     })
   }
 
   const platform = hostPlatform
+  // Probe PATH-controlled executables only inside the workload sandbox. The ordinary backend
+  // Node is also the packaged client Node; Electron's executable is not an npm interpreter.
+  const fallbackNodeDirectory =
+    options.processSandbox &&
+    runtimeBinding.kind === 'native-posix' &&
+    !process.versions.electron &&
+    process.allowedNodeEnvironmentFlags.has('--use-env-proxy')
+      ? dirname(process.execPath)
+      : undefined
+  let launchCommand = options.launchCommand ?? options.command
+  if (fallbackNodeDirectory) {
+    const quotedDirectory = `'${fallbackNodeDirectory.replaceAll("'", "'\\''")}'`
+    launchCommand =
+      `if ! node -e 'process.exit(process.allowedNodeEnvironmentFlags.has("--use-env-proxy") ? 0 : 1)' >/dev/null 2>&1; then\n` +
+      `  export PATH=${quotedDirectory}:"$PATH"\n` +
+      `fi\n${launchCommand}`
+  }
   const invocation = resolveShellProcessInvocation(
-    options.launchCommand ?? options.command,
+    launchCommand,
     runtimeBinding,
     options.runtimeRoot,
     hostPlatform,
     Boolean(options.processSandbox)
   )
   const baseEnv = shellEnv
+  const bundledNodeRoot =
+    hostPlatform === 'win32' && runtimeBinding.kind === 'powershell'
+      ? dirname(
+          (runtimeBinding.version === '7.6'
+            ? resolveWindowsNotebookRuntime()
+            : resolveWindowsNotebookNodeRuntime()
+          ).node
+        )
+      : undefined
   let sandboxed: Awaited<ReturnType<NotebookProcessSandbox['wrap']>> | undefined
   try {
     sandboxed = options.processSandbox
@@ -469,20 +478,16 @@ const prepareShellLaunchOptions = async (
           executable: invocation.executable,
           args: invocation.args,
           env: baseEnv,
-          pathEnvironment: managed
-            ? {}
-            : {
-                OPEN_SCIENCE_HANDOFF_DIR: options.handoffDir,
-                ...workloadCacheEnv,
-                NPM_CONFIG_PREFIX: shellEnv.NPM_CONFIG_PREFIX,
-                NPM_CONFIG_CACHE: shellEnv.NPM_CONFIG_CACHE,
-                ...(options.inputRoot ? { OPEN_SCIENCE_INPUT_DIR: options.inputRoot } : {})
-              },
+          pathEnvironment: {
+            OPEN_SCIENCE_HANDOFF_DIR: options.handoffDir,
+            ...workloadCacheEnv,
+            NPM_CONFIG_PREFIX: shellEnv.NPM_CONFIG_PREFIX,
+            NPM_CONFIG_CACHE: shellEnv.NPM_CONFIG_CACHE,
+            ...(options.inputRoot ? { OPEN_SCIENCE_INPUT_DIR: options.inputRoot } : {})
+          },
           cwd: options.cwd,
           commandText: options.command,
           ...(options.executionReference ? { executionReference: options.executionReference } : {}),
-          ...(localService ? { localService } : {}),
-          ...(managed?.confinement ? { confinement: managed.confinement } : {}),
           sessionId: options.sessionId,
           projectId: options.projectId,
           runtime: 'bash',
@@ -493,57 +498,37 @@ const prepareShellLaunchOptions = async (
           ...(platform === 'win32' && runtimeBinding.kind === 'powershell'
             ? { superviseProcessTree: true }
             : {}),
-          filesystem: managed
-            ? {
-                readOnlyRoots: [
-                  dirname(invocation.executable),
-                  ...managed.filesystem.readOnlyRoots
-                ],
-                readWriteRoots: [
-                  ...managed.filesystem.readWriteRoots,
-                  ...(localService ? [dirname(localService.socketPath)] : [])
-                ],
-                deniedReadRoots: [
-                  ...managed.filesystem.deniedReadRoots,
-                  ...(options.protectedDirs ?? [])
-                ],
-                deniedWriteRoots: [
-                  ...managed.filesystem.deniedWriteRoots,
-                  ...(options.protectedDirs ?? [])
-                ]
-              }
-            : {
-                readOnlyRoots: [
-                  options.runtimeRoot,
-                  ...(runtimeBinding.kind === 'powershell' && runtimeBinding.version === '7.6'
-                    ? [dirname(resolveWindowsNotebookRuntime().node)]
-                    : []),
-                  ...(options.inputRoot ? [options.inputRoot] : []),
-                  ...(runtimeBinding.kind === 'wsl2-bash'
-                    ? []
-                    : [
-                        dirname(invocation.executable),
-                        ...(runtimePlatform === 'win32'
-                          ? []
-                          : [...environmentPathRoots(baseEnv, runtimePlatform), ...npmReadRoots])
-                      ])
-                ],
-                ...(runtimePlatform === 'win32'
-                  ? { optionalReadOnlyRoots: environmentPathRoots(baseEnv, runtimePlatform) }
-                  : {}),
-                readWriteRoots: [
-                  // A retained Shell cwd must not promote a read-only or ungranted directory.
-                  ...(options.notebookSessionRoot ? [options.notebookSessionRoot] : []),
-                  options.handoffDir,
-                  notebookWorkloadCacheRoot(options.runtimeRoot),
-                  shellEnv.NPM_CONFIG_PREFIX!
-                ],
-                deniedReadRoots: options.protectedDirs ?? [],
-                deniedWriteRoots: [
-                  ...(options.inputRoot ? [options.inputRoot] : []),
-                  ...(options.protectedDirs ?? [])
-                ]
-              },
+          filesystem: {
+            readOnlyRoots: [
+              options.runtimeRoot,
+              ...(fallbackNodeDirectory ? [fallbackNodeDirectory] : []),
+              ...(bundledNodeRoot ? [bundledNodeRoot] : []),
+              ...(options.inputRoot ? [options.inputRoot] : []),
+              ...(runtimeBinding.kind === 'wsl2-bash'
+                ? []
+                : [
+                    dirname(invocation.executable),
+                    ...(runtimePlatform === 'win32'
+                      ? []
+                      : [...environmentPathRoots(baseEnv, runtimePlatform), ...npmReadRoots])
+                  ])
+            ],
+            ...(runtimePlatform === 'win32'
+              ? { optionalReadOnlyRoots: environmentPathRoots(baseEnv, runtimePlatform) }
+              : {}),
+            readWriteRoots: [
+              // A retained Shell cwd must not promote a read-only or ungranted directory.
+              ...(options.notebookSessionRoot ? [options.notebookSessionRoot] : []),
+              options.handoffDir,
+              notebookWorkloadCacheRoot(options.runtimeRoot),
+              shellEnv.NPM_CONFIG_PREFIX!
+            ],
+            deniedReadRoots: options.protectedDirs ?? [],
+            deniedWriteRoots: [
+              ...(options.inputRoot ? [options.inputRoot] : []),
+              ...(options.protectedDirs ?? [])
+            ]
+          },
           ...(options.signal ? { signal: options.signal } : {})
         })
       : undefined
@@ -610,17 +595,6 @@ const prepareShellLaunchOptions = async (
     invocation,
     baseEnv,
     sandboxed,
-    ...(managed?.onOutput ? { onOutput: managed.onOutput } : {}),
-    ...(managed
-      ? {
-          privateServiceValues: [
-            ...(managed.secretValues ?? []),
-            ...(managed.localService?.proof
-              ? [managed.localService.proof.value, managed.localService.proof.path]
-              : [])
-          ]
-        }
-      : {}),
     deferExecution: options.deferExecution,
     endSandboxExecution: options.deferExecution ? undefined : sandboxed?.beginExecution?.()
   }
@@ -647,6 +621,7 @@ const runShellCommand = (
     previewAvailable?: () => boolean
     onProcess?: (child: ChildProcessWithoutNullStreams) => void
     onCleanupRetry?: (retry: () => Promise<boolean>) => void
+    configRoot?: string
   }
 ): Promise<NotebookShellResult> => {
   const run = async (): Promise<NotebookShellResult> => {
@@ -663,13 +638,28 @@ const runShellCommand = (
     const runtimeBinding = options.runtimeBinding ?? defaultShellRuntimeBinding(options.platform)
     const runtimePlatform = shellRuntimePlatform(runtimeBinding, options.platform)
     const timeoutMs = options.timeoutMs ?? NOTEBOOK_SHELL_DEFAULT_TIMEOUT_MS
+    const oneShotWsl =
+      runtimeBinding.kind === 'wsl2-bash' && !options.preparedLaunch?.deferExecution
     const prepared =
       options.preparedLaunch ??
-      (await prepareShellLaunch(options, options.platform, options.processSandbox))
-    const { platform, invocation, baseEnv, sandboxed, endSandboxExecution } = prepared
+      (await prepareShellLaunch(
+        oneShotWsl
+          ? {
+              ...options,
+              launchCommand:
+                'printf \'\\000open-science-wsl-ready\\000\'; IFS= read -r __os_once; eval "$__os_once"',
+              deferExecution: true
+            }
+          : options,
+        options.platform,
+        options.processSandbox
+      ))
+    const { platform, invocation, baseEnv, sandboxed } = prepared
+    let endSandboxExecution = prepared.endSandboxExecution
     const cleanupCompleted = (result: NotebookSandboxCleanupResult): boolean =>
       result.processesTerminated && result.networkClosed && result.temporaryResourcesRemoved
     let sandboxCleanupPromise: Promise<NotebookSandboxCleanupResult> | undefined
+    let cleanupEvidence: NotebookSandboxCleanupResult | undefined
     const cleanupSandbox = async (
       reason: NotebookSandboxCleanupReason,
       processOutcome: NotebookSandboxProcessOutcome
@@ -677,28 +667,20 @@ const runShellCommand = (
       if (!sandboxCleanupPromise) {
         sandboxCleanupPromise =
           sandboxed?.cleanup(reason, processOutcome) ??
-          (async () => {
-            let processesTerminated = processOutcome.processesTerminated
-            if (!processesTerminated) {
-              try {
-                processesTerminated = (await processOutcome.confirmTermination?.()) === true
-              } catch {
-                processesTerminated = false
-              }
-            }
-            return {
-              processesTerminated,
-              networkClosed: true,
-              temporaryResourcesRemoved: true
-            }
-          })()
+          Promise.resolve({
+            processesTerminated: processOutcome.processesTerminated,
+            networkClosed: true,
+            temporaryResourcesRemoved: true
+          })
       }
       try {
         const result = await sandboxCleanupPromise
+        cleanupEvidence = result
         if (!cleanupCompleted(result)) sandboxCleanupPromise = undefined
         return result
       } catch (error) {
         sandboxCleanupPromise = undefined
+        cleanupEvidence = undefined
         throw error
       }
     }
@@ -717,56 +699,28 @@ const runShellCommand = (
       ...result,
       stderr:
         result.stderr +
-        `${result.stderr && !result.stderr.endsWith('\n') ? '\n' : ''}${SHELL_CLEANUP_INCOMPLETE_MESSAGE}`,
+        `${result.stderr && !result.stderr.endsWith('\n') ? '\n' : ''}${SHELL_CLEANUP_INCOMPLETE_MESSAGE}` +
+        (execution === 'may-have-run' &&
+        cleanupEvidence?.processesTerminated &&
+        cleanupEvidence.networkClosed &&
+        !cleanupEvidence.temporaryResourcesRemoved
+          ? ' Managed processes stopped and the network closed. Temporary resources could not be removed.'
+          : ''),
       exitCode: null,
       errorCode: 'shell-cleanup-incomplete',
       recovery: { execution, retryAfter: 'cleanup-verified' }
     })
 
-    let spawnAdmission: { started(): void; notStarted(): void } | undefined
-    let launchOwnership: ShellProcessLaunchOwnership | undefined
-    const neverStartedCleanup = (reason: 'cancel' | 'spawn-failed'): (() => Promise<boolean>) => {
-      let launchReleased = false,
-        admissionReleased = false,
-        executionEnded = false
-      const attempt = (done: boolean, action: () => void): boolean => {
-        if (done) return true
-        try {
-          action()
-          return true
-        } catch {
-          return false
-        }
-      }
-      return async () => {
-        // Each original capability must be released, even if an earlier release throws. Retain
-        // failed stages for shutdown retry; never recreate a launch intent to clean one up.
-        launchReleased = attempt(launchReleased, () => launchOwnership?.abort())
-        admissionReleased = attempt(admissionReleased, () => spawnAdmission?.notStarted())
-        executionEnded = attempt(executionEnded, () => endSandboxExecution?.())
-        let sandboxClean = false
-        try {
-          sandboxClean = cleanupCompleted(
-            await cleanupSandboxWithRetry(
-              reason,
-              withNotebookSandboxProcessState({ processesTerminated: true }, 'never-started')
-            )
-          )
-        } catch {
-          /* The original sandbox cleanup remains available for retry. */
-        }
-        return launchReleased && admissionReleased && executionEnded && sandboxClean
-      }
-    }
-
     if (options.signal?.aborted) {
-      const retryCleanup = neverStartedCleanup('cancel')
-      options.onCleanupRetry?.(retryCleanup)
-      let complete = false
+      endSandboxExecution?.()
+      let cleanupResult: NotebookSandboxCleanupResult | undefined
       try {
-        complete = await retryCleanup()
+        cleanupResult = await cleanupSandboxWithRetry(
+          'cancel',
+          withNotebookSandboxProcessState({ processesTerminated: true }, 'never-started')
+        )
       } catch {
-        // Preserve the original cleanup capability for the execution owner's retry.
+        cleanupResult = undefined
       }
       const cancelled: NotebookShellResult = {
         stdout: '',
@@ -774,55 +728,89 @@ const runShellCommand = (
         exitCode: null,
         cancelled: true
       }
-      return complete ? cancelled : withIncompleteCleanup(cancelled, 'not-started')
+      return cleanupResult && cleanupCompleted(cleanupResult)
+        ? cancelled
+        : withIncompleteCleanup(cancelled, 'not-started')
     }
 
+    let spawnAdmission:
+      ReturnType<NonNullable<NonNullable<typeof sandboxed>['beginSpawn']>> | undefined
     let processTreeOwnership: ReturnType<typeof createPosixProcessTreeOwnership>
+    const launchOwnership = options.prepareProcessOwnership?.({
+      hosted: platform === 'win32' && Boolean(sandboxed?.confirmProcessTreeTermination)
+    })
+    const ownershipHost = launchOwnership?.host
+    // A fast macOS command can exit before native identity capture. Keep the detached leader alive
+    // until it is tracked, using a separate pipe so persistent interpreters retain their stdin.
+    const gateLaunch = platform === 'darwin' && process.platform === 'darwin'
     let child: ChildProcessWithoutNullStreams
     try {
+      await options.executionAdmission?.prepare('create')
+      options.signal?.throwIfAborted()
+      options.executionAdmission?.assertCurrent('create')
       spawnAdmission = sandboxed?.beginSpawn?.()
-      launchOwnership = options.prepareProcessOwnership?.({
-        hosted: platform === 'win32' && Boolean(sandboxed?.confirmProcessTreeTermination)
-      })
-      const ownershipHost = launchOwnership?.host
       processTreeOwnership = createPosixProcessTreeOwnership(sandboxed?.env ?? baseEnv, platform)
+      const executable = ownershipHost
+        ? process.execPath
+        : (sandboxed?.executable ?? invocation.executable)
+      const args = ownershipHost
+        ? [
+            '--disable-warning=UNDICI-EHPA',
+            ownershipHost.path,
+            ownershipHost.pendingPath,
+            ownershipHost.receiptId,
+            '--restore-electron-run-as-node',
+            JSON.stringify(processTreeOwnership.env?.ELECTRON_RUN_AS_NODE ?? null),
+            sandboxed?.executable ?? invocation.executable,
+            ...(sandboxed?.args ?? invocation.args)
+          ]
+        : (sandboxed?.args ?? invocation.args)
       child = spawn(
-        ownershipHost ? process.execPath : (sandboxed?.executable ?? invocation.executable),
-        ownershipHost
+        gateLaunch ? '/bin/sh' : executable,
+        gateLaunch
           ? [
-              ownershipHost.path,
-              ownershipHost.pendingPath,
-              ownershipHost.receiptId,
-              '--restore-electron-run-as-node',
-              JSON.stringify(processTreeOwnership.env?.ELECTRON_RUN_AS_NODE ?? null),
-              sandboxed?.executable ?? invocation.executable,
-              ...(sandboxed?.args ?? invocation.args)
+              '-c',
+              'IFS= read -r start <&3 && [ "$start" = start ] || exit 125; exec 3<&-; exec "$@"',
+              'open-science-shell-start',
+              executable,
+              ...args
             ]
-          : (sandboxed?.args ?? invocation.args),
+          : args,
         {
           cwd: options.cwd,
           env: ownershipHost
             ? { ...processTreeOwnership.env, ...nodeRuntimeEnvironment() }
             : processTreeOwnership.env,
           windowsHide: true,
+          stdio: gateLaunch ? ['pipe', 'pipe', 'pipe', 'pipe'] : 'pipe',
           // On POSIX this makes the shell the leader of a private process group/session. Keep its handle
           // and stdio referenced (no unref), preserving normal completion while enabling safe -PGID kills.
           detached: platform !== 'win32'
         }
       )
     } catch (error) {
-      const retryCleanup = neverStartedCleanup('spawn-failed')
-      options.onCleanupRetry?.(retryCleanup)
+      launchOwnership?.abort()
+      spawnAdmission?.notStarted()
+      endSandboxExecution?.()
       let complete = false
       try {
-        complete = await retryCleanup()
+        complete = cleanupCompleted(
+          await cleanupSandboxWithRetry(
+            'spawn-failed',
+            withNotebookSandboxProcessState({ processesTerminated: true }, 'never-started')
+          )
+        )
       } catch {
         // The stable cleanup failure below preserves the executor's never-reject contract.
       }
       const result: NotebookShellResult = {
         stdout: '',
         stderr: error instanceof Error ? error.message : String(error),
-        exitCode: null
+        exitCode: error instanceof NotebookExecutionAdmissionError ? 1 : null,
+        ...(options.signal?.aborted ? { cancelled: true } : {}),
+        ...(error instanceof NotebookExecutionAdmissionError
+          ? { kernelDispatched: false, executionStarted: false, recovery: error.recovery }
+          : {})
       }
       return complete ? result : withIncompleteCleanup(result, 'not-started')
     }
@@ -831,8 +819,13 @@ const runShellCommand = (
       trackOwnedPosixProcessTree(child, processTreeOwnership.token)
 
     return new Promise((resolve) => {
+      let guestPolicy: import('./execution-admission').NotebookMemoryPolicyPort | undefined
       let releaseProcessOwnership: (() => void) | undefined
       try {
+        if (gateLaunch && child.pid !== undefined && !capturePosixProcessTreeIdentity(child)) {
+          child.stdio[3]?.destroy()
+          throw new Error('Shell launch ownership could not be confirmed.')
+        }
         releaseProcessOwnership = launchOwnership
           ? launchOwnership.claim(child, platform)
           : options.claimProcess?.(child, platform)
@@ -852,39 +845,15 @@ const runShellCommand = (
           // spawn can emit its error asynchronously after the missing PID made claim fail.
           child.once('error', () => undefined)
           let reaped = false
-          let treeReaped = false
-          let launchReleased = false
           // A failed spawn has no process to signal; a no-PID handle must never reach POSIX kill.
           const childNeverStarted = child.pid === undefined
-          options.onCleanupRetry?.(async () => {
-            if (!treeReaped)
-              treeReaped = childNeverStarted || (await terminateProcessTree(child)).reaped
-            if (!treeReaped) return false
-            if (!launchReleased) {
-              launchOwnership?.abort()
-              launchReleased = true
-            }
-            return cleanupCompleted(
-              await cleanupSandboxWithRetry(
-                'spawn-failed',
-                withNotebookSandboxProcessState(
-                  { processesTerminated: true },
-                  childNeverStarted ? 'never-started' : 'started-and-reaped'
-                )
-              )
-            )
-          })
           const termination = childNeverStarted
             ? Promise.resolve({ reaped: true })
             : terminateProcessTree(child)
           void termination
             .then((result) => {
               reaped = result.reaped
-              treeReaped = reaped
-              if (reaped) {
-                launchOwnership?.abort()
-                launchReleased = true
-              }
+              if (reaped) launchOwnership?.abort()
             })
             .catch(() => {
               // Retain the ownership receipt when cleanup cannot prove that the child tree is gone.
@@ -909,7 +878,6 @@ const runShellCommand = (
               } catch {
                 reaped = false
               }
-              reaped = reaped && launchReleased
               const result: NotebookShellResult = {
                 stdout: '',
                 stderr: error instanceof Error ? error.message : String(error),
@@ -922,6 +890,10 @@ const runShellCommand = (
           return
         }
       }
+      const rawReady = Promise.withResolvers<void>()
+      let rawReadyBuffer = ''
+      let rawReadyPending = oneShotWsl
+      let rawWaitingForNetwork = false
       let stdout = ''
       let stderr = ''
       let stdoutBytes = 0
@@ -934,32 +906,14 @@ const runShellCommand = (
       let exited = false
       let failed = false
 
-      const stdoutRedactor = createManagedOutputRedactor(prepared.privateServiceValues)
-      const stderrRedactor = createManagedOutputRedactor(prepared.privateServiceValues)
-      const observe = (stream: 'stdout' | 'stderr', text: string): void => {
-        if (!text) return
-        try {
-          if (options.runId) prepared.onOutput?.({ runId: options.runId, stream, text })
-        } catch {
-          // An observer never owns execution or cleanup.
-        }
-      }
       const finish = async (
         result: NotebookShellResult,
         cleanupReason: NotebookSandboxCleanupReason,
         processOutcome: NotebookSandboxProcessOutcome
       ): Promise<void> => {
         if (settled) return
-        const stdoutTail = stdoutRedactor.finish()
-        const stderrTail = stderrRedactor.finish()
-        observe('stdout', stdoutTail)
-        observe('stderr', stderrTail)
-        result = {
-          ...result,
-          stdout: result.stdout + stdoutTail,
-          stderr: result.stderr + stderrTail
-        }
         settled = true
+        guestPolicy?.dispose?.()
         unsubscribeNetworkWait?.()
         timeoutTimer.cancel()
         options.signal?.removeEventListener('abort', abort)
@@ -1035,17 +989,12 @@ const runShellCommand = (
         } catch {
           complete = false
         }
-        const redactServiceValues = (text: string): string => {
-          return redactManagedOutput(text, prepared.privateServiceValues)
-        }
         const normalizedResult = {
           ...result,
-          stdout: redactServiceValues(result.stdout),
-          stderr: redactServiceValues(
-            sandboxed?.networkApprovalRetryRequired?.()
-              ? `${stderr}\n${NOTEBOOK_NETWORK_APPROVAL_RETRY_MESSAGE}`
-              : stderr
-          )
+          ...(cleanupReason === 'timeout' ? { timedOut: true as const } : {}),
+          stderr: sandboxed?.networkApprovalRetryRequired?.()
+            ? `${stderr}\n${NOTEBOOK_NETWORK_APPROVAL_RETRY_MESSAGE}`
+            : stderr
         }
         const completed = complete
           ? normalizedResult
@@ -1091,18 +1040,20 @@ const runShellCommand = (
 
       const abort = (): void => {
         if (settled || timedOut || cancelled || exited || failed) return
-        cancelled = true
+        const reason = options.signal?.reason
+        timedOut = reason instanceof ShellCellTimeout
+        cancelled = !timedOut
         timeoutTimer.cancel()
         terminateAndFinish(
           {
             stdout,
             stderr:
               stderr +
-              `${stderr && !stderr.endsWith('\n') ? '\n' : ''}Shell command was cancelled.`,
+              `${stderr && !stderr.endsWith('\n') ? '\n' : ''}${timedOut ? reason.message : 'Shell command was cancelled.'}`,
             exitCode: null,
-            cancelled: true
+            ...(cancelled ? { cancelled: true } : {})
           },
-          'cancel'
+          timedOut ? 'timeout' : 'cancel'
         )
       }
 
@@ -1144,9 +1095,20 @@ const runShellCommand = (
         return current + limited.text
       }
       child.stdout!.on('data', (chunk: string) => {
+        if (rawReadyPending) {
+          rawReadyBuffer += chunk
+          const marker = '\0open-science-wsl-ready\0'
+          const index = rawReadyBuffer.indexOf(marker)
+          if (index < 0) {
+            if (rawReadyBuffer.length > 4096) abort()
+            return
+          }
+          chunk = rawReadyBuffer.slice(index + marker.length)
+          rawReadyBuffer = ''
+          rawReadyPending = false
+          rawReady.resolve()
+        }
         if (options.onProcess) return
-        chunk = stdoutRedactor.push(chunk)
-        observe('stdout', chunk)
         stdout = appendOutput(
           stdout,
           chunk,
@@ -1158,8 +1120,6 @@ const runShellCommand = (
       })
       child.stderr!.on('data', (chunk: string) => {
         if (options.onProcess) return
-        chunk = stderrRedactor.push(chunk)
-        observe('stderr', chunk)
         stderr = appendOutput(
           stderr,
           chunk,
@@ -1169,8 +1129,8 @@ const runShellCommand = (
           }
         )
       })
-      child.once('error', (error) => {
-        if (timedOut || cancelled || exited || failed) return
+      const processError = (error: Error): void => {
+        if (settled || timedOut || cancelled || exited || failed) return
         failed = true
         timeoutTimer.cancel()
         void terminateShellOnTimeout(child, platform, options.terminateTree).then(({ reaped }) => {
@@ -1192,10 +1152,15 @@ const runShellCommand = (
             )
           )
         })
-      })
+      }
+      child.once('error', processError)
+      if (oneShotWsl) child.stdin.once('error', processError)
+      const launchGate = gateLaunch ? child.stdio[3] : undefined
+      launchGate?.once('error', processError)
       child.once('exit', (code) => {
         if (timedOut || cancelled || exited || failed) return
         exited = true
+        if (rawReadyPending && rawReadyBuffer) stdout += rawReadyBuffer
         timeoutTimer.cancel()
         if (sandboxed?.confirmProcessTreeTermination) {
           // The helper has already stopped its Job Object. Its proof, not an absent/reused PID or
@@ -1224,6 +1189,73 @@ const runShellCommand = (
           )
         })
       })
+      if (oneShotWsl) {
+        void (async () => {
+          const readyTimer = setTimeout(() => {
+            abort()
+            rawReady.resolve()
+          }, 5_000)
+          try {
+            await rawReady.promise
+          } finally {
+            clearTimeout(readyTimer)
+          }
+          if (settled || exited || failed || cancelled) return
+          const probe = sandboxed?.memoryProbe
+          if (!probe || !options.executionAdmission?.withExecutionDomain)
+            throw new NotebookExecutionAdmissionError(
+              'NOTEBOOK_MEMORY_UNAVAILABLE',
+              'The original WSL execution has no trusted memory admission.'
+            )
+          guestPolicy = await createWslExecutionMemoryPolicy(probe, options.configRoot)
+          const admission = options.executionAdmission.withExecutionDomain(
+            guestPolicy,
+            probe.executionScope
+          )
+          await admission.prepare('dispatch')
+          options.signal?.throwIfAborted()
+          admission.assertCurrent('dispatch')
+          const encoded = Buffer.from(options.command, 'utf8').toString('base64')
+          endSandboxExecution = sandboxed?.beginExecution?.({
+            commandText: options.command,
+            executionReference: options.executionReference,
+            signal: options.signal,
+            onNetworkWaitChange: (waiting) => {
+              rawWaitingForNetwork = waiting
+              timeoutTimer.setPaused(waiting)
+            }
+          })
+          admission.assertCurrent('dispatch')
+          child.stdin.end(`eval "$(printf %s '${encoded}' | base64 -d)"\n`)
+          timeoutTimer.setPaused(rawWaitingForNetwork)
+        })().catch((error: unknown) => {
+          if (settled || exited || failed) return
+          failed = true
+          void terminateShellOnTimeout(child, platform, options.terminateTree).then(({ reaped }) =>
+            finish(
+              {
+                stdout,
+                stderr: error instanceof Error ? error.message : String(error),
+                exitCode: 1,
+                kernelDispatched: false,
+                executionStarted: false,
+                ...(error instanceof NotebookExecutionAdmissionError
+                  ? { recovery: error.recovery }
+                  : {})
+              },
+              'cancel',
+              withNotebookSandboxProcessState(
+                { processesTerminated: reaped },
+                reaped ? 'started-and-reaped' : 'termination-unknown'
+              )
+            )
+          )
+        })
+      }
+      if (gateLaunch && !cancelled) {
+        if (launchGate && 'end' in launchGate) launchGate.end('start\n')
+        else processError(new Error('Shell launch ownership pipe is unavailable.'))
+      }
       if (options.onProcess) {
         timeoutTimer.cancel()
         options.onProcess(child)
@@ -1231,72 +1263,101 @@ const runShellCommand = (
     })
   }
 
-  return run().catch((error: unknown) => {
-    let result: NotebookShellResult
-    if (error instanceof ShellPreparationError) {
-      if (error.retryCleanup) options.onCleanupRetry?.(error.retryCleanup)
-      result = error.result
-    } else {
-      result = {
-        stdout: '',
-        stderr: error instanceof Error ? error.message : String(error),
-        exitCode: null
-      }
-    }
-    // Preparation can fail before PreparedShellLaunch exists. Never let its error projection
-    // bypass the same redaction boundary used by live and completed process output.
-    if (options.managedExecution) {
-      let secrets: readonly string[] = []
-      try {
-        const policy = resolveManagedShellExecutionCapability(
-          options.managedExecution,
-          options,
-          true
-        )
-        secrets = [
-          ...(policy.secretValues ?? []),
-          ...(policy.localService?.proof
-            ? [policy.localService.proof.value, policy.localService.proof.path]
-            : [])
-        ]
-      } catch {
-        // An invalid capability carries no accessible private bindings.
-      }
-      result = {
-        ...result,
-        stdout: redactManagedOutput(result.stdout, secrets),
-        stderr: redactManagedOutput(result.stderr, secrets)
-      }
-    }
-    return result
-  })
+  return run().catch((error: unknown) =>
+    error instanceof ShellPreparationError
+      ? error.result
+      : {
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+          exitCode: null
+        }
+  )
 }
-
-type BoundedShellExecution = {
-  identity: Pick<NotebookShellProcessRequest, 'projectId' | 'sessionId' | 'laneKey' | 'runId'>
-  controller: AbortController
-  completion: Promise<NotebookShellResult>
-  result?: NotebookShellResult
-  cleanupVerified?: boolean
-  retryCleanup?: () => Promise<boolean>
-  shutdown?: Promise<{ reaped: boolean }>
-}
-
-const shellCleanupVerified = (result: NotebookShellResult): boolean =>
-  result.ownedTreeReaped !== false && result.errorCode !== 'shell-cleanup-incomplete'
 
 // Each lane owns a live interpreter; runShellCommand remains the one-shot spawn/cleanup owner.
 class NotebookShellProcessAdapter implements NotebookShellProcess {
   private readonly sessions = new Map<string, ShellCellSession>()
-  private readonly unconfirmedPersistentSessions = new Set<string>()
-  // Lifecycle handles only. runShellCommand and the existing receipt registry own every process.
-  private readonly boundedExecutions = new Set<BoundedShellExecution>()
-  // Cleanup outcomes/closures from the original owner, never a second PID registry.
-  private readonly managedExecutions = new Map<string, BoundedShellExecution>()
-  private readonly managedCleanupProofs = new Map<
-    string,
-    { projectId: string; sessionId: string }
-  >()
+  memoryPolicy(
+    executionScope: string
+  ): import('./execution-admission').NotebookMemoryPolicyPort | undefined {
+    for (const session of this.sessions.values()) {
+      const policy = session.executionMemoryPolicy(executionScope)
+      if (policy) return policy
+    }
+    return undefined
+  }
+  resources(): NotebookOwnedResource[] {
+    return Array.from(this.sessions, ([key, session]) => ({
+      identity: session,
+      group: 'shell',
+      kind: session.identity.runtimeBinding?.kind,
+      phase: session.resourcePhase,
+      startedAt: session.startedAt,
+      projectId: session.identity.projectId,
+      sessionId: session.identity.sessionId,
+      laneKey: session.identity.laneKey,
+      sampleMemory: session.sampleMemory,
+      ...(session.identity.runtimeBinding?.kind === 'wsl2-bash'
+        ? {}
+        : { executionDomain: 'host' as const }),
+      release: async () => {
+        const result = await session.shutdown()
+        if (result.reaped && this.sessions.get(key) === session) this.sessions.delete(key)
+        return result
+      }
+    }))
+  }
+
+  monitoredProcesses(): import('./process-monitor').MonitoredInterpreter[] {
+    return [...this.sessions].flatMap(([key, session]) => {
+      const observed = session.monitoredProcess
+      if (!observed) return []
+      return [
+        {
+          processKey: 'shell',
+          projectId: session.identity.projectId,
+          sessionId: session.identity.sessionId,
+          lane: session.identity.laneKey ?? 'root',
+          kind: 'shell' as const,
+          environment: session.identity.runtimeBinding?.kind,
+          startedAt: session.startedAt,
+          ...observed,
+          terminate: async () => {
+            if (
+              this.sessions.get(key) !== session ||
+              session.monitoredProcess?.identity !== observed.identity
+            )
+              throw new Error('Shell process changed. Refresh the list.')
+            const result = await session.shutdown()
+            if (!result.reaped) throw new Error(SHELL_CLEANUP_INCOMPLETE_MESSAGE)
+            if (this.sessions.get(key) === session) this.sessions.delete(key)
+          }
+        }
+      ]
+    })
+  }
+  idleProcesses(): Array<IdleInterpreter & { laneKey?: string }> {
+    return [...this.sessions]
+      .filter(([, session]) => session.isLive)
+      .map(([key, session]) => ({
+        identity: session,
+        projectId: session.identity.projectId,
+        sessionId: session.identity.sessionId,
+        laneKey: session.identity.laneKey,
+        group: 'shell',
+        ...(session.identity.runtimeBinding?.kind === 'wsl2-bash'
+          ? {}
+          : { executionDomain: 'host' as const }),
+        lastUsedAt: session.lastUsedAt,
+        release: async (stillIdle) => {
+          if (!stillIdle() || this.sessions.get(key) !== session) return false
+          const result = await session.shutdown()
+          if (!result.reaped) throw new Error(SHELL_CLEANUP_INCOMPLETE_MESSAGE)
+          if (this.sessions.get(key) === session) this.sessions.delete(key)
+          return true
+        }
+      }))
+  }
   constructor(
     private readonly platform: NodeJS.Platform = process.platform,
     private readonly processSandbox?: NotebookProcessSandbox,
@@ -1318,8 +1379,32 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
         hosted?: boolean
       }): ShellProcessLaunchOwnership
     },
-    private readonly executionMode: 'persistent' | 'bounded' = 'persistent'
+    private readonly configRoot?: string
   ) {}
+
+  async prepareEnvironment(
+    request: Pick<
+      NotebookShellProcessRequest,
+      'handoffDir' | 'runtimeRoot' | 'runtimeBinding' | 'signal'
+    >
+  ): Promise<NodeJS.ProcessEnv> {
+    const binding = request.runtimeBinding ?? defaultShellRuntimeBinding(this.platform)
+    request.signal?.throwIfAborted()
+    try {
+      await prepareWindowsShellRuntime(this.platform, binding, this.processSandbox, request.signal)
+    } finally {
+      request.signal?.throwIfAborted()
+    }
+    return buildShellEnv(
+      request.handoffDir,
+      shellRuntimePlatform(binding, this.platform),
+      process.env,
+      request.runtimeRoot,
+      prepareNotebookWorkloadCache(request.runtimeRoot),
+      binding,
+      this.platform
+    )
+  }
 
   async prepare(request: NotebookShellProcessRequest): Promise<{
     execute(signal?: AbortSignal): Promise<NotebookShellResult>
@@ -1347,46 +1432,6 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
     request = {
       ...request,
       runtimeBinding: request.runtimeBinding ?? defaultShellRuntimeBinding(this.platform)
-    }
-    // Only a main-issued invocation capability selects bounded execution in a normal adapter.
-    // The constructor mode remains a compatibility seam for existing bounded-only consumers.
-    if (request.managedExecution) {
-      const policy = resolveManagedShellExecutionCapability(request.managedExecution, request, true)
-      request = {
-        ...request,
-        cwd: policy.cwd,
-        environment: { ...policy.environment },
-        ...(policy.signal
-          ? {
-              signal: request.signal
-                ? AbortSignal.any([request.signal, policy.signal])
-                : policy.signal
-            }
-          : {})
-      }
-    }
-    const bounded = Boolean(request.managedExecution) || this.executionMode === 'bounded'
-    const persistentCleanupPending =
-      bounded &&
-      [...this.unconfirmedPersistentSessions].some((key) => {
-        const identity = this.sessions.get(key)?.identity
-        return (
-          identity?.projectId === request.projectId &&
-          identity.sessionId === request.sessionId &&
-          identity.laneKey === request.laneKey
-        )
-      })
-    if (this.hasUnconfirmedBoundedExecution(request) || persistentCleanupPending)
-      return Promise.resolve({
-        stdout: '',
-        stderr: SHELL_CLEANUP_INCOMPLETE_MESSAGE,
-        exitCode: null,
-        errorCode: 'shell-cleanup-incomplete',
-        ownedTreeReaped: false,
-        recovery: { execution: 'not-started', retryAfter: 'cleanup-verified' }
-      })
-    if (bounded) {
-      return this.executeBounded(request)
     }
     const key = JSON.stringify([
       request.projectId,
@@ -1422,11 +1467,13 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
           }
           let retryCleanup: (() => Promise<boolean>) | undefined
           return {
+            memoryProbe: preparedLaunch.sandboxed?.memoryProbe,
             completion: runShellCommand({
               ...cell,
               signal,
               platform: this.platform,
               preparedLaunch,
+              configRoot: this.configRoot,
               onProcess,
               onCleanupRetry: (retry) => {
                 retryCleanup = retry
@@ -1446,6 +1493,8 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
                 return preparedLaunch.sandboxed?.networkApprovalRetryRequired?.()
               }
             },
+            annotateStderr: (stderr, stdout) =>
+              preparedLaunch.sandboxed?.annotateStderr(stderr, stdout) ?? stderr,
             retryCleanup: async () => (await retryCleanup?.()) ?? false
           }
         },
@@ -1459,176 +1508,25 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
           })
           if (mutation) throw new Error(`MANAGED_RUNTIME_MUTATION_BLOCKED: ${mutation.message}`)
         },
-        Boolean(this.processSandbox)
+        Boolean(this.processSandbox),
+        this.configRoot
       )
       this.sessions.set(key, session)
     }
-    const result = await session.execute(request)
-    if (shellCleanupVerified(result)) this.unconfirmedPersistentSessions.delete(key)
-    else this.unconfirmedPersistentSessions.add(key)
-    return result
+    return session.execute(request)
   }
 
   async shutdown(
     scope: { projectId?: string; sessionId?: string; laneKey?: string } = {}
   ): Promise<{ reaped: boolean }> {
-    const drainBounded = async (): Promise<{ reaped: boolean }> => {
-      const selected = [...this.boundedExecutions].filter(
-        ({ identity }) =>
-          (scope.projectId === undefined || identity.projectId === scope.projectId) &&
-          (scope.sessionId === undefined || identity.sessionId === scope.sessionId) &&
-          (scope.laneKey === undefined || identity.laneKey === scope.laneKey)
-      )
-      for (const execution of selected) execution.controller.abort()
-      const results = await Promise.all(
-        selected.map((execution) => {
-          if (!execution.shutdown) {
-            execution.shutdown = (async (): Promise<{ reaped: boolean }> => {
-              let reaped = false
-              try {
-                const result = await execution.completion
-                reaped = shellCleanupVerified(result) || (await execution.retryCleanup?.()) === true
-              } catch {
-                // A failed cleanup never discards the original owner or its retry capability.
-              }
-              if (reaped) {
-                execution.cleanupVerified = true
-                this.boundedExecutions.delete(execution)
-                this.rememberManagedCleanup(execution)
-              }
-              return { reaped }
-            })().finally(() => {
-              execution.shutdown = undefined
-            })
-          }
-          return execution.shutdown
-        })
-      )
-      return { reaped: results.every((result) => result.reaped) }
-    }
-    // One adapter can own both ordinary persistent interpreters and managed bounded executions.
-    const bounded = drainBounded()
-    const selected = [...this.sessions].filter(
-      ([, session]) =>
-        (scope.projectId === undefined || session.identity.projectId === scope.projectId) &&
-        (scope.sessionId === undefined || session.identity.sessionId === scope.sessionId) &&
-        (scope.laneKey === undefined || session.identity.laneKey === scope.laneKey)
+    const selected = this.resources().filter(
+      (resource) =>
+        (scope.projectId === undefined || resource.projectId === scope.projectId) &&
+        (scope.sessionId === undefined || resource.sessionId === scope.sessionId) &&
+        (scope.laneKey === undefined || resource.laneKey === scope.laneKey)
     )
-    const results = await Promise.all(
-      selected.map(async ([key, session]) => {
-        const result = await session.shutdown()
-        if (result.reaped && this.sessions.get(key) === session) {
-          this.sessions.delete(key)
-          this.unconfirmedPersistentSessions.delete(key)
-        } else if (!result.reaped) {
-          this.unconfirmedPersistentSessions.add(key)
-        }
-        return result
-      })
-    )
-    return { reaped: (await bounded).reaped && results.every((result) => result.reaped) }
-  }
-
-  private hasUnconfirmedBoundedExecution(request: NotebookShellProcessRequest): boolean {
-    return [...this.boundedExecutions].some(
-      ({ identity, result }) =>
-        result !== undefined &&
-        !shellCleanupVerified(result) &&
-        identity.projectId === request.projectId &&
-        identity.sessionId === request.sessionId &&
-        identity.laneKey === request.laneKey
-    )
-  }
-
-  async confirmManagedCleanup(
-    scope: { projectId: string; sessionId: string; runId: string },
-    retry = false
-  ): Promise<{ state: 'verified' | 'running' | 'cleanup-pending' | 'unknown'; reaped: boolean }> {
-    const proof = this.managedCleanupProofs.get(scope.runId)
-    if (proof?.projectId === scope.projectId && proof.sessionId === scope.sessionId) {
-      return { state: 'verified', reaped: true }
-    }
-    const execution = this.managedExecutions.get(scope.runId)
-    if (
-      !execution ||
-      execution.identity.projectId !== scope.projectId ||
-      execution.identity.sessionId !== scope.sessionId
-    )
-      return { state: 'unknown', reaped: false }
-    if (!execution.result) return { state: 'running', reaped: false }
-    if (execution.cleanupVerified || shellCleanupVerified(execution.result))
-      return { state: 'verified', reaped: true }
-    if (!retry) return { state: 'cleanup-pending', reaped: false }
-    if (!execution.shutdown) {
-      execution.shutdown = (async () => {
-        const reaped = (await execution.retryCleanup?.().catch(() => false)) === true
-        if (reaped) {
-          this.boundedExecutions.delete(execution)
-          // Preserve historical failure output; only the retained owner's cleanup fact advances.
-          execution.cleanupVerified = true
-          this.rememberManagedCleanup(execution)
-        }
-        return { reaped }
-      })().finally(() => {
-        execution.shutdown = undefined
-      })
-    }
-    const { reaped } = await execution.shutdown
-    return { state: reaped ? 'verified' : 'cleanup-pending', reaped }
-  }
-
-  private rememberManagedCleanup(execution: BoundedShellExecution): void {
-    const { runId, projectId, sessionId } = execution.identity
-    if (runId && this.managedExecutions.get(runId) === execution) {
-      this.managedCleanupProofs.set(runId, { projectId, sessionId })
-      // Keep original cleanup closures only while unconfirmed; a positive fact needs no process,
-      // completion promise or captured output retained in memory.
-      this.managedExecutions.delete(runId)
-    }
-  }
-
-  private executeBounded(request: NotebookShellProcessRequest): Promise<NotebookShellResult> {
-    const controller = new AbortController()
-    const abort = (): void => controller.abort(request.signal?.reason)
-    request.signal?.addEventListener('abort', abort, { once: true })
-    if (request.signal?.aborted) abort()
-    // Register before preparation starts, so shutdown also covers an in-flight sandbox wrap.
-    const completion: Promise<NotebookShellResult> = Promise.resolve()
-      .then(() =>
-        runShellCommand({
-          ...request,
-          signal: controller.signal,
-          platform: this.platform,
-          processSandbox: this.processSandbox,
-          ...this.ownershipClaim(request),
-          onCleanupRetry: (retry) => {
-            execution.retryCleanup = retry
-          }
-        })
-      )
-      .then((result) => {
-        execution.result = result
-        if (shellCleanupVerified(result)) {
-          this.boundedExecutions.delete(execution)
-          this.rememberManagedCleanup(execution)
-        }
-        return result
-      })
-      .finally(() => request.signal?.removeEventListener('abort', abort))
-    const execution: BoundedShellExecution = {
-      identity: {
-        projectId: request.projectId,
-        sessionId: request.sessionId,
-        laneKey: request.laneKey,
-        runId: request.runId
-      },
-      controller,
-      completion
-    }
-    this.boundedExecutions.add(execution)
-    if (request.managedExecution && request.runId)
-      this.managedExecutions.set(request.runId, execution)
-    return completion
+    const results = await releaseNotebookResources(selected)
+    return { reaped: results.every(({ result }) => result.reaped) }
   }
 
   private ownershipClaim(request: NotebookShellProcessRequest): {
@@ -1662,6 +1560,7 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
 
 export {
   NotebookShellProcessAdapter,
+  ShellPreparationError,
   buildShellEnv,
   normalizePowerShellStderr,
   resolveShellInvocation,

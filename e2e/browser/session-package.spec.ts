@@ -208,6 +208,7 @@ test('sensitive export review reserves room for the warning and acknowledgement'
     // Wait for ResizeObserver to publish the expanded height before checking scroll anchors.
     expect((await dialog.boundingBox())!.height).toBeGreaterThan(bounds!.height)
   }).toPass()
+  await expectLayoutSettled(dialog)
   await expectSingleBodyScroll(dialog, exportAnyway)
   await acknowledgement.check()
   await expect(exportAnyway).toBeEnabled()
@@ -243,7 +244,7 @@ for (const flow of [
               height,
               top: y,
               opacity: parseFloat(
-                getComputedStyle(element.querySelector('[data-package-content]')!).opacity
+                getComputedStyle(element.querySelector('[data-workflow-content]')!).opacity
               )
             })
             if (element.getAnimations().some((animation) => animation.playState === 'running'))
@@ -275,7 +276,7 @@ for (const flow of [
     await expect(async () =>
       expect(
         await dialog
-          .locator('[data-package-content]')
+          .locator('[data-workflow-content]')
           .evaluate((body) => getComputedStyle(body).opacity)
       ).toBe('1')
     ).toPass()
@@ -442,7 +443,7 @@ for (const scenario of [
   { query: 'import=project&many-projects&transfers&queue-full', primary: 'Continue' },
   { query: 'import=progress&transfers&queue-full', primary: 'Run in background' },
   { query: 'import=cleanup&transfers', primary: 'Run in background' },
-  { query: 'evidence', primary: 'Try again' }
+  { query: 'evidence', primary: 'Export anyway' }
 ]) {
   test(`package dialog shares one scroll region with status content: ${scenario.query}`, async ({
     page

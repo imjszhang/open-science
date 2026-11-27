@@ -10,7 +10,6 @@ import {
   type ResolvedActionMenuEntry
 } from '@/components/action-menu/action-menu-model'
 import type { ChatSession } from '@/stores/session-store'
-import { useNavigationStore } from '@/stores/navigation-store'
 import { useUpdateStore } from '@/stores/update-store'
 import { useComputeStore } from '@/stores/compute-store'
 import { useSettingsStore } from '@/stores/settings-store'
@@ -160,7 +159,8 @@ const createMessage = (): ChatSession['messages'][number] => ({
 const renderSidebar = async (
   sessions: ChatSession[],
   mobileMode = false,
-  credentialPendingSessionIds?: ReadonlySet<string>
+  credentialPendingSessionIds?: ReadonlySet<string>,
+  activeFilmSessionIds?: ReadonlySet<string>
 ): Promise<string> => {
   const { WorkspaceSidebar } = await import('./WorkspaceSidebar')
 
@@ -169,6 +169,7 @@ const renderSidebar = async (
       projectName="Example project"
       sessions={sessions}
       credentialPendingSessionIds={credentialPendingSessionIds}
+      activeFilmSessionIds={activeFilmSessionIds}
       activeSessionId={sessions[0]?.id}
       canCreateConversation
       canMutateConversations
@@ -202,10 +203,9 @@ type SidebarProject = { id: string; name: string; description: string }
 const mountProjectSidebar = async (
   otherProjects: readonly SidebarProject[],
   onOpenProject: (projectId: string) => void = vi.fn(),
-  onOpenSessionCallback: (sessionId: string) => void = vi.fn()
+  onOpenSession: (sessionId: string) => void = vi.fn()
 ): Promise<{
   container: HTMLElement
-  onOpenSession: ReturnType<typeof vi.fn>
   cleanup: () => void
   openMenu: () => void
   rerenderProjects: (projects: readonly SidebarProject[]) => Promise<void>
@@ -217,7 +217,6 @@ const mountProjectSidebar = async (
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
-  const onOpenSession = vi.fn(onOpenSessionCallback)
 
   let selectedSessionId = 'session-a'
   let renderedProjects = otherProjects
@@ -259,7 +258,6 @@ const mountProjectSidebar = async (
 
   return {
     container,
-    onOpenSession,
     cleanup: () => {
       act(() => root.unmount())
       container.remove()
@@ -411,7 +409,7 @@ describe('WorkspaceSidebar accessible render', () => {
       expect(button).toBeDefined()
 
       ;(button?.props.onClick as (event: { detail: number }) => void)({ detail: 1 })
-      expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(target.id)
+      expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(target.id, 1)
       expect(onRenameSession).not.toHaveBeenCalled()
 
       ;(button?.props.onDoubleClick as () => void)()
@@ -541,172 +539,13 @@ describe('WorkspaceSidebar accessible render', () => {
     }
   })
 
-  it('nests discussions, keeps normal conversations, and numbers only visible rows after collapsing', async () => {
-    const source = createSession({
-      id: 'source-a',
-      title: 'Research A',
-      status: 'idle',
-      importedResearch: { importId: 'import-a' },
-      contentLoaded: false
-    })
-    const child = createSession({
-      id: 'child-a',
-      title: 'Research question',
-      status: 'idle',
-      researchMembership: {
-        sourceProjectId: 'default',
-        sourceSessionId: 'source-a',
-        sourceImportId: 'import-a',
-        sourceTitle: 'Research A'
-      }
-    })
-    const ordinary = createSession({ id: 'ordinary', title: 'Normal conversation', status: 'idle' })
-    const sidebar = await mountProjectSidebar([])
-    try {
-      await sidebar.rerenderSessions([ordinary, source, child])
-      const group = sidebar.container.querySelector('[data-research-id="source-a"]')!
-      expect(group.querySelector('[data-session-id="child-a"]')).not.toBeNull()
-      expect(group.querySelector('[data-session-id="ordinary"]')).toBeNull()
-      expect(sidebar.container.textContent).toContain('Conversations')
-      const modifier = window.api?.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true }
-      const navigateSecond = async (): Promise<void> => {
-        await act(async () =>
-          window.dispatchEvent(
-            new KeyboardEvent('keydown', { key: '2', ...modifier, bubbles: true, cancelable: true })
-          )
-        )
-      }
-      await navigateSecond()
-      expect(sidebar.onOpenSession).toHaveBeenLastCalledWith('child-a')
-      expect(group.textContent).not.toContain('Original record · Read-only')
-      expect(group.textContent).toContain('New discussion')
-      const childButton = group.querySelector(
-        '[data-session-id="child-a"] [data-slot="session-open-button"]'
-      )!
-      expect(childButton.getAttribute('aria-keyshortcuts')).toContain('+2')
-      await sidebar.selectSession('source-a')
-      expect(
-        group.querySelector('[data-session-id="source-a"] [aria-current="page"]')
-      ).not.toBeNull()
-      const collapse = group.querySelector<HTMLButtonElement>('[aria-label="Collapse research"]')!
-      await act(async () => collapse.click())
-      expect(group.querySelector('[data-session-id="child-a"]')).toBeNull()
-      expect(group.textContent).not.toContain('New discussion')
-      const ordinaryButton = sidebar.container.querySelector(
-        '[data-session-id="ordinary"] [data-slot="session-open-button"]'
-      )!
-      expect(ordinaryButton.getAttribute('aria-keyshortcuts')).toContain('+2')
-      await navigateSecond()
-      expect(sidebar.onOpenSession).toHaveBeenLastCalledWith('ordinary')
-      await sidebar.selectSession('child-a')
-      expect(group.querySelector('[data-session-id="child-a"]')).not.toBeNull()
-      expect(group.textContent).toContain('New discussion')
-      expect(group.querySelector('[aria-label="Collapse research"]')).not.toBeNull()
-      await act(async () =>
-        group.querySelector<HTMLButtonElement>('[aria-label="Collapse research"]')!.click()
-      )
-      expect(group.querySelector('[data-session-id="child-a"]')).toBeNull()
-      await act(async () => useNavigationStore.getState().recordUserNavigation())
-      expect(group.querySelector('[data-session-id="child-a"]')).not.toBeNull()
-    } finally {
-      sidebar.cleanup()
-    }
-  })
-
-  it('keeps a grouped discussion approval visible on the collapsed research row until it settles', async () => {
-    const source = createSession({
-      id: 'approval-source',
-      title: 'Research with an approval',
-      status: 'idle',
-      importedResearch: { importId: 'approval-import' }
-    })
-    const child = createSession({
-      id: 'approval-discussion',
-      title: 'Remote research discussion',
-      status: 'idle',
-      updatedAt: 1,
-      researchMembership: {
-        sourceProjectId: 'default',
-        sourceSessionId: source.id,
-        sourceImportId: 'approval-import',
-        sourceTitle: source.title
-      }
-    })
-    useComputeStore.setState({
-      pendingApprovals: [
-        {
-          id: 'research-approval',
-          sessionId: child.id,
-          providerId: 'ssh:cluster',
-          providerName: 'Cluster',
-          operation: 'call_command',
-          shape: 'command',
-          intent: 'Run analysis',
-          willPersistUnencrypted: false,
-          commandPreview: 'python analysis.py',
-          commandFull: 'python analysis.py'
-        }
-      ]
-    })
-    const sidebar = await mountProjectSidebar([])
-    try {
-      await sidebar.rerenderSessions([source, child])
-      const group = sidebar.container.querySelector('[data-research-id="approval-source"]')!
-      const sourceRow = group.querySelector('[data-session-id="approval-source"]')!
-      const childRow = group.querySelector('[data-session-id="approval-discussion"]')!
-      expect(sourceRow.textContent).toContain('Session status: Waiting for permission')
-      expect(childRow.textContent).toContain('Session status: Waiting for permission')
-      await act(async () =>
-        group.querySelector<HTMLButtonElement>('[aria-label="Collapse research"]')!.click()
-      )
-      expect(group.querySelector('[data-session-id="approval-discussion"]')).toBeNull()
-      expect(sourceRow.textContent).toContain('Session status: Waiting for permission')
-      await act(async () => useComputeStore.getState().dismissApproval('research-approval'))
-      expect(sourceRow.textContent).toContain('Session status: Idle')
-      expect(sourceRow.textContent).not.toContain('Session status: Waiting for permission')
-    } finally {
-      sidebar.cleanup()
-    }
-  })
-
-  it('keeps the new discussion entry under research that has no saved discussions', async () => {
-    const source = createSession({
-      id: 'source-empty',
-      title: 'Research without discussions',
-      status: 'idle',
-      importedResearch: { importId: 'import-empty' }
-    })
-    const sidebar = await mountProjectSidebar([])
-    try {
-      await sidebar.rerenderSessions([source])
-      const group = sidebar.container.querySelector('[data-research-id="source-empty"]')!
-      const children = (): Element | null => group.querySelector('[data-research-discussions]')
-      expect(children()?.textContent).toBe('New discussion')
-      expect(children()?.querySelector('[data-session-id]')).toBeNull()
-      expect(group.textContent).not.toContain('Original record · Read-only')
-
-      await act(async () =>
-        group.querySelector<HTMLButtonElement>('[aria-label="Collapse research"]')!.click()
-      )
-      expect(children()).toBeNull()
-      await act(async () =>
-        group.querySelector<HTMLButtonElement>('[aria-label="Expand research"]')!.click()
-      )
-      expect(children()?.textContent).toBe('New discussion')
-      expect(children()?.querySelector('button')?.disabled).toBe(false)
-    } finally {
-      sidebar.cleanup()
-    }
-  })
-
   it.each([true, false])(
-    'identifies imported research as the original record without a second destination (details loaded: %s)',
+    'marks imported sessions with an accessible read-only icon (details loaded: %s)',
     async (loaded) => {
       const html = await renderSidebar([
         createSession({
           id: 'import-session',
           contentLoaded: loaded ? undefined : false,
-          importedResearch: { importId: 'import-1' },
           title: 'Literature comparison',
           status: 'idle',
           packageOrigin: loaded
@@ -719,23 +558,21 @@ describe('WorkspaceSidebar accessible render', () => {
               }
             : undefined
         }),
-        createSession({ id: 'local', title: 'New analysis', status: 'idle' })
+        createSession({ id: 'local', title: 'New analysis', status: 'idle' }),
+        createSession({ id: 'discussion', parentSessionId: 'import-session', contentLoaded: false })
       ])
       const container = document.createElement('div')
       container.innerHTML = html
       const imported = container.querySelector('[data-session-id="import-session"]')
       const icon = imported?.querySelector('[role="img"][aria-label="Read-only"]')
-      expect(icon).toBeNull()
+      const child = container.querySelector('[data-session-id="discussion"]')
+      expect(child?.getAttribute('data-parent-session-id')).toBe('import-session')
+      expect(imported?.parentElement?.textContent).toContain('Imported research')
+      expect(icon).not.toBeNull()
+      expect(icon?.textContent).toBe('')
       expect(
         imported?.querySelector('[data-slot="session-open-button"]')?.getAttribute('title')
-      ).toBe('Original record · Read-only')
-      expect(imported?.querySelector('[aria-label="Collapse research"]')).not.toBeNull()
-      expect(container.querySelector('[data-research-discussions]')?.textContent).toBe(
-        'New discussion'
-      )
-      expect(
-        imported?.querySelector('[data-slot="session-open-button"]')?.getAttribute('aria-current')
-      ).toBe('page')
+      ).toBe('Read-only')
       expect(container.querySelector('[data-session-id="local"] [role="img"]')).toBeNull()
     }
   )
@@ -935,7 +772,6 @@ describe('WorkspaceSidebar accessible render', () => {
   })
 
   it('closes the Session preview when its actions menu opens', async () => {
-    vi.useFakeTimers()
     const { WorkspaceSidebar } = await import('./WorkspaceSidebar')
     const session = createSession({ id: 'menu-session', title: 'Menu Session' })
     const container = document.createElement('div')
@@ -977,13 +813,6 @@ describe('WorkspaceSidebar accessible render', () => {
         '[aria-label="Open actions for Menu Session"]'
       )
       if (!actionsTrigger) throw new Error('Session actions trigger did not render')
-      // jsdom does not model pointer/keyboard modality consistently across tests. Model the
-      // pointer-opened menu's programmatic focus return separately from a later keyboard focus.
-      let keyboardFocus = false
-      const matches = actionsTrigger.matches.bind(actionsTrigger)
-      vi.spyOn(actionsTrigger, 'matches').mockImplementation((selector) =>
-        selector === ':focus-visible' ? keyboardFocus : matches(selector)
-      )
       const pointerOver = new MouseEvent('pointerover', { bubbles: true })
       Object.defineProperty(pointerOver, 'pointerType', { value: 'mouse' })
 
@@ -1005,10 +834,8 @@ describe('WorkspaceSidebar accessible render', () => {
       await act(async () =>
         actionsMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
       )
-      await act(async () => vi.runOnlyPendingTimersAsync())
 
       expect(document.body.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull()
-      expect(document.activeElement).toBe(actionsTrigger)
       expect(document.body.querySelector('[data-slot="session-hover-preview"]')).toBeNull()
       await act(async () =>
         actionsTrigger.dispatchEvent(
@@ -1016,16 +843,9 @@ describe('WorkspaceSidebar accessible render', () => {
         )
       )
       expect(document.body.querySelector('[data-slot="session-hover-preview"]')).toBeNull()
-
-      keyboardFocus = true
-      await act(async () =>
-        actionsTrigger.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
-      )
-      expect(document.body.querySelector('[data-slot="session-hover-preview"]')).not.toBeNull()
     } finally {
       act(() => root.unmount())
       container.remove()
-      vi.useRealTimers()
     }
   })
 
@@ -1033,8 +853,25 @@ describe('WorkspaceSidebar accessible render', () => {
     const { WorkspaceSidebar } = await import('./WorkspaceSidebar')
     const sessions = [
       createSession({ id: 'session-a', title: 'Active session', status: 'idle' }),
-      createSession({ id: 'session-b', title: 'Context target', status: 'idle' })
+      createSession({
+        id: 'session-b',
+        title: 'Context target',
+        status: 'idle',
+        contentLoaded: false
+      })
     ]
+    const firstRead = deferred<Record<string, never>>()
+    const status = vi.fn(() => firstRead.promise)
+    const start = vi.fn()
+    const loadOne = vi.fn(async () => ({
+      ...sessions[1],
+      conversationGraph: createDelegatedQuestionSession().conversationGraph
+    }))
+    vi.stubGlobal('api', {
+      ...window.api,
+      sessions: { ...window.api?.sessions, loadOne },
+      researchVideo: { status, start }
+    })
     const onOpenSession = vi.fn()
     const onRenameSession = vi.fn()
     const onTogglePin = vi.fn()
@@ -1105,10 +942,10 @@ describe('WorkspaceSidebar accessible render', () => {
       ).toEqual([
         'toggle-pin',
         'edit',
-        'discuss',
         'view-replay',
         'download-artifacts',
         'view-notebook',
+        'research-explanation',
         'archive',
         'delete'
       ])
@@ -1118,7 +955,38 @@ describe('WorkspaceSidebar accessible render', () => {
       expect(document.body.querySelector('[data-slot="session-hover-preview"]')).toBeNull()
       expect(onOpenSession).not.toHaveBeenCalled()
 
-      const edit = menu?.querySelector<HTMLElement>('[data-action-id="edit"]')
+      const film = menu?.querySelector<HTMLElement>('[data-action-id="research-explanation"]')
+      expect(film?.nextElementSibling?.textContent).toBe('Export')
+      expect(status).not.toHaveBeenCalled()
+      await act(async () => {
+        await clickRadixMenuItem(film)
+      })
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')
+      expect(dialog?.querySelector('footer [role="status"]')?.textContent).toBe('Loading…')
+      expect(dialog?.textContent).toContain('Generating a film uses your token quota')
+      expect(dialog?.textContent).not.toContain('Start generation')
+      await act(async () => firstRead.resolve({}))
+      expect(dialog?.querySelector('footer [role="status"]')).toBeNull()
+      expect(dialog?.querySelector('footer')?.textContent).toContain('Start generation')
+      const scope = { projectId: sessions[1].projectId, sessionId: sessions[1].id }
+      expect(loadOne).toHaveBeenCalledExactlyOnceWith(scope)
+      expect(status).toHaveBeenCalledWith({
+        ...scope,
+        branchId: 'root-branch',
+        checkReadiness: true
+      })
+      expect(start).not.toHaveBeenCalled()
+      expect(onOpenSession).not.toHaveBeenCalled()
+      await act(async () =>
+        dialog?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click()
+      )
+      await vi.waitFor(() => expect(document.activeElement).toBe(targetButton))
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+      await act(async () =>
+        targetRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+      )
+      const edit = document.querySelector<HTMLElement>('[data-action-id="edit"]')
       if (!edit) throw new Error('Edit action did not render')
       await clickRadixMenuItem(edit)
       expect(onRenameSession).toHaveBeenCalledWith(sessions[1])
@@ -1136,10 +1004,10 @@ describe('WorkspaceSidebar accessible render', () => {
       ).toEqual([
         'toggle-pin',
         'edit',
-        'discuss',
         'view-replay',
         'download-artifacts',
         'view-notebook',
+        'research-explanation',
         'archive',
         'delete'
       ])
@@ -1150,12 +1018,18 @@ describe('WorkspaceSidebar accessible render', () => {
     } finally {
       act(() => root.unmount())
       container.remove()
+      vi.unstubAllGlobals()
     }
   })
 
   it('applies Session hidden, disabled, and danger presentation to the right-click menu', async () => {
     const { WorkspaceSidebar } = await import('./WorkspaceSidebar')
-    const session = createSession({ id: 'restricted', title: 'Restricted session', status: 'idle' })
+    const session = createSession({
+      id: 'import-restricted',
+      title: 'Restricted session',
+      status: 'idle',
+      contentLoaded: false
+    })
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)
@@ -1188,7 +1062,7 @@ describe('WorkspaceSidebar accessible render', () => {
         )
       })
 
-      const target = container.querySelector<HTMLElement>('[data-session-id="restricted"]')
+      const target = container.querySelector<HTMLElement>('[data-session-id="import-restricted"]')
       await act(async () => {
         target?.dispatchEvent(
           new MouseEvent('contextmenu', {
@@ -1203,15 +1077,15 @@ describe('WorkspaceSidebar accessible render', () => {
       const actions = Array.from(menu?.querySelectorAll<HTMLElement>('[data-action-id]') ?? [])
 
       expect(actions.map((item) => item.dataset.actionId)).toEqual([
-        'toggle-pin',
         'edit',
         'discuss',
         'view-replay',
         'view-notebook',
+        'research-explanation',
         'archive',
         'delete'
       ])
-      for (const actionId of ['toggle-pin', 'edit', 'archive', 'delete']) {
+      for (const actionId of ['edit', 'archive', 'delete']) {
         expect(
           actions.find((item) => item.dataset.actionId === actionId)?.getAttribute('aria-disabled')
         ).toBe('true')
@@ -2272,7 +2146,7 @@ describe('WorkspaceSidebar accessible render', () => {
     }
   })
 
-  it('keeps keyboard focus on project results after expanding the menu', async () => {
+  it('continues at the first newly shown project after expanding the menu', async () => {
     const otherProjects = Array.from({ length: 7 }, (_, index) => ({
       id: `project-${index + 1}`,
       name: `Project ${index + 1}`,
@@ -2294,7 +2168,7 @@ describe('WorkspaceSidebar accessible render', () => {
 
       expect(document.body.querySelectorAll('[data-project-id]')).toHaveLength(7)
       expect(document.activeElement).toBe(
-        document.body.querySelector<HTMLElement>('[data-project-id]')
+        document.body.querySelector<HTMLElement>('[data-project-id="project-6"]')
       )
     } finally {
       mounted.cleanup()
@@ -2760,7 +2634,7 @@ describe('WorkspaceSidebar accessible render', () => {
 
     expect(notebookButton?.props.onClick).toBeTypeOf('function')
     ;(notebookButton?.props.onClick as (event: { detail: number }) => void)({ detail: 1 })
-    expect(onOpenSession).toHaveBeenCalledWith('session-a')
+    expect(onOpenSession).toHaveBeenCalledWith('session-a', 1)
 
     await secondTarget.bindings.edit?.execute(secondTarget.invocation)
     expect(onRenameSession).toHaveBeenCalledWith(sessions[1])
@@ -2781,12 +2655,14 @@ describe('WorkspaceSidebar accessible render', () => {
     expect(onDeleteSession).toHaveBeenCalledWith(sessions[0])
   })
 
-  it('renders Customize, Files, Compute, and Literature after New and wires their entries', async () => {
+  it('renders Customize, Files, Compute, Schedule, Literature, and Marketplace after New and wires their entries', async () => {
     const { WorkspaceSidebarView } = await import('./WorkspaceSidebar')
     const onOpenFiles = vi.fn()
     const onOpenLiterature = vi.fn()
+    const onOpenMarketplace = vi.fn()
     const onOpenSettings = vi.fn()
     const onOpenCompute = vi.fn()
+    const onOpenSchedule = vi.fn()
     const tree = WorkspaceSidebarView({
       now: Date.now(),
       projectName: 'Example project',
@@ -2800,9 +2676,12 @@ describe('WorkspaceSidebar accessible render', () => {
       isFilesOpen: true,
       onOpenFiles,
       onOpenLiterature,
+      onOpenMarketplace,
+      isMarketplaceOpen: true,
       isLibraryOpen: true,
       isComputeOpen: false,
       onOpenCompute,
+      onOpenSchedule,
       onOpenSession: vi.fn(),
       onRenameSession: vi.fn(),
       canDownloadArtifacts: true,
@@ -2824,11 +2703,28 @@ describe('WorkspaceSidebar accessible render', () => {
     const literatureButton = buttons.find((button) => getTextContent(button).trim() === 'Library')
     const computeButton = buttons.find((button) => getTextContent(button).trim() === 'Compute')
 
+    const scheduleButton = buttons.find((button) => getTextContent(button).trim() === 'Schedule')
+    const marketplaceButton = buttons.find(
+      (button) => getTextContent(button).trim() === 'Resource center'
+    )
+    expect(buttons[newButtonIndex + 6]).toBe(marketplaceButton)
+    expect(marketplaceButton?.props['aria-controls']).toBe('right-panel')
+    expect(marketplaceButton?.props['aria-pressed']).toBe(true)
+    expect(marketplaceButton?.props.title).toBe('Resource center')
+    const marketplaceLabel = collectElements(marketplaceButton).find(
+      (element) => element.type === 'span' && getTextContent(element).trim() === 'Resource center'
+    )
+    expect(String(marketplaceLabel?.props.className ?? '')).toContain('truncate')
+    ;(marketplaceButton?.props.onClick as () => void)()
+    expect(onOpenMarketplace).toHaveBeenCalledTimes(1)
     expect(newButtonIndex).toBeGreaterThanOrEqual(0)
     expect(buttons[newButtonIndex + 1]).toBe(customizeButton)
     expect(buttons[newButtonIndex + 2]).toBe(filesButton)
     expect(buttons[newButtonIndex + 3]).toBe(computeButton)
-    expect(buttons[newButtonIndex + 4]).toBe(literatureButton)
+    expect(buttons[newButtonIndex + 4]).toBe(scheduleButton)
+    expect(buttons[newButtonIndex + 5]).toBe(literatureButton)
+    ;(scheduleButton?.props.onClick as () => void)()
+    expect(onOpenSchedule).toHaveBeenCalledOnce()
     expect(collectElements(customizeButton).some((element) => element.type === Toolbox)).toBe(true)
     expect(filesButton?.props['aria-controls']).toBe('right-panel')
     expect(filesButton?.props['aria-pressed']).toBe(true)
@@ -2924,21 +2820,25 @@ describe('WorkspaceSidebar accessible render', () => {
     expect(onViewNotebook).toHaveBeenCalledWith(sessions[1])
   })
 
-  it('renders a Pinned section above Active only when a session is pinned', async () => {
+  it('renders Pinned before Imported research and Active only when those sections have items', async () => {
     const withoutPins = await renderSidebar([createSession({ id: 'session-a' })])
     expect(withoutPins).not.toContain('>Pinned<')
     expect(withoutPins).toContain('>Active<')
 
     const withPin = await renderSidebar([
       createSession({ id: 'pinned-session', title: 'Kept handy', pinned: true }),
+      createSession({ id: 'import-source', title: 'Imported source', contentLoaded: false }),
       createSession({ id: 'plain-session', title: 'Everyday work' })
     ])
-    // The pinned header must precede the active header so pinned conversations sit at the top.
+    // Pinned conversations sit at the top, followed by live sessions and then Recents.
     expect(withPin).toContain('>Pinned<')
+    expect(withPin).toContain('>Imported research<')
     expect(withPin.indexOf('>Pinned<')).toBeLessThan(withPin.indexOf('>Active<'))
+    expect(withPin.indexOf('>Pinned<')).toBeLessThan(withPin.indexOf('>Imported research<'))
+    expect(withPin.indexOf('>Imported research<')).toBeLessThan(withPin.indexOf('>Active<'))
   })
 
-  it('groups unpinned sessions by live activity, recent completion, and local date', async () => {
+  it('groups unpinned sessions by live activity and Recents', async () => {
     vi.useFakeTimers()
     const now = new Date(2026, 7, 9, 13, 30).getTime()
     vi.setSystemTime(now)
@@ -3008,7 +2908,7 @@ describe('WorkspaceSidebar accessible render', () => {
         })
       ])
 
-      const headings = ['Pinned', 'Active', 'Today', 'Yesterday', 'This week', 'Older']
+      const headings = ['Pinned', 'Active', 'Recents']
       headings.reduce((previousIndex, heading) => {
         const index = html.indexOf(`>${heading}<`)
         expect(index).toBeGreaterThan(previousIndex)
@@ -3016,16 +2916,313 @@ describe('WorkspaceSidebar accessible render', () => {
       }, -1)
 
       expect(html.indexOf('Pinned running session')).toBeLessThan(html.indexOf('>Active<'))
-      expect(html.indexOf('Waiting for approval')).toBeLessThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Waiting for an answer')).toBeLessThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Waiting for plan approval')).toBeLessThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Just completed')).toBeLessThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Earlier today')).toBeGreaterThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Failed today')).toBeGreaterThan(html.indexOf('>Today<'))
-      expect(html.indexOf('Older conversation')).toBeGreaterThan(html.indexOf('>Older<'))
+      expect(html.indexOf('Waiting for approval')).toBeLessThan(html.indexOf('>Recents<'))
+      expect(html.indexOf('Waiting for an answer')).toBeLessThan(html.indexOf('>Recents<'))
+      expect(html.indexOf('Waiting for plan approval')).toBeLessThan(html.indexOf('>Recents<'))
+      expect(html.indexOf('Just completed')).toBeLessThan(html.indexOf('>Recents<'))
+      expect(html.indexOf('Older conversation')).toBeGreaterThan(html.indexOf('>Recents<'))
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('lets session groups collapse without removing their rows from the document', async () => {
+    const sidebar = await mountProjectSidebar([])
+    const active = sidebar.container.querySelector<HTMLDetailsElement>(
+      'details[data-section="Active"]'
+    )
+    expect(active?.open).toBe(true)
+
+    await act(async () => {
+      active?.querySelector<HTMLElement>('summary')?.click()
+    })
+
+    expect(active?.open).toBe(false)
+    expect(active?.querySelector('[data-session-id="session-a"]')).not.toBeNull()
+    sidebar.cleanup()
+  })
+
+  it('reopens the selected session group when selection moves into a collapsed group', async () => {
+    const sidebar = await mountProjectSidebar([])
+    const active = createSession({ id: 'active', status: 'running', updatedAt: 2 })
+    const recent = createSession({ id: 'recent', status: 'idle', updatedAt: 1 })
+
+    await sidebar.rerenderSessions([active, recent])
+    await sidebar.selectSession('active')
+
+    const recents = sidebar.container.querySelector<HTMLDetailsElement>(
+      'details[data-section="Recents"]'
+    )
+    expect(recents?.open).toBe(true)
+    await act(async () => recents?.querySelector<HTMLElement>('summary')?.click())
+    expect(recents?.open).toBe(false)
+
+    await sidebar.selectSession('recent')
+    expect(recents?.open).toBe(true)
+    sidebar.cleanup()
+  })
+
+  it('keeps an older idle conversation in Active while its research film is generating', async () => {
+    const session = createSession({
+      id: 'film-session',
+      title: 'Old film conversation',
+      status: 'idle',
+      updatedAt: 1
+    })
+
+    const generating = await renderSidebar([session], false, undefined, new Set([session.id]))
+    expect(generating).toContain('>Active<')
+    expect(generating.indexOf('Old film conversation')).toBeGreaterThan(
+      generating.indexOf('>Active<')
+    )
+    expect(generating).toContain('aria-label="Research film in progress"')
+
+    const settled = await renderSidebar([session], false, undefined, new Set())
+    expect(settled).not.toContain('>Active<')
+    expect(settled).not.toContain('aria-label="Research film in progress"')
+    expect(settled.indexOf('Old film conversation')).toBeGreaterThan(settled.indexOf('>Recents<'))
+  })
+
+  it('rests the film mark in the session actions slot and yields it whenever the actions show', async () => {
+    const session = createSession({
+      id: 'film-slot',
+      title: 'Film slot conversation',
+      status: 'idle',
+      updatedAt: 1
+    })
+    const container = document.createElement('div')
+    container.innerHTML = await renderSidebar([session], false, undefined, new Set([session.id]))
+    const row = container.querySelector('[data-session-id="film-slot"]')
+    const mark = row?.querySelector<HTMLElement>('[aria-label="Research film in progress"]')
+    const actions = row?.querySelector<HTMLButtonElement>(
+      '[aria-label="Open actions for Film slot conversation"]'
+    )
+
+    // The flow slot stays reserved so a long title truncates identically in every state.
+    expect(mark?.getAttribute('class')).toContain('mr-7')
+    expect(mark?.classList).toContain('translate-x-7')
+    expect(mark?.getAttribute('title')).toBe('Research film in progress')
+    expect(mark?.classList).toContain('group-hover:translate-x-0')
+    expect(mark?.classList).toContain('group-has-[:focus-visible]:translate-x-0')
+    expect(mark?.classList).not.toContain('group-focus-within:translate-x-0')
+    expect(mark?.classList).toContain('group-has-[[data-state=open]]:translate-x-0')
+
+    // The mark slides out before the actions fade in and returns only after they fade out.
+    expect(mark?.classList).toContain('transition-transform')
+    expect(mark?.classList).toContain('delay-200')
+    expect(mark?.classList).toContain('group-hover:delay-0')
+    expect(mark?.classList).toContain('group-has-[:focus-visible]:delay-0')
+    expect(actions?.classList).toContain('group-hover:delay-100')
+    expect(actions?.classList).toContain('group-has-[:focus-visible]:delay-100')
+
+    // Pointer hits stay disabled while the resting film mark owns the slot and sync with reveal.
+    expect(actions?.classList).toContain('pointer-events-none')
+    expect(actions?.classList).toContain('transition-[opacity,pointer-events]')
+    expect(actions?.classList).toContain('[transition-behavior:allow-discrete]')
+    expect(actions?.classList).toContain('[transition-duration:200ms,0ms]')
+    expect(actions?.classList).toContain('group-hover:duration-200')
+    expect(actions?.classList).toContain('group-hover:pointer-events-auto')
+    expect(actions?.classList).toContain('group-has-[:focus-visible]:pointer-events-auto')
+    expect(actions?.classList).toContain('focus-visible:pointer-events-auto')
+    expect(actions?.classList).toContain('data-[state=open]:pointer-events-auto')
+
+    // Reduced motion swaps both instantly, which is what keeps them from overlapping.
+    expect(mark?.classList).toContain('motion-reduce:transition-none')
+    expect(actions?.classList).toContain('motion-reduce:transition-none')
+
+    // Mouse focus on the row must not pin the action button open; keyboard focus-visible does.
+    expect(actions?.classList).toContain('opacity-0')
+    expect(actions?.classList).not.toContain('opacity-100')
+    expect(actions?.classList).not.toContain('group-focus-within:opacity-100')
+    expect(actions?.classList).toContain('group-hover:opacity-100')
+    expect(actions?.classList).toContain('group-has-[:focus-visible]:opacity-100')
+    expect(actions?.classList).toContain('focus-visible:opacity-100')
+    expect(actions?.classList).toContain('data-[state=open]:opacity-100')
+  })
+
+  it('keeps the film mark beside the always-visible mobile actions', async () => {
+    const session = createSession({
+      id: 'film-mobile',
+      title: 'Film mobile conversation',
+      status: 'idle',
+      updatedAt: 1
+    })
+    const container = document.createElement('div')
+    container.innerHTML = await renderSidebar([session], true, undefined, new Set([session.id]))
+    const row = container.querySelector('[data-session-id="film-mobile"]')
+    const mark = row?.querySelector<HTMLElement>('[aria-label="Research film in progress"]')
+    const actions = row?.querySelector<HTMLButtonElement>(
+      '[aria-label="Open actions for Film mobile conversation"]'
+    )
+
+    expect(mark?.getAttribute('aria-label')).toBe('Research film in progress')
+    expect(mark?.getAttribute('class')).not.toContain('translate-x-7')
+    expect(mark?.getAttribute('class')).not.toContain('group-hover:')
+    expect(mark?.getAttribute('class')).not.toContain('transition-transform')
+    expect(actions?.classList).toContain('opacity-100')
+    expect(actions?.getAttribute('class')).not.toContain('delay-100')
+  })
+
+  it('leaves rows without a sharing film mark on the existing action reveal', async () => {
+    const plain = createSession({ id: 'plain', title: 'Plain conversation', updatedAt: 1 })
+    const imported = createSession({
+      id: 'import-film',
+      title: 'Imported film conversation',
+      status: 'idle',
+      contentLoaded: false,
+      updatedAt: 1
+    })
+    const container = document.createElement('div')
+    container.innerHTML = await renderSidebar(
+      [plain, imported],
+      false,
+      undefined,
+      new Set([imported.id])
+    )
+
+    const plainActions = container.querySelector(
+      '[aria-label="Open actions for Plain conversation"]'
+    )
+    expect(plainActions?.getAttribute('class')).not.toContain('delay-100')
+    expect(plainActions?.getAttribute('class')).not.toContain('motion-reduce:transition-none')
+    expect(
+      container.querySelector('[data-session-id="plain"] [aria-label="Research film in progress"]')
+    ).toBeNull()
+
+    // An imported row keeps its read-only lock at the row end, so the mark does not move.
+    const importedRow = container.querySelector('[data-session-id="import-film"]')
+    const importedMark = importedRow?.querySelector('[aria-label="Research film in progress"]')
+    expect(importedMark?.getAttribute('class')).toContain('mr-7')
+    expect(importedMark?.getAttribute('class')).not.toContain('translate-x-7')
+    expect(importedMark?.getAttribute('class')).not.toContain('group-hover:')
+    expect(
+      importedRow
+        ?.querySelector('[aria-label="Open actions for Imported film conversation"]')
+        ?.getAttribute('class')
+    ).not.toContain('delay-100')
+  })
+
+  it.each([
+    { platform: 'darwin', key: 'Meta', eventInit: { metaKey: true }, hint: '⌘1' },
+    { platform: 'linux', key: 'Control', eventInit: { ctrlKey: true }, hint: 'Ctrl+1' }
+  ])(
+    'moves the shortcut pill beside the film mark instead of over it on $platform',
+    async ({ platform, key, eventInit, hint }) => {
+      const originalApi = window.api
+      window.api = { ...originalApi, platform } as never
+      const session = createSession({
+        id: 'film-shortcut',
+        title: 'Film shortcut conversation',
+        status: 'idle',
+        updatedAt: 1
+      })
+      const { WorkspaceSidebar } = await import('./WorkspaceSidebar')
+      const container = document.createElement('div')
+      const root = createRoot(container)
+
+      try {
+        await act(async () => {
+          root.render(
+            <WorkspaceSidebar
+              projectName="Example project"
+              sessions={[session]}
+              activeFilmSessionIds={new Set([session.id])}
+              activeSessionId={undefined}
+              canCreateConversation
+              canMutateConversations
+              canDeleteConversations
+              onGoHome={vi.fn()}
+              onNewConversation={vi.fn()}
+              isFilesOpen={false}
+              onOpenFiles={vi.fn()}
+              onOpenSession={vi.fn()}
+              onRenameSession={vi.fn()}
+              canDownloadArtifacts
+              onDownloadArtifacts={vi.fn()}
+              onViewNotebook={vi.fn()}
+              onExportSession={vi.fn()}
+              onTogglePin={vi.fn()}
+              onDeleteSession={vi.fn()}
+              onOpenSettings={vi.fn()}
+              onOpenProjectSettings={vi.fn()}
+              onNewProject={vi.fn()}
+              canDownloadProjectArtifacts
+              onDownloadProjectArtifacts={vi.fn()}
+            />
+          )
+        })
+        const row = (): Element | null =>
+          container.querySelector('[data-session-id="film-shortcut"]')
+        const mark = (): HTMLElement | null =>
+          row()?.querySelector<HTMLElement>('[aria-label="Research film in progress"]') ?? null
+        const pill = (): HTMLElement | null => row()?.querySelector<HTMLElement>('kbd') ?? null
+        const actions = (): HTMLButtonElement | null =>
+          row()?.querySelector<HTMLButtonElement>(
+            '[aria-label="Open actions for Film shortcut conversation"]'
+          ) ?? null
+
+        // No pill: the mark holds the actions slot.
+        expect(pill()).toBeNull()
+        expect(mark()?.classList).toContain('translate-x-7')
+
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key, ...eventInit, bubbles: true }))
+        })
+        // The pill owns the row end in flex flow, so the mark drops `mr-7` and both get
+        // independent space without overlapping (even for wider `Ctrl+1` hints).
+        expect(pill()?.textContent).toBe(hint)
+        expect(pill()?.classList).toContain('relative')
+        expect(pill()?.classList).toContain('shrink-0')
+        expect(pill()?.classList).toContain('-mr-1')
+        expect(pill()?.classList).not.toContain('absolute')
+        expect(mark()?.getAttribute('class')).not.toContain('mr-7')
+        expect(mark()?.getAttribute('class')).not.toContain('translate-x-7')
+        expect(mark()?.getAttribute('class')).not.toContain('transition-transform')
+        expect(actions()?.classList).toContain('invisible')
+
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }))
+        })
+        expect(pill()).toBeNull()
+        expect(mark()?.classList).toContain('mr-7')
+        expect(mark()?.classList).toContain('translate-x-7')
+        expect(actions()?.classList).not.toContain('invisible')
+      } finally {
+        act(() => root.unmount())
+        window.api = originalApi
+      }
+    }
+  )
+
+  it('keeps pinned and imported precedence while a research film is generating', async () => {
+    const pinned = createSession({
+      id: 'pinned-film',
+      title: 'Pinned film conversation',
+      status: 'idle',
+      pinned: true,
+      updatedAt: 1
+    })
+    const imported = createSession({
+      id: 'import-film',
+      title: 'Imported film conversation',
+      status: 'idle',
+      contentLoaded: false,
+      updatedAt: 1
+    })
+
+    const html = await renderSidebar(
+      [pinned, imported],
+      false,
+      undefined,
+      new Set([pinned.id, imported.id])
+    )
+
+    expect(html).toContain('>Pinned<')
+    expect(html).toContain('>Imported research<')
+    expect(html).not.toContain('>Active<')
+    expect(html.indexOf('Pinned film conversation')).toBeLessThan(
+      html.indexOf('>Imported research<')
+    )
   })
 
   it('presents an in-memory credential request as an active Session needing input', async () => {
@@ -3118,7 +3315,7 @@ describe('WorkspaceSidebar accessible render', () => {
     }
   })
 
-  it('moves a recently completed idle session to Today when its Active grace period expires', async () => {
+  it('moves a recently completed idle session to Recents when its Active grace period expires', async () => {
     vi.useFakeTimers()
     const now = new Date(2026, 7, 9, 13, 30).getTime()
     vi.setSystemTime(now)
@@ -3164,14 +3361,14 @@ describe('WorkspaceSidebar accessible render', () => {
       })
 
       expect(container.textContent).toContain('Active')
-      expect(container.textContent).not.toContain('Today')
+      expect(container.textContent).not.toContain('Recents')
 
       await act(async () => {
         vi.advanceTimersByTime(60_001)
       })
 
       expect(container.textContent).not.toContain('Active')
-      expect(container.textContent).toContain('Today')
+      expect(container.textContent).toContain('Recents')
       expect(container.textContent).toContain('Just completed')
     } finally {
       act(() => root.unmount())
@@ -3265,6 +3462,8 @@ describe('WorkspaceSidebar accessible render', () => {
           )
         })
         expect(container.querySelectorAll('kbd')).toHaveLength(9)
+        const actions = container.querySelector('[aria-label="Open actions for Pinned target"]')
+        expect(actions?.classList.contains('invisible')).toBe(true)
         expect(container.textContent).toContain(hint)
 
         const openEvent = new KeyboardEvent('keydown', {
@@ -3281,6 +3480,7 @@ describe('WorkspaceSidebar accessible render', () => {
           window.dispatchEvent(new KeyboardEvent('keyup', { key: modifierKey, bubbles: true }))
         })
         expect(container.querySelector('kbd')).toBeNull()
+        expect(actions?.classList.contains('invisible')).toBe(false)
 
         onOpenSession.mockClear()
         dialog = document.createElement('div')
@@ -3309,7 +3509,8 @@ describe('WorkspaceSidebar accessible render', () => {
     const { WorkspaceSidebarView } = await import('./WorkspaceSidebar')
     const sessions = [
       createSession({ id: 'session-a', title: 'Unpinned one' }),
-      createSession({ id: 'session-b', title: 'Pinned one', pinned: true })
+      createSession({ id: 'session-b', title: 'Pinned one', pinned: true }),
+      createSession({ id: 'import-session', title: 'Imported one', contentLoaded: false })
     ]
     const onTogglePin = vi.fn()
     const tree = WorkspaceSidebarView({
@@ -3340,15 +3541,20 @@ describe('WorkspaceSidebar accessible render', () => {
     })
     const unpinnedTarget = getSessionActionTargetProps(tree, sessions[0].id)
     const pinnedTarget = getSessionActionTargetProps(tree, sessions[1].id)
+    const importedTarget = getSessionActionTargetProps(tree, sessions[2].id)
     const pinItem = resolveSessionTargetEntries(unpinnedTarget).find(
       (entry) => entry.kind === 'action' && entry.action === 'toggle-pin'
     )
     const unpinItem = resolveSessionTargetEntries(pinnedTarget).find(
       (entry) => entry.kind === 'action' && entry.action === 'toggle-pin'
     )
+    const importedPinItem = resolveSessionTargetEntries(importedTarget).find(
+      (entry) => entry.kind === 'action' && entry.action === 'toggle-pin'
+    )
 
     // The unpinned session-a shows "Pin"; the pinned session-b shows "Unpin".
     expect(pinItem).toMatchObject({ labelKey: 'Pin' })
+    expect(importedPinItem).toBeUndefined()
     await unpinnedTarget.bindings['toggle-pin']?.execute(unpinnedTarget.invocation)
     expect(onTogglePin).toHaveBeenCalledWith(sessions[0])
 

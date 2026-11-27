@@ -159,6 +159,45 @@ describe('AcpPromptOutcomeFinalizer', () => {
     expect(h.handles.retryTerminalCommits).toHaveBeenCalledOnce()
   })
 
+  it.each([true, false])(
+    'waits for user Stop cleanup before committing its terminal (clean=%s)',
+    async (clean) => {
+      const h = createHarness()
+      const cleanup = Promise.withResolvers<void>()
+      h.handles.disposeArtifact = vi.fn(() => cleanup.promise)
+      h.handles.commitTerminal = vi.fn(async (event) => {
+        h.events.push(event)
+      })
+      await h.interactions.cancelPrompt({
+        sessionId: 's1',
+        userInitiated: true,
+        notify: async () => {},
+        onAccepted: () => {},
+        onTimeout: () => {}
+      })
+      h.interactions.captureTerminal(h.interaction, 'stop')
+      h.interactions.supersede(h.interaction)
+      const replacement = h.interactions.claim({ sessionId: 's1', kind: 'prompt' })
+      expect(h.interactions.isCancellationAccepted(replacement, 'user')).toBe(false)
+      const final = new AcpPromptOutcomeFinalizer().finalize(
+        h.handles,
+        stopped({ stopReason: 'cancelled' })
+      )
+      await vi.waitFor(() => expect(h.handles.disposeArtifact).toHaveBeenCalledOnce())
+      expect(h.handles.commitTerminal).not.toHaveBeenCalled()
+      if (clean) {
+        cleanup.resolve()
+        await expect(final).resolves.toMatchObject({ stopReason: 'cancelled' })
+      } else {
+        const failure = new NotebookExecutionStopError()
+        cleanup.reject(failure)
+        await expect(final).rejects.toBe(failure)
+      }
+      expect(h.events.map((event) => event.kind)).toEqual([clean ? 'stop' : 'error'])
+      expect(h.handles.disposeArtifact).toHaveBeenCalledOnce()
+    }
+  )
+
   it('publishes cleanup failure as a live non-terminal notice without settling the turn', async () => {
     const h = createHarness()
     const committed: Array<Partial<AcpRuntimeEvent>> = []
@@ -199,7 +238,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
       expect.objectContaining({
         kind: 'error',
         artifactFailure: true,
-        errorReportable: true
+        failure: expect.objectContaining({ category: 'internal' })
       })
     )
   })
@@ -387,6 +426,9 @@ describe('AcpPromptOutcomeFinalizer', () => {
       })
     }
     harness.handles.interactions = {
+      isCancellationAccepted: harness.interactions.isCancellationAccepted.bind(
+        harness.interactions
+      ),
       captureTerminal: harness.interactions.captureTerminal.bind(harness.interactions),
       current: harness.interactions.current.bind(harness.interactions),
       settle: harness.interactions.settle.bind(harness.interactions),
@@ -483,6 +525,34 @@ describe('AcpPromptOutcomeFinalizer', () => {
     )
   })
 
+  it('identifies the stack overflow reported by ACP without assigning a provider or HTTP status', async () => {
+    const harness = createHarness()
+    const message = 'Maximum call stack size exceeded'
+    const body = JSON.stringify({ error: { type: 'invalid_request_error', message } })
+    const error = Object.assign(new Error('Internal error: ' + body), {
+      name: 'RequestError',
+      code: -32603,
+      data: { message: body }
+    })
+    await expect(
+      new AcpPromptOutcomeFinalizer().finalize(harness.handles, {
+        kind: 'failed',
+        error
+      })
+    ).rejects.toBe(error)
+    expect(harness.events).toContainEqual(
+      expect.objectContaining({
+        kind: 'error',
+        text: message,
+        failure: {
+          category: 'internal',
+          reason: 'internal/model-request-stack-overflow',
+          diagnostics: { code: 'invalid_request_error', model: 'test-model', raw: message }
+        }
+      })
+    )
+  })
+
   it('guides the user when Claude Code cannot connect to the model provider', async () => {
     const harness = createHarness({ now: () => 321 })
     const error = Object.assign(
@@ -504,7 +574,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
     expect(harness.events).toContainEqual(
       expect.objectContaining({
         kind: 'error',
-        providerError: true,
+        failure: expect.objectContaining({ category: 'service' }),
         text: 'Could not connect to the model provider for model "test-model". Check the base URL in Settings → Model and your proxy, VPN, or firewall, then retry. Connection detail: ConnectionRefused.'
       })
     )
@@ -517,7 +587,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         data: { errorKind: 'request_too_large' }
       }),
       recoverable: 'context-overflow',
-      providerError: false
+      failure: { category: 'input' }
     },
     {
       name: 'OpenCode typed overflow without provider wording',
@@ -532,7 +602,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         }
       ),
       recoverable: 'context-overflow',
-      providerError: false
+      failure: { category: 'input' }
     },
     {
       name: 'OpenCode session service failure',
@@ -542,7 +612,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         name: 'RequestError'
       }),
       recoverable: 'session-lost',
-      providerError: false
+      failure: { category: 'session' }
     },
     {
       name: 'OpenCode session read stream EOF',
@@ -555,7 +625,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         }
       ),
       recoverable: 'session-lost',
-      providerError: false
+      failure: { category: 'session' }
     },
     {
       name: 'non-session OpenCode service failure',
@@ -565,13 +635,13 @@ describe('AcpPromptOutcomeFinalizer', () => {
         name: 'RequestError'
       }),
       recoverable: undefined,
-      providerError: false
+      failure: { category: 'service', responseMessage: 'OpenCode service failure' }
     },
     {
       name: 'provider error',
       error: Object.assign(new Error('Invalid API key'), { data: { errorName: 'APIError' } }),
       recoverable: undefined,
-      providerError: true
+      failure: { category: 'configuration' }
     },
     {
       name: 'Claude Code provider 4xx with an unknown error kind',
@@ -586,7 +656,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         }
       ),
       recoverable: undefined,
-      providerError: true
+      failure: { category: 'configuration' }
     },
     {
       name: 'Claude Code API connection refused with an unknown error kind',
@@ -599,7 +669,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         }
       ),
       recoverable: undefined,
-      providerError: true
+      failure: { category: 'service' }
     },
     {
       name: 'Claude Code API connection closed mid-response',
@@ -614,13 +684,22 @@ describe('AcpPromptOutcomeFinalizer', () => {
         }
       ),
       recoverable: undefined,
-      providerError: true
+      failure: { category: 'service' }
+    },
+    {
+      name: 'ACP missing resource without session ownership',
+      error: Object.assign(new Error('Resource not found'), {
+        code: -32002,
+        data: { uri: 'file:///missing' }
+      }),
+      recoverable: undefined,
+      failure: { category: 'internal' }
     },
     {
       name: 'ACP error',
       error: new Error('protocol failed'),
       recoverable: undefined,
-      providerError: false
+      failure: { category: 'internal' }
     }
   ])('classifies a fresh $name and cleans up once', async (testCase) => {
     const harness = createHarness({ now: () => 321 })
@@ -640,7 +719,7 @@ describe('AcpPromptOutcomeFinalizer', () => {
         kind: 'error',
         timestamp: 321,
         recoverable: testCase.recoverable,
-        providerError: testCase.providerError,
+        failure: expect.objectContaining({ category: testCase.failure?.category }),
         terminalContextWindow: {
           termination: { kind: 'error' },
           contextWindow: { used: 12, size: 128_000 },

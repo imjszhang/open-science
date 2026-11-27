@@ -21,7 +21,7 @@
     "src/main/managed-preview-handler.ts",
     "src/main/managed-preview-owner-registry.ts"
   ],
-  "consumerModules": [],
+  "consumerModules": ["research_video", "desktop_composition"],
   "testFiles": {
     "owner": [
       "src/main/image-preview-resize.test.ts",
@@ -469,7 +469,6 @@
       "src/main/literature/pdf-translation/diagnostics.test.ts",
       "src/main/literature/pdf-translation/index.test.ts",
       "src/main/literature/pdf-translation/ipc.test.ts",
-      "src/main/literature/pdf-translation/local.test.ts",
       "src/main/literature/pdf-translation/pdf-cache.test.ts",
       "src/main/literature/pdf-translation/reader-ownership.test.ts",
       "src/main/literature/pdf-translation/usage.test.ts",
@@ -875,24 +874,13 @@
       "src/main/desktop-runtime-session-size.integration.test.ts",
       "src/main/notebook-payload.integration.test.ts",
       "src/main/web-service/session-payload.integration.test.ts",
-      "src/main/composition/session-packages.lifecycle.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/composition/artifact-surfaces.test.ts",
-      "src/main/notebook/local-rpc-server.managed-execution.test.ts",
-      "src/main/notebook/managed-nested-generation.integration.test.ts",
-      "src/main/notebook/managed-output-publication.integration.test.ts",
-      "src/main/notebook/managed-execution-collection.integration.test.ts",
-      "src/main/notebook/managed-execution-entrypoints.integration.test.ts",
-      "src/main/notebook/session-operation-owner.integration.test.ts",
-      "src/main/run-observation/capture-package.integration.test.ts",
-      "src/main/run-observation/managed-coordinator.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/notebook/managed-execution-service.macos.integration.test.ts",
-      "src/main/runtime-view/tuanzi.macos.integration.test.ts",
-      "src/main/notebook/managed-research-acceptance.macos.integration.test.ts"
+      "src/main/research-video/lifecycle.test.ts",
+      "src/main/research-video/presentation.test.ts",
+      "src/main/research-video/export-control.test.ts",
+      "src/main/composition/research-film.test.ts"
     ]
   },
   "capabilityOverlays": ["e2e_regressions", "e2e_delegation", "windows_sensitive"],
-  "fallbackCapability": "main_runtime"
+  "fallbackCapability": "main_runtime",
+  "fullTestReason": "Film retention adds research-video consumers and file-lifetime coordination beyond the reviewed preview boundary; retain full validation until the expanded contracts are reviewed."
 }

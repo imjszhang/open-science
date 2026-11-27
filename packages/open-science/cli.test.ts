@@ -1,5 +1,4 @@
 import {
-  chmod,
   mkdtemp,
   readFile,
   readdir,
@@ -20,19 +19,33 @@ import {
   initCommand,
   parseCliArgs,
   reportCliError,
+  repairMcpCommand,
   runCli,
-  runTaskCommand,
+  runTaskCommand as dispatchTaskCommand,
   startCommand,
   stopCommand,
   statusCommand
 } from './cli.mjs'
 
+const runTaskCommand = (
+  command: Parameters<typeof dispatchTaskCommand>[0],
+  dependencies: Parameters<typeof dispatchTaskCommand>[1]
+): ReturnType<typeof dispatchTaskCommand> =>
+  dispatchTaskCommand(command, { persistRunRequest: async () => undefined, ...dependencies })
+
 const listProjects = async (): Promise<Array<{ id: string; name: string }>> => [
   { id: 'project-1', name: 'Research' }
 ]
 
+const acceptedSubmission = (runId = 'run-1'): ReturnType<typeof vi.fn> =>
+  vi.fn(async (requestId: string) => ({ requestId, runId, status: 'accepted', createdAt: 1 }))
+
+const running = { id: 'run-1', sessionId: 'session-1', status: 'running' }
+const artifactList = (): Promise<Array<{ id: string; name: string }>> =>
+  Promise.resolve([{ id: 'artifact-1', name: 'report.md' }])
+
 describe('CLI help', () => {
-  it.each([undefined, 'run', 'project', 'version', 'paths', 'mcp'])(
+  it.each([undefined, 'run', 'project', 'version', 'paths', 'mcp', 'repair'])(
     'makes help %s equivalent to the help flag',
     async (command) => {
       const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -66,6 +79,32 @@ describe('CLI help', () => {
     expect(() => parseCliArgs(argv)).toThrow(CliUsageError)
   })
 
+  it('parses the npm MCP repair command with an explicit profile', () => {
+    expect(parseCliArgs(['repair', 'mcp', '--profile', '/tmp/profile', '--json'])).toMatchObject({
+      command: 'repair',
+      subcommand: 'mcp',
+      options: { configRoot: '/tmp/profile', json: true }
+    })
+    expect(() => parseCliArgs(['repair', 'mcp', '--profile', '/tmp/profile'])).not.toThrow()
+    expect(() => parseCliArgs(['repair', 'mcp', '--profile', '/tmp/profile', 'extra'])).toThrow(
+      'repair mcp accepts no arguments.'
+    )
+  })
+
+  it('parses and validates an MCP server group', () => {
+    expect(parseCliArgs(['mcp', '--group', 'core', '--profile', '/tmp/profile'])).toMatchObject({
+      command: 'mcp',
+      options: { mcpGroup: 'core', configRoot: '/tmp/profile' }
+    })
+    expect(parseCliArgs(['mcp', '--group=literature'])).toMatchObject({
+      options: { mcpGroup: 'literature' }
+    })
+    expect(() => parseCliArgs(['mcp', '--group', 'unknown'])).toThrow('Invalid MCP group')
+    expect(() => parseCliArgs(['run', '--group', 'core'])).toThrow(
+      '--group requires the mcp command'
+    )
+  })
+
   it('preserves version-looking prompt values', () => {
     expect(parseCliArgs(['run', '--project', 'demo', '--prompt', '--version'])).toMatchObject({
       command: 'run',
@@ -82,6 +121,9 @@ describe('CLI help', () => {
       expect(help).not.toContain('start/update')
       expect(help).toContain('project update')
       expect(help).toContain('session config update')
+      expect(help).toMatch(
+        /--framework <id>\s+open-science-agent, claude-code, opencode, codex, codebuddy, or pi/
+      )
       expect(help).toContain('connector add | update')
       expect(help).toContain('credential list | add | update')
     } finally {
@@ -100,7 +142,8 @@ describe('CLI help', () => {
     'session',
     'settings',
     'plan',
-    'artifacts'
+    'artifacts',
+    'literature'
   ])(
     'recognizes help flags for the %s group without consuming them as subcommands',
     async (command) => {
@@ -152,18 +195,45 @@ describe('CLI help', () => {
       log.mockRestore()
     }
   })
+
+  it('documents MCP repair in command help', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await runCli(['repair', '--help'])
+      expect(log).toHaveBeenLastCalledWith(expect.stringContaining('repair mcp'))
+    } finally {
+      log.mockRestore()
+    }
+  })
 })
 
 describe('task CLI', () => {
-  it('prepares Codex through the public task client', async () => {
-    const bootstrap = vi.fn().mockResolvedValue({ ok: true })
-    await runTaskCommand(parseCliArgs(['runtime', 'install', 'codex', '--json']), {
-      connect: async () => ({ bootstrap }),
-      log: vi.fn()
+  it('runs MCP repair without connecting to the service', async () => {
+    const log = vi.fn()
+    const repair = vi.fn().mockResolvedValue({
+      status: 'repaired',
+      profile: '/tmp/profile',
+      installation: 'npm',
+      version: '1.3.3',
+      platform: 'win32',
+      arch: 'x64'
     })
-    expect(bootstrap).toHaveBeenCalledWith({ action: 'runtime' }, { timeoutMs: 600_000 })
+    await repairMcpCommand(
+      parseCliArgs(['repair', 'mcp', '--profile', '/tmp/profile', '--json']).options,
+      { repairMcp: repair, log }
+    )
+    expect(repair).toHaveBeenCalledWith({ profile: '/tmp/profile' })
+    expect(log).toHaveBeenCalledWith(
+      JSON.stringify({
+        status: 'repaired',
+        profile: '/tmp/profile',
+        installation: 'npm',
+        version: '1.3.3',
+        platform: 'win32',
+        arch: 'x64'
+      })
+    )
   })
-
   it('reads only the named API credential environment variable and does not print it', async () => {
     const bootstrap = vi.fn().mockResolvedValue({ ok: true, providerId: 'cli-openai' })
     const log = vi.fn()
@@ -268,64 +338,6 @@ describe('task CLI', () => {
   it('requires JSON output for doctor', () => {
     expect(() => parseCliArgs(['doctor'])).toThrow('doctor requires --json.')
   })
-
-  it('prints the doctor readiness contract as valid JSON', async () => {
-    const report = {
-      ready: false,
-      checks: {
-        daemon: { status: 'ready' },
-        runtime: { status: 'missing', framework: 'codex' },
-        provider: { status: 'not_ready', reason: 'credential_invalid' },
-        skills: { status: 'ready', enabled: ['literature-review'] }
-      },
-      next: [{ code: 'runtime_missing' }, { code: 'provider_not_ready' }]
-    }
-    const log = vi.fn()
-
-    await runTaskCommand(parseCliArgs(['doctor', '--json']), {
-      connect: vi.fn().mockResolvedValue({ doctor: vi.fn().mockResolvedValue(report) }),
-      log,
-      stdinIsTTY: true
-    })
-
-    expect(JSON.parse(log.mock.calls[0][0])).toEqual(report)
-  })
-
-  it('reports a concrete startup command when doctor cannot reach a daemon', async () => {
-    const log = vi.fn()
-    const setExitCode = vi.fn()
-    await runTaskCommand(parseCliArgs(['doctor', '--json']), {
-      connect: vi
-        .fn()
-        .mockRejectedValue(Object.assign(new Error('unavailable'), { code: 'daemon_unavailable' })),
-      log,
-      setExitCode
-    })
-    expect(JSON.parse(log.mock.calls[0][0])).toEqual({
-      ready: false,
-      checks: { daemon: { status: 'missing' } },
-      next: [{ code: 'daemon_unavailable', argv: ['start', '--no-open'] }]
-    })
-    expect(setExitCode).toHaveBeenCalledWith(3)
-  })
-
-  it.each([401, 403, 500])(
-    'does not describe an HTTP %s health rejection as a missing daemon',
-    async (status) => {
-      const log = vi.fn()
-      const error = Object.assign(new Error('health rejected'), {
-        code: 'daemon_unavailable',
-        status
-      })
-      await expect(
-        runTaskCommand(parseCliArgs(['doctor', '--json']), {
-          connect: vi.fn().mockRejectedValue(error),
-          log
-        })
-      ).rejects.toBe(error)
-      expect(log).not.toHaveBeenCalled()
-    }
-  )
 
   it('parses runtime list', () => {
     expect(parseCliArgs(['runtime', 'list'])).toMatchObject({
@@ -542,14 +554,33 @@ describe('task CLI', () => {
         'Research this.',
         '--wait',
         '--timeout-ms',
-        '60000'
+        '30000'
       ]).options.timeoutMs
-    ).toBe(60_000)
+    ).toBe(30_000)
     expect(() => parseCliArgs(['run', '--jsonl'])).toThrow('--jsonl requires run --wait.')
     expect(() => parseCliArgs(['run', '--timeout-ms', '0', '--wait'])).toThrow('Invalid timeout: 0')
     expect(() => parseCliArgs(['run', '--timeout-ms', '1000'])).toThrow(
-      '--timeout-ms requires run --wait, package, observations or session export/import.'
+      '--timeout-ms requires start, run --wait, run wait, session export/import/fork, or artifacts list/download.'
     )
+    expect(
+      parseCliArgs(['artifacts', 'list', 'session-1', '--timeout-ms', '120000']).options.timeoutMs
+    ).toBe(120_000)
+    expect(
+      parseCliArgs(['artifacts', 'download', 'artifact-1', '--timeout-ms', '600000']).options
+        .timeoutMs
+    ).toBe(600_000)
+    expect(() => parseCliArgs(['artifacts', 'list', 'session-1', '--timeout-ms', '0'])).toThrow(
+      'Invalid timeout: 0'
+    )
+    for (const subcommand of ['list', 'download']) {
+      expect(
+        parseCliArgs(['artifacts', subcommand, 'artifact-1', '--timeout-ms', '2147483647']).options
+          .timeoutMs
+      ).toBe(2_147_483_647)
+      expect(() =>
+        parseCliArgs(['artifacts', subcommand, 'artifact-1', '--timeout-ms', '2147483648'])
+      ).toThrow('Invalid timeout: 2147483648')
+    }
     expect(() => parseCliArgs(['run', '--cancel-on-timeout', '--wait'])).toThrow(
       '--cancel-on-timeout requires --timeout-ms.'
     )
@@ -755,6 +786,24 @@ describe('task CLI', () => {
     )
   })
 
+  it.each(['open-science-agent', 'claude-code', 'opencode', 'codex', 'codebuddy', 'pi'])(
+    'dispatches the supported framework %s without changing its identity',
+    async (framework) => {
+      const client = { updateAgentRouting: vi.fn().mockResolvedValue({ configured: {} }) }
+      await runTaskCommand(
+        parseCliArgs(['settings', 'agent-routing', 'update', '--framework', framework]),
+        { connect: vi.fn().mockResolvedValue(client), log: vi.fn(), stdinIsTTY: true }
+      )
+      expect(client.updateAgentRouting).toHaveBeenCalledWith({ framework })
+    }
+  )
+
+  it('rejects unknown framework identities', () => {
+    expect(() =>
+      parseCliArgs(['settings', 'agent-routing', 'update', '--framework', 'unknown-agent'])
+    ).toThrow('Invalid framework: unknown-agent')
+  })
+
   it('dispatches atomic configuration updates with their concurrency tokens', async () => {
     const client = {
       listProjects: vi.fn(listProjects),
@@ -786,10 +835,14 @@ describe('task CLI', () => {
       ]),
       deps
     )
-    expect(client.updateProjectSessionDefaults).toHaveBeenCalledWith('project-1', {
-      expectedUpdatedAt: 10,
-      patch: { permissionProfile: 'auto', memoryEnabled: null }
-    })
+    expect(client.updateProjectSessionDefaults).toHaveBeenCalledWith(
+      'project-1',
+      {
+        expectedUpdatedAt: 10,
+        patch: { permissionProfile: 'auto', memoryEnabled: null }
+      },
+      expect.any(Object)
+    )
 
     await runTaskCommand(
       parseCliArgs([
@@ -804,10 +857,14 @@ describe('task CLI', () => {
       ]),
       deps
     )
-    expect(client.updateSessionConfiguration).toHaveBeenCalledWith('session-1', {
-      expectedRevision: 4,
-      computeHosts: { enabled: ['ssh:alpha'], selected: ['ssh:alpha'] }
-    })
+    expect(client.updateSessionConfiguration).toHaveBeenCalledWith(
+      'session-1',
+      {
+        expectedRevision: 4,
+        computeHosts: { enabled: ['ssh:alpha'], selected: ['ssh:alpha'] }
+      },
+      expect.any(Object)
+    )
 
     await runTaskCommand(
       parseCliArgs([
@@ -826,18 +883,10 @@ describe('task CLI', () => {
     })
   })
 
-  it('sends Compute hosts only when the repeatable flag is present and prints authority JSON', async () => {
-    const authorityRun = {
-      id: 'run-compute',
-      sessionId: 'session-compute',
-      projectId: 'project-1',
-      status: 'running',
-      preferredComputeHostIds: ['ssh:authority'],
-      artifacts: []
-    }
+  it('submits selected Compute Hosts and returns the durable receipt', async () => {
     const client = {
       listProjects,
-      startRun: vi.fn().mockResolvedValue(authorityRun)
+      submitRun: acceptedSubmission('run-compute')
     }
     const log = vi.fn()
 
@@ -857,21 +906,27 @@ describe('task CLI', () => {
       { connect: vi.fn().mockResolvedValue(client), log, stdinIsTTY: true }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Research this.',
-      sessionId: 'session-1',
-      computeHostIds: ['ssh:alpha', 'ssh:beta', 'ssh:alpha']
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Research this.',
+        sessionId: 'session-1',
+        computeHostIds: ['ssh:alpha', 'ssh:beta', 'ssh:alpha']
+      },
+      expect.any(Object)
+    )
+    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+      requestId: client.submitRun.mock.calls[0][0],
+      runId: 'run-compute',
+      status: 'accepted'
     })
-    expect(JSON.parse(log.mock.calls[0][0]).preferredComputeHostIds).toEqual(['ssh:authority'])
   })
 
   it('clears inherited Compute Host access and selection for a new Session', async () => {
     const client = {
       listProjects,
-      startRun: vi
-        .fn()
-        .mockResolvedValue({ id: 'run-1', sessionId: 'session-1', status: 'running' })
+      submitRun: acceptedSubmission()
     }
 
     await runTaskCommand(
@@ -889,12 +944,16 @@ describe('task CLI', () => {
       { connect: vi.fn().mockResolvedValue(client), log: vi.fn(), stdinIsTTY: true }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Run locally.',
-      enabledComputeHostIds: [],
-      computeHostIds: []
-    })
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Run locally.',
+        enabledComputeHostIds: [],
+        computeHostIds: []
+      },
+      expect.any(Object)
+    )
   })
 
   it('rejects the startup sandbox option on other commands', () => {
@@ -904,7 +963,7 @@ describe('task CLI', () => {
   it('reads a prompt file, waits for completion, and emits one JSON result', async () => {
     const client = {
       listProjects,
-      startRun: vi.fn().mockResolvedValue({ id: 'run-1', status: 'running' }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -939,23 +998,32 @@ describe('task CLI', () => {
       }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Research this.',
-      cwd: resolve('workspace'),
-      permissionProfile: 'auto'
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Research this.',
+        cwd: resolve('workspace'),
+        permissionProfile: 'auto'
+      },
+      expect.any(Object)
+    )
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ returnOnAttention: true, timeoutMs: expect.any(Number) })
+    )
+    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+      status: 'completed',
+      output: 'Done',
+      timeoutMs: 10_000
     })
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1')
-    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({ status: 'completed', output: 'Done' })
     expect(log).toHaveBeenCalledTimes(1)
   })
 
   it('resolves an exact project name to its id before starting a run', async () => {
     const client = {
       listProjects: vi.fn(listProjects),
-      startRun: vi
-        .fn()
-        .mockResolvedValue({ id: 'run-1', sessionId: 'session-1', status: 'running' })
+      submitRun: acceptedSubmission()
     }
 
     await runTaskCommand(
@@ -972,10 +1040,14 @@ describe('task CLI', () => {
       { connect: vi.fn().mockResolvedValue(client), log: vi.fn(), stdinIsTTY: true }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Review these papers.'
-    })
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Review these papers.'
+      },
+      expect.any(Object)
+    )
   })
 
   it('requires an id when project names are duplicated', async () => {
@@ -984,7 +1056,7 @@ describe('task CLI', () => {
         { id: 'project-1', name: 'Research' },
         { id: 'project-2', name: 'Research' }
       ]),
-      startRun: vi.fn()
+      submitRun: vi.fn()
     }
 
     await expect(
@@ -1002,7 +1074,7 @@ describe('task CLI', () => {
         { connect: vi.fn().mockResolvedValue(client), stdinIsTTY: true }
       )
     ).rejects.toThrow('Project name is ambiguous: Research. Use a project ID.')
-    expect(client.startRun).not.toHaveBeenCalled()
+    expect(client.submitRun).not.toHaveBeenCalled()
   })
 
   it('forwards execution controls and can return on actionable Plan attention', async () => {
@@ -1012,11 +1084,7 @@ describe('task CLI', () => {
     }
     const client = {
       listProjects,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -1036,7 +1104,6 @@ describe('task CLI', () => {
           project: 'project-1',
           prompt: 'Plan this.',
           wait: true,
-          returnOnAttention: true,
           planFirst: true,
           autoReviewEnabled: true,
           specialist: 'literature-specialist',
@@ -1052,19 +1119,24 @@ describe('task CLI', () => {
       }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Plan this.',
-      turnIntent: 'plan-first',
-      autoReviewEnabled: true,
-      specialist: 'literature-specialist',
-      delegationPolicy: 'deny'
-    })
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1', {
-      returnOnAttention: true
-    })
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Plan this.',
+        turnIntent: 'plan-first',
+        autoReviewEnabled: true,
+        specialist: 'literature-specialist',
+        delegationPolicy: 'deny'
+      },
+      expect.any(Object)
+    )
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ returnOnAttention: true })
+    )
     expect(log).toHaveBeenCalledWith(
-      'Run is waiting for Plan approval: open-science plan approve session-1 --artifact-version plan-version --revision 4'
+      'Run is waiting for Plan approval: open-science plan show session-1 --json'
     )
   })
 
@@ -1093,13 +1165,11 @@ describe('task CLI', () => {
       getSession: vi.fn().mockResolvedValue({ id: 'session-1', status: 'idle' }),
       getRun: vi.fn().mockResolvedValue({ id: 'run-1', status: 'completed' }),
       cancelRun: vi.fn().mockResolvedValue({ id: 'run-1', status: 'cancelled' }),
-      listArtifacts: vi.fn().mockResolvedValue([{ id: 'artifact-1', name: 'report.md' }]),
-      downloadArtifact: vi.fn().mockResolvedValue(new Response('report'))
+      listArtifacts: vi.fn(artifactList)
     }
     const connect = vi.fn().mockResolvedValue(client)
     const log = vi.fn()
-    const writeDownload = vi.fn().mockResolvedValue(undefined)
-    const deps = { connect, log, writeDownload }
+    const deps = { connect, log }
 
     await runTaskCommand(
       { command: 'project', subcommand: 'list', options: { json: true, jsonl: false } },
@@ -1150,44 +1220,248 @@ describe('task CLI', () => {
       },
       deps
     )
+    expect(client.createProject).toHaveBeenCalledWith(
+      { name: 'Created', description: undefined },
+      expect.any(Object)
+    )
+    expect(client.getSession).toHaveBeenCalledWith('session-1', expect.any(Object))
+    expect(client.getRun).toHaveBeenCalledWith('run-1', expect.any(Object))
+    expect(client.cancelRun).toHaveBeenCalledWith('run-1', expect.any(Object))
+    expect(client.listArtifacts).toHaveBeenCalledWith('session-1', expect.any(Object))
+    expect(JSON.parse(log.mock.calls.at(-1)![0])).toEqual([
+      { downloadId: 'artifact-1', name: 'report.md' }
+    ])
+  })
+
+  it('uses the Artifact request budget for listing and download preflight, with CLI overrides', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'open-science-artifact-timeout-'))
+    try {
+      const client = {
+        listArtifacts: vi.fn().mockResolvedValue([{ id: 'artifact-1', name: 'report.md' }]),
+        downloadArtifact: vi.fn().mockResolvedValue(new Response('report'))
+      }
+      const deps = { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
+      await runTaskCommand(parseCliArgs(['artifacts', 'list', 'session-1', '--json']), deps)
+      expect(client.listArtifacts).toHaveBeenLastCalledWith(
+        'session-1',
+        expect.objectContaining({ timeoutMs: 300_000 })
+      )
+
+      await runTaskCommand(
+        parseCliArgs(['artifacts', 'list', 'session-1', '--timeout-ms', '120000', '--json']),
+        deps
+      )
+      expect(client.listArtifacts).toHaveBeenLastCalledWith(
+        'session-1',
+        expect.objectContaining({ timeoutMs: 120_000 })
+      )
+
+      await runTaskCommand(
+        parseCliArgs([
+          'artifacts',
+          'download',
+          'artifact-1',
+          '--session',
+          'session-1',
+          '--output',
+          join(directory, 'report.md'),
+          '--timeout-ms',
+          '600000',
+          '--json'
+        ]),
+        deps
+      )
+      expect(client.listArtifacts).toHaveBeenLastCalledWith(
+        'session-1',
+        expect.objectContaining({ timeoutMs: 600_000 })
+      )
+      expect(client.downloadArtifact).toHaveBeenCalledWith(
+        'artifact-1',
+        expect.objectContaining({ timeoutMs: 600_000 })
+      )
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('routes read-only literature commands and scopes their options', async () => {
+    const client = {
+      listProjects: vi.fn().mockResolvedValue([{ id: 'project-1', name: 'First review' }]),
+      searchLiterature: vi.fn().mockResolvedValue({
+        entries: [{ id: 'item-1', item: { title: 'Atlas' } }],
+        nextOffset: 20
+      }),
+      formatReferences: vi.fn().mockResolvedValue({
+        references: [{ itemId: 'item-1', reference: 'Doe (2020). Atlas.', inText: '(Doe, 2020)' }],
+        exports: { bibtex: '@article{}', ris: 'TY  - JOUR' }
+      })
+    }
+    const log = vi.fn()
+    const deps = { connect: vi.fn().mockResolvedValue(client), log }
+
     await runTaskCommand(
-      {
-        command: 'artifacts',
-        subcommand: 'download',
-        positionals: ['artifact-1'],
-        options: { output: 'report.md', json: true, jsonl: false }
-      },
+      parseCliArgs(['literature', 'search', 'cell', 'atlas', '--project', 'First review']),
+      deps
+    )
+    await runTaskCommand(
+      parseCliArgs(['literature', 'format', 'item-1', 'item-2', '--style', 'apa']),
       deps
     )
 
-    expect(client.createProject).toHaveBeenCalledWith({ name: 'Created', description: undefined })
-    expect(client.getSession).toHaveBeenCalledWith('session-1')
-    expect(client.getRun).toHaveBeenCalledWith('run-1')
-    expect(client.cancelRun).toHaveBeenCalledWith('run-1')
-    expect(client.listArtifacts).toHaveBeenCalledWith('session-1')
-    expect(client.downloadArtifact).toHaveBeenCalledWith('artifact-1')
-    expect(writeDownload).toHaveBeenCalledWith(expect.any(Response), 'report.md')
+    expect(client.searchLiterature).toHaveBeenCalledWith(
+      { query: 'cell atlas', projectId: 'project-1', limit: 20 },
+      expect.any(Object)
+    )
+    expect(client.formatReferences).toHaveBeenCalledWith(
+      { itemIds: ['item-1', 'item-2'], styleId: 'apa', locale: 'en-US' },
+      expect.any(Object)
+    )
+    expect(log.mock.calls.map(([line]) => line)).toEqual([
+      'item-1\tAtlas',
+      'More results: --offset 20',
+      'Doe (2020). Atlas.'
+    ])
+    expect(() => parseCliArgs(['literature', 'search', '--limit', '101'])).toThrow('Invalid limit')
+    expect(() => parseCliArgs(['literature', 'show', 'item-1', '--style', 'apa'])).toThrow(
+      '--style and --locale require literature format.'
+    )
+    expect(() => parseCliArgs(['project', 'list', '--offset', '1'])).toThrow(
+      '--limit and --offset require literature search.'
+    )
   })
 
-  it('preserves an existing artifact output when the download stream fails', async () => {
+  it('previews literature imports unless committed and maps trash to the lifecycle state', async () => {
+    const client = {
+      importLiterature: vi.fn().mockResolvedValue({
+        entries: [{ index: 0, status: 'ready', title: 'Atlas' }],
+        errors: [],
+        truncated: false
+      }),
+      setLiteratureLifecycle: vi.fn().mockResolvedValue({ itemIds: ['i1'], state: 'deleted' })
+    }
+    const log = vi.fn()
+    const deps = {
+      connect: vi.fn().mockResolvedValue(client),
+      log,
+      readStdin: vi.fn().mockResolvedValue('@article{a}')
+    }
+
+    await runTaskCommand(parseCliArgs(['literature', 'import', '-']), deps)
+    await runTaskCommand(parseCliArgs(['literature', 'trash', 'i1', '--json']), deps)
+
+    expect(client.importLiterature).toHaveBeenCalledWith(
+      { mode: 'preview', content: '@article{a}' },
+      expect.any(Object)
+    )
+    expect(log).toHaveBeenCalledWith(
+      'Preview only; nothing was saved. Re-run with --commit to import.'
+    )
+    expect(client.setLiteratureLifecycle).toHaveBeenCalledWith(
+      ['i1'],
+      'deleted',
+      expect.any(Object)
+    )
+    expect(() => parseCliArgs(['literature', 'import', 'refs.bib', '--project', 'p1'])).toThrow(
+      '--project requires literature import --commit.'
+    )
+    expect(() =>
+      parseCliArgs(['literature', 'import', 'refs.bib', '--duplicates', 'reuse'])
+    ).toThrow('--duplicates and --collection require literature import --commit.')
+    expect(() => parseCliArgs(['literature', 'search', '--commit'])).toThrow(
+      '--commit requires literature import.'
+    )
+  })
+
+  describe.each([
+    { label: '255-byte ASCII', filename: 'a'.repeat(252) + '.md', bytes: 255 },
+    { label: '254-byte Unicode', filename: '文'.repeat(8) + 'a'.repeat(227) + '.md', bytes: 254 }
+  ])('artifact downloads with $label filenames', ({ filename, bytes }) => {
+    it('downloads successfully to a new path', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
+      const output = join(directory, filename)
+      try {
+        expect(Buffer.byteLength(filename, 'utf8')).toBe(bytes)
+        const client = {
+          listArtifacts: artifactList,
+          downloadArtifact: vi.fn().mockResolvedValue(new Response('downloaded report'))
+        }
+
+        await runTaskCommand(
+          parseCliArgs([
+            'artifacts',
+            'download',
+            'artifact-1',
+            '--session',
+            'session-1',
+            '--output',
+            output,
+            '--json'
+          ]),
+          { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
+        )
+
+        expect(await readFile(output, 'utf8')).toBe('downloaded report')
+        expect(await readdir(directory)).toEqual([filename])
+      } finally {
+        await rm(directory, { recursive: true, force: true })
+      }
+    })
+
+    it('removes partial files on stream failure', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
+      const output = join(directory, filename)
+      try {
+        const failure = new Error('download interrupted')
+        let pullCount = 0
+        const response = new Response(
+          new ReadableStream({
+            async pull(controller) {
+              if (pullCount++ === 0) {
+                controller.enqueue(new TextEncoder().encode('partial replacement'))
+              } else {
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, 20))
+                controller.error(failure)
+              }
+            }
+          })
+        )
+        const client = {
+          listArtifacts: artifactList,
+          downloadArtifact: vi.fn().mockResolvedValue(response)
+        }
+
+        await expect(
+          runTaskCommand(
+            parseCliArgs([
+              'artifacts',
+              'download',
+              'artifact-1',
+              '--session',
+              'session-1',
+              '--output',
+              output,
+              '--json'
+            ]),
+            { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
+          )
+        ).rejects.toMatchObject({ details: { code: 'request_failed' } })
+
+        await expect(stat(output)).rejects.toMatchObject({ code: 'ENOENT' })
+        expect(await readdir(directory)).toEqual([])
+      } finally {
+        await rm(directory, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('refuses to replace an existing artifact output', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
     const output = join(directory, 'report.md')
     await writeFile(output, 'existing report')
-    const failure = new Error('download interrupted')
-    let pullCount = 0
-    const response = new Response(
-      new ReadableStream({
-        async pull(controller) {
-          if (pullCount++ === 0) {
-            controller.enqueue(new TextEncoder().encode('partial replacement'))
-          } else {
-            await new Promise((resolveDelay) => setTimeout(resolveDelay, 20))
-            controller.error(failure)
-          }
-        }
-      })
-    )
-    const client = { downloadArtifact: vi.fn().mockResolvedValue(response) }
+    const client = {
+      listArtifacts: artifactList,
+      downloadArtifact: vi.fn().mockResolvedValue(new Response('replacement report'))
+    }
 
     try {
       await expect(
@@ -1196,11 +1470,11 @@ describe('task CLI', () => {
             command: 'artifacts',
             subcommand: 'download',
             positionals: ['artifact-1'],
-            options: { output, json: true, jsonl: false }
+            options: { session: 'session-1', output, json: true, jsonl: false }
           },
           { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
         )
-      ).rejects.toBe(failure)
+      ).rejects.toMatchObject({ details: { code: 'delivery_target_exists' } })
 
       expect(await readFile(output, 'utf8')).toBe('existing report')
       expect(await readdir(directory)).toEqual(['report.md'])
@@ -1209,63 +1483,8 @@ describe('task CLI', () => {
     }
   })
 
-  it('replaces an existing artifact output after the complete download succeeds', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
-    const output = join(directory, 'report.md')
-    await writeFile(output, 'existing report')
-    const client = {
-      downloadArtifact: vi.fn().mockResolvedValue(new Response('replacement report'))
-    }
-
-    try {
-      await runTaskCommand(
-        {
-          command: 'artifacts',
-          subcommand: 'download',
-          positionals: ['artifact-1'],
-          options: { output, json: true, jsonl: false }
-        },
-        { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
-      )
-
-      expect(await readFile(output, 'utf8')).toBe('replacement report')
-      expect(await readdir(directory)).toEqual(['report.md'])
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
   it.runIf(process.platform !== 'win32')(
-    'preserves existing artifact output permissions after replacement',
-    async () => {
-      const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
-      const output = join(directory, 'report.md')
-      await writeFile(output, 'existing report')
-      await chmod(output, 0o600)
-      const client = {
-        downloadArtifact: vi.fn().mockResolvedValue(new Response('replacement report'))
-      }
-
-      try {
-        await runTaskCommand(
-          {
-            command: 'artifacts',
-            subcommand: 'download',
-            positionals: ['artifact-1'],
-            options: { output, json: true, jsonl: false }
-          },
-          { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
-        )
-
-        expect((await stat(output)).mode & 0o777).toBe(0o600)
-      } finally {
-        await rm(directory, { recursive: true, force: true })
-      }
-    }
-  )
-
-  it.runIf(process.platform !== 'win32')(
-    'follows an existing artifact output symlink',
+    'refuses an existing artifact output symlink',
     async () => {
       const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
       const target = join(directory, 'target.md')
@@ -1273,90 +1492,60 @@ describe('task CLI', () => {
       await writeFile(target, 'existing report')
       await symlink('target.md', output)
       const client = {
+        listArtifacts: artifactList,
         downloadArtifact: vi.fn().mockResolvedValue(new Response('replacement report'))
       }
 
       try {
-        await runTaskCommand(
-          {
-            command: 'artifacts',
-            subcommand: 'download',
-            positionals: ['artifact-1'],
-            options: { output, json: true, jsonl: false }
-          },
-          { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
-        )
+        await expect(
+          runTaskCommand(
+            {
+              command: 'artifacts',
+              subcommand: 'download',
+              positionals: ['artifact-1'],
+              options: { session: 'session-1', output, json: true, jsonl: false }
+            },
+            { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
+          )
+        ).rejects.toMatchObject({ details: { code: 'delivery_target_exists' } })
 
         expect(await readlink(output)).toBe('target.md')
-        expect(await readFile(target, 'utf8')).toBe('replacement report')
+        expect(await readFile(target, 'utf8')).toBe('existing report')
       } finally {
         await rm(directory, { recursive: true, force: true })
       }
     }
   )
 
-  it.runIf(process.platform !== 'win32')('follows a dangling artifact output symlink', async () => {
+  it.runIf(process.platform !== 'win32')('refuses a dangling artifact output symlink', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
     const target = join(directory, 'target.md')
     const output = join(directory, 'report.md')
     await symlink('target.md', output)
     const client = {
+      listArtifacts: artifactList,
       downloadArtifact: vi.fn().mockResolvedValue(new Response('downloaded report'))
     }
 
     try {
-      await runTaskCommand(
-        {
-          command: 'artifacts',
-          subcommand: 'download',
-          positionals: ['artifact-1'],
-          options: { output, json: true, jsonl: false }
-        },
-        { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
-      )
-
-      expect(await readlink(output)).toBe('target.md')
-      expect(await readFile(target, 'utf8')).toBe('downloaded report')
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  it.runIf(process.platform !== 'win32')(
-    'follows a 40-link artifact output symlink chain',
-    async () => {
-      const directory = await mkdtemp(join(tmpdir(), 'open-science-cli-download-'))
-      const target = join(directory, 'target.md')
-      const output = join(directory, 'link-0.md')
-      await writeFile(target, 'existing report')
-      for (let index = 39; index >= 0; index -= 1) {
-        await symlink(
-          index === 39 ? 'target.md' : `link-${index + 1}.md`,
-          join(directory, `link-${index}.md`)
-        )
-      }
-      const client = {
-        downloadArtifact: vi.fn().mockResolvedValue(new Response('replacement report'))
-      }
-
-      try {
-        await runTaskCommand(
+      await expect(
+        runTaskCommand(
           {
             command: 'artifacts',
             subcommand: 'download',
             positionals: ['artifact-1'],
-            options: { output, json: true, jsonl: false }
+            options: { session: 'session-1', output, json: true, jsonl: false }
           },
           { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
         )
+      ).rejects.toMatchObject({ details: { code: 'delivery_target_exists' } })
 
-        expect(await readlink(output)).toBe('link-1.md')
-        expect(await readFile(target, 'utf8')).toBe('replacement report')
-      } finally {
-        await rm(directory, { recursive: true, force: true })
-      }
+      expect(await readlink(output)).toBe('target.md')
+      await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await rm(directory, { recursive: true, force: true })
     }
-  )
+  })
 
   it('creates, updates, and clears persistent Project Agent Context without printing it', async () => {
     const projects = [
@@ -1425,19 +1614,22 @@ describe('task CLI', () => {
       dependencies
     )
 
-    expect(client.createProject).toHaveBeenCalledWith({
-      name: 'Created',
-      description: undefined,
-      agentContext: 'Always cite sources.'
-    })
-    expect(client.updateProject).toHaveBeenNthCalledWith(1, 'project-1', {
-      expectedUpdatedAt: 7,
-      agentContext: 'Prefer Python.'
-    })
-    expect(client.updateProject).toHaveBeenNthCalledWith(2, 'project-1', {
-      expectedUpdatedAt: 7,
-      agentContext: ''
-    })
+    expect(client.createProject).toHaveBeenCalledWith(
+      { name: 'Created', description: undefined, agentContext: 'Always cite sources.' },
+      expect.any(Object)
+    )
+    expect(client.updateProject).toHaveBeenNthCalledWith(
+      1,
+      'project-1',
+      { expectedUpdatedAt: 7, agentContext: 'Prefer Python.' },
+      expect.any(Object)
+    )
+    expect(client.updateProject).toHaveBeenNthCalledWith(
+      2,
+      'project-1',
+      { expectedUpdatedAt: 7, agentContext: '' },
+      expect.any(Object)
+    )
     expect(JSON.stringify(log.mock.calls)).not.toContain('Always cite sources.')
     expect(JSON.stringify(log.mock.calls)).not.toContain('Prefer Python.')
   })
@@ -1513,6 +1705,7 @@ describe('task CLI', () => {
         options: {
           ...outputOptions,
           artifactVersion: 'plan-version',
+          branchId: 'branch-1',
           revision: 2
         }
       },
@@ -1523,20 +1716,42 @@ describe('task CLI', () => {
         command: 'plan',
         subcommand: 'revise',
         positionals: ['session-1'],
-        options: { ...outputOptions, feedback: 'Split the validation step.' }
+        options: {
+          ...outputOptions,
+          artifactVersion: 'plan-version',
+          branchId: 'branch-1',
+          revision: 2,
+          feedback: 'Split the validation step.'
+        }
       },
       deps
     )
 
-    expect(client.getSessionPlan).toHaveBeenCalledWith('session-1')
-    expect(client.respondSessionPlan).toHaveBeenNthCalledWith(1, 'session-1', {
-      decision: 'approved',
-      artifactVersionId: 'plan-version',
-      expectedRevision: 2
-    })
-    expect(client.respondSessionPlan).toHaveBeenNthCalledWith(2, 'session-1', {
-      feedback: 'Split the validation step.'
-    })
+    expect(client.getSessionPlan).toHaveBeenCalledWith('session-1', expect.anything())
+    expect(client.respondSessionPlan).toHaveBeenNthCalledWith(
+      1,
+      'session-1',
+      {
+        decision: 'approved',
+        artifactVersionId: 'plan-version',
+        expectedRevision: 2,
+        expectedBranchId: 'branch-1',
+        source: 'user_relay'
+      },
+      expect.anything()
+    )
+    expect(client.respondSessionPlan).toHaveBeenNthCalledWith(
+      2,
+      'session-1',
+      {
+        feedback: 'Split the validation step.',
+        artifactVersionId: 'plan-version',
+        expectedRevision: 2,
+        expectedBranchId: 'branch-1',
+        source: 'user_relay'
+      },
+      expect.anything()
+    )
   })
 
   it('reads stdin, emits JSONL events, and sets a failed-run exit code', async () => {
@@ -1545,11 +1760,7 @@ describe('task CLI', () => {
       events: async function* () {
         yield PUBLIC_TERMINAL_FIXTURE
       },
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -1580,10 +1791,14 @@ describe('task CLI', () => {
       }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Research from stdin.'
-    })
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Research from stdin.'
+      },
+      expect.any(Object)
+    )
     expect(log.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
       PUBLIC_TERMINAL_FIXTURE,
       expect.objectContaining({ id: 'run-1', status: 'failed' })
@@ -1614,11 +1829,7 @@ describe('task CLI', () => {
         yield { type: 'run.event', data: { sessionId: providerSessionId, kind: 'tool' } }
         yield stableEvent
       },
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: stableSessionId,
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: stableSessionId,
@@ -1644,11 +1855,15 @@ describe('task CLI', () => {
       { connect: vi.fn().mockResolvedValue(client), stdinIsTTY: true, log }
     )
 
-    expect(client.startRun).toHaveBeenCalledWith({
-      project: 'project-1',
-      prompt: 'Continue research.',
-      sessionId: stableSessionId
-    })
+    expect(client.submitRun).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        project: 'project-1',
+        prompt: 'Continue research.',
+        sessionId: stableSessionId
+      },
+      expect.any(Object)
+    )
     expect(log.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
       stableEvent,
       expect.objectContaining({ id: 'run-1', sessionId: stableSessionId, status: 'completed' })
@@ -1669,11 +1884,7 @@ describe('task CLI', () => {
     const client = {
       listProjects,
       events,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -1691,7 +1902,7 @@ describe('task CLI', () => {
           project: 'project-1',
           prompt: 'Research this.',
           wait: true,
-          timeoutMs: 60_000,
+          timeoutMs: 30_000,
           json: false,
           jsonl: false
         }
@@ -1704,10 +1915,15 @@ describe('task CLI', () => {
       }
     )
 
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1', { timeoutMs: 60_000 })
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ timeoutMs: expect.any(Number) })
+    )
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeGreaterThan(0)
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeLessThanOrEqual(30_000)
     expect(warn.mock.calls.map(([message]) => message)).toEqual([
       'Run event history could not be fully replayed. Final Run state will still be read from Open-Science.',
-      'Run is waiting for approval. Approve the request in Open-Science Desktop or the Web UI.'
+      'Run is waiting for approval. Use list_interactions with this Run ID to review the request.'
     ])
   })
 
@@ -1744,11 +1960,7 @@ describe('task CLI', () => {
     const client = {
       listProjects,
       events,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockResolvedValue({
         id: 'run-1',
         sessionId: 'session-1',
@@ -1769,6 +1981,22 @@ describe('task CLI', () => {
       'Still waiting for the provider (10s elapsed).',
       'Done'
     ])
+  })
+
+  it('observes an existing Run even if the event stream is never ready', async () => {
+    const submitRun = vi.fn()
+    const getRun = vi.fn().mockResolvedValue(running)
+    const waitForRun = vi
+      .fn()
+      .mockResolvedValue({ ...running, status: 'completed', output: 'Done' })
+    const events = (): { ready: Promise<void> } => ({ ready: new Promise<void>(() => {}) })
+    const log = vi.fn()
+    await runTaskCommand(parseCliArgs(['run', 'wait', 'run-1', '--timeout-ms', '100']), {
+      connect: async () => ({ events, submitRun, getRun, waitForRun }),
+      log
+    })
+    expect(submitRun).not.toHaveBeenCalled()
+    expect(log).toHaveBeenCalledWith('Done')
   })
 
   it('stops only the CLI event wait when a timeout occurs by default', async () => {
@@ -1797,11 +2025,7 @@ describe('task CLI', () => {
     const client = {
       listProjects,
       events,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockRejectedValue(timeout),
       cancelRun: vi.fn()
     }
@@ -1821,9 +2045,21 @@ describe('task CLI', () => {
         },
         { connect: vi.fn().mockResolvedValue(client), stdinIsTTY: true }
       )
-    ).rejects.toBe(timeout)
+    ).rejects.toMatchObject({
+      details: {
+        code: 'timeout',
+        runId: 'run-1',
+        timeoutMs: 25,
+        next: [{ action: 'get_run', runId: 'run-1' }]
+      }
+    })
 
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1', { timeoutMs: 25 })
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ timeoutMs: expect.any(Number) })
+    )
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeGreaterThan(0)
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeLessThanOrEqual(25)
     expect(eventSignal?.aborted).toBe(true)
     expect(client.cancelRun).not.toHaveBeenCalled()
   })
@@ -1852,11 +2088,7 @@ describe('task CLI', () => {
     const client = {
       listProjects,
       events,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockImplementation(
         () =>
           new Promise((resolve) => {
@@ -1898,7 +2130,10 @@ describe('task CLI', () => {
       }
     )
 
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1')
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ returnOnAttention: true })
+    )
     expect(warn).toHaveBeenCalledWith(
       'Run event stream stopped: Open-Science event stream timed out after 30000 milliseconds. Final Run state will still be read from Open-Science.'
     )
@@ -1930,11 +2165,7 @@ describe('task CLI', () => {
     const client = {
       listProjects,
       events,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockImplementation(
         () =>
           new Promise((resolve) => {
@@ -1993,11 +2224,7 @@ describe('task CLI', () => {
     })
     const client = {
       listProjects,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockRejectedValue(timeout),
       cancelRun: vi.fn().mockResolvedValue({
         id: 'run-1',
@@ -2022,10 +2249,15 @@ describe('task CLI', () => {
         },
         { connect: vi.fn().mockResolvedValue(client), stdinIsTTY: true }
       )
-    ).rejects.toBe(timeout)
+    ).rejects.toMatchObject({ details: { code: 'timeout', runId: 'run-1' } })
 
-    expect(client.waitForRun).toHaveBeenCalledWith('run-1', { timeoutMs: 25 })
-    expect(client.cancelRun).toHaveBeenCalledWith('run-1')
+    expect(client.waitForRun).toHaveBeenCalledWith(
+      'run-1',
+      expect.objectContaining({ timeoutMs: expect.any(Number) })
+    )
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeGreaterThan(0)
+    expect(client.waitForRun.mock.calls[0][1].timeoutMs).toBeLessThanOrEqual(25)
+    expect(client.cancelRun).toHaveBeenCalledWith('run-1', expect.any(Object))
   })
 
   it('reports when cancellation after a wait timeout also fails', async () => {
@@ -2035,11 +2267,7 @@ describe('task CLI', () => {
     const cancelError = new Error('daemon disconnected')
     const client = {
       listProjects,
-      startRun: vi.fn().mockResolvedValue({
-        id: 'run-1',
-        sessionId: 'session-1',
-        status: 'running'
-      }),
+      submitRun: acceptedSubmission(),
       waitForRun: vi.fn().mockRejectedValue(timeout),
       cancelRun: vi.fn().mockRejectedValue(cancelError)
     }
@@ -2061,11 +2289,76 @@ describe('task CLI', () => {
         { connect: vi.fn().mockResolvedValue(client), stdinIsTTY: true }
       )
     ).rejects.toMatchObject({
-      code: 'timeout',
-      message: expect.stringContaining(
-        'Timed out waiting for run run-1. Server run cancellation also failed: daemon disconnected'
-      ),
-      cause: cancelError
+      details: {
+        code: 'timeout',
+        runId: 'run-1',
+        message: expect.stringContaining('cancellation was not confirmed')
+      }
+    })
+  })
+
+  it.each([[], ['--session', 'session-1']])(
+    'submits --otel-traces for one Run %j',
+    async (...sessionArgs) => {
+      const submitRun = acceptedSubmission()
+      await runTaskCommand(
+        parseCliArgs([
+          'run',
+          '--project',
+          'project-1',
+          '--prompt',
+          'Trace',
+          '--otel-traces',
+          '--json',
+          ...sessionArgs
+        ]),
+        {
+          connect: async () => ({ listProjects, submitRun }),
+          log: vi.fn(),
+          stdinIsTTY: true
+        }
+      )
+      expect(submitRun).toHaveBeenCalledWith(
+        expect.any(String),
+        {
+          project: 'project-1',
+          prompt: 'Trace',
+          otelTraces: true,
+          ...(sessionArgs.length ? { sessionId: 'session-1' } : {})
+        },
+        { signal: undefined }
+      )
+    }
+  )
+
+  it('limits --otel-traces to Run creation and avoids receipt lookup for unsupported hosts', async () => {
+    for (const args of [
+      ['run', 'status', 'r'],
+      ['run', 'wait', 'r'],
+      ['run', 'cancel', 'r'],
+      ['settings', 'agent-routing']
+    ]) {
+      expect(() => parseCliArgs([...args, '--otel-traces'])).toThrow(
+        '--otel-traces requires starting a run'
+      )
+    }
+    const message = 'Update the server before submitting.'
+    const submitRun = vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error(message), { code: 'unsupported_capability' }))
+    await expect(
+      runTaskCommand(
+        parseCliArgs(['run', '--project', 'project-1', '--prompt', 'Trace', '--otel-traces']),
+        {
+          connect: async () => ({ listProjects, submitRun }),
+          stdinIsTTY: true
+        }
+      )
+    ).rejects.toMatchObject({
+      details: {
+        code: 'unsupported_capability',
+        message: expect.stringContaining('does not support')
+      }
     })
   })
 
@@ -2141,262 +2434,6 @@ describe('task CLI', () => {
   })
 })
 
-describe('managed execution CLI', () => {
-  it('prints safe runtime diagnostics without starting or configuring an environment', async () => {
-    const result = {
-      available: false,
-      runtimes: [],
-      diagnostics: {
-        nativeServiceSupported: false,
-        issues: [
-          {
-            code: 'native_service_unsupported',
-            message: 'Managed local HTTP services currently require native macOS.',
-            action: 'Use a supported host for local-service plans.'
-          }
-        ]
-      }
-    }
-    const runtimes = vi.fn().mockResolvedValue(result)
-    const log = vi.fn()
-    await runTaskCommand(parseCliArgs(['execution', 'runtimes', '--json']), {
-      connect: async () => ({ execution: { runtimes } }),
-      log
-    })
-    expect(runtimes).toHaveBeenCalledExactlyOnceWith({})
-    expect(log).toHaveBeenCalledWith(JSON.stringify(result))
-  })
-
-  it('supports execution help without connecting to a service', () => {
-    expect(parseCliArgs(['execution', '--help']).options.help).toBe(true)
-    expect(parseCliArgs(['execution', 'run', '--help']).options.help).toBe(true)
-  })
-
-  it.each([
-    ['runtimes', 'runtimes'],
-    ['session-create', 'createSession'],
-    ['materials', 'inspectMaterials'],
-    ['offline-plans', 'inspectOfflinePlans'],
-    ['offline-run', 'executeOfflinePlan'],
-    ['prepare', 'prepare'],
-    ['run', 'execute'],
-    ['status', 'getOperation'],
-    ['wait', 'waitOperation'],
-    ['cancel', 'cancelOperation'],
-    ['environment', 'getEnvironment'],
-    ['release', 'releaseEnvironment'],
-    ['collect-outputs', 'collectOutputs'],
-    ['discard-outputs', 'discardOutputs']
-  ])('routes execution %s through the managed SDK', async (command, method) => {
-    const call = vi.fn().mockResolvedValue({ status: 'completed' })
-    const log = vi.fn()
-    const input = { projectId: 'project', sessionId: 'session', requestId: 'request' }
-    await runTaskCommand(
-      parseCliArgs(['execution', command, '--input-json', JSON.stringify(input), '--json']),
-      {
-        connect: async () => ({ execution: { [method]: call } }),
-        log
-      }
-    )
-    expect(call).toHaveBeenCalledWith(input)
-    expect(log).toHaveBeenCalledWith(JSON.stringify({ status: 'completed' }))
-  })
-
-  it('reads stdin and bounded wait returns the latest snapshot without cancellation', async () => {
-    const input = { projectId: 'project', sessionId: 'session', requestId: 'request' }
-    const execute = vi.fn().mockResolvedValue({ status: 'running' })
-    const waitOperation = vi.fn().mockResolvedValue({ status: 'running' })
-    const cancelOperation = vi.fn()
-    const log = vi.fn()
-    await runTaskCommand(
-      parseCliArgs(['execution', 'run', '--wait', '--timeout-ms', '10', '--json']),
-      {
-        connect: async () => ({ execution: { execute, waitOperation, cancelOperation } }),
-        readStdin: async () => JSON.stringify(input),
-        stdinIsTTY: false,
-        log
-      }
-    )
-    expect(execute).toHaveBeenCalledWith(input)
-    expect(waitOperation).toHaveBeenCalledWith({ ...input, timeoutMs: 10 })
-    expect(cancelOperation).not.toHaveBeenCalled()
-    expect(log).toHaveBeenCalledWith(JSON.stringify({ status: 'running' }))
-  })
-
-  it('waits for collection by its request identity without executing, cancelling or discarding', async () => {
-    const input = {
-      projectId: 'project',
-      sessionId: 'session',
-      environmentId: 'env',
-      collectionId: 'collection',
-      requestId: 'collect-1'
-    }
-    const collectOutputs = vi.fn().mockResolvedValue({ status: 'running' })
-    const waitOperation = vi.fn().mockResolvedValue({ status: 'running' })
-    const execute = vi.fn()
-    const cancelOperation = vi.fn()
-    const discardOutputs = vi.fn()
-    const log = vi.fn()
-    await runTaskCommand(
-      parseCliArgs([
-        'execution',
-        'collect-outputs',
-        '--input-json',
-        JSON.stringify(input),
-        '--wait',
-        '--timeout-ms',
-        '10',
-        '--json'
-      ]),
-      {
-        connect: async () => ({
-          execution: { collectOutputs, waitOperation, execute, cancelOperation, discardOutputs }
-        }),
-        log
-      }
-    )
-    expect(collectOutputs).toHaveBeenCalledExactlyOnceWith(input)
-    expect(waitOperation).toHaveBeenCalledExactlyOnceWith({
-      projectId: 'project',
-      sessionId: 'session',
-      requestId: 'collect-1',
-      timeoutMs: 10
-    })
-    expect(execute).not.toHaveBeenCalled()
-    expect(cancelOperation).not.toHaveBeenCalled()
-    expect(discardOutputs).not.toHaveBeenCalled()
-    expect(log).toHaveBeenCalledWith(JSON.stringify({ status: 'running' }))
-  })
-
-  it('reads a request file and rejects malformed or non-object inputs before dispatch', async () => {
-    const prepare = vi.fn().mockResolvedValue({ state: 'ready' })
-    const readFile = vi.fn().mockResolvedValue('{}')
-    await runTaskCommand(parseCliArgs(['execution', 'prepare', '--input-file', 'request.json']), {
-      connect: async () => ({ execution: { prepare } }),
-      readFile,
-      log: vi.fn()
-    })
-    expect(readFile).toHaveBeenCalledWith(resolve('request.json'))
-    for (const input of ['not json', '[]', 'null', '1']) {
-      await expect(
-        runTaskCommand(parseCliArgs(['execution', 'prepare', '--input-json', input]), {
-          connect: async () => ({ execution: { prepare } })
-        })
-      ).rejects.toBeInstanceOf(CliUsageError)
-    }
-    expect(prepare).toHaveBeenCalledOnce()
-  })
-
-  it.each([
-    ['execution', 'run', '--wait', '--timeout-ms', '60001'],
-    ['execution', 'run', '--wait', '--timeout-ms', '10', '--cancel-on-timeout'],
-    ['execution', 'prepare', '--wait'],
-    ['execution', 'discard-outputs', '--wait'],
-    ['execution', 'collect-outputs', '--wait', '--timeout-ms', '60001'],
-    ['execution', 'collect-outputs', '--wait', '--cancel-on-timeout'],
-    ['execution', 'unknown'],
-    ['execution', 'run', '--input-json', '{}', '--input-file', 'input.json'],
-    ['project', 'list', '--input-json', '{}'],
-    ['execution', 'prepare', 'extra']
-  ])('rejects incompatible execution arguments %j', (...args) => {
-    expect(() => parseCliArgs(args)).toThrow(CliUsageError)
-  })
-})
-
-describe('package transfer CLI', () => {
-  it.each([
-    ['preflight-import', 'preflightImport'],
-    ['commit-import', 'commitImport'],
-    ['cancel-import', 'cancelImport'],
-    ['export', 'export']
-  ])('dispatches package %s only when explicitly requested', async (command, method) => {
-    const call = vi.fn().mockResolvedValue({ preflightId: 'preview' })
-    const log = vi.fn()
-    const input = { filePath: '/research.science', target: { projectId: 'project' } }
-    await runTaskCommand(
-      parseCliArgs(['package', command, '--input-json', JSON.stringify(input), '--json']),
-      {
-        connect: async () => ({ packages: { [method]: call } }),
-        log
-      }
-    )
-    expect(call).toHaveBeenCalledExactlyOnceWith(input)
-    expect(log).toHaveBeenCalledWith(JSON.stringify({ preflightId: 'preview' }))
-  })
-
-  it('accepts request files and stdin without reading the named archive in the CLI', async () => {
-    const input = { filePath: '/research.science', target: { projectId: 'project' } }
-    const preflightImport = vi.fn().mockResolvedValue({ preflightId: 'preview' })
-    const readFile = vi.fn().mockResolvedValue(JSON.stringify(input))
-    const deps = {
-      connect: async () => ({ packages: { preflightImport } }),
-      readFile,
-      log: vi.fn(),
-      readStdin: async () => JSON.stringify(input),
-      stdinIsTTY: false
-    }
-    await runTaskCommand(
-      parseCliArgs(['package', 'preflight-import', '--input-file', 'request.json']),
-      deps
-    )
-    expect(readFile).toHaveBeenCalledExactlyOnceWith(resolve('request.json'))
-    await runTaskCommand(parseCliArgs(['package', 'preflight-import']), deps)
-    expect(preflightImport).toHaveBeenCalledTimes(2)
-    for (const malformed of ['null', '[]', 'not json'])
-      await expect(
-        runTaskCommand(
-          parseCliArgs(['package', 'preflight-import', '--input-json', malformed]),
-          deps
-        )
-      ).rejects.toBeInstanceOf(CliUsageError)
-    expect(preflightImport).toHaveBeenCalledTimes(2)
-    await expect(
-      runTaskCommand(parseCliArgs(['package', 'preflight-import']), { ...deps, stdinIsTTY: true })
-    ).rejects.toThrow('Provide package JSON')
-  })
-
-  it('shows help and rejects ambiguous or implicit commit arguments', () => {
-    expect(parseCliArgs(['package', '--help']).options.help).toBe(true)
-    for (const args of [
-      ['package', 'import'],
-      ['package', 'commit-import', '--wait'],
-      ['package', 'export', 'file.science'],
-      ['package', 'export', '--input-json', '{}', '--input-file', 'file.json']
-    ])
-      expect(() => parseCliArgs(args)).toThrow(CliUsageError)
-  })
-})
-
-it('forwards package timeout and retry identity without implicitly cancelling a transfer', async () => {
-  const preflightImport = vi.fn().mockResolvedValue({ preflightId: 'review' })
-  await runTaskCommand(
-    parseCliArgs([
-      'package',
-      'preflight-import',
-      '--input-json',
-      '{}',
-      '--timeout-ms',
-      '120000',
-      '--idempotency-key',
-      'inspect-1'
-    ]),
-    {
-      connect: async () => ({ packages: { preflightImport } }),
-      log: vi.fn()
-    }
-  )
-  expect(preflightImport).toHaveBeenCalledExactlyOnceWith(
-    {},
-    { timeoutMs: 120000, idempotencyKey: 'inspect-1' }
-  )
-  expect(() =>
-    parseCliArgs(['package', 'export', '--cancel-on-timeout', '--timeout-ms', '10'])
-  ).toThrow(CliUsageError)
-  expect(() => parseCliArgs(['execution', 'prepare', '--idempotency-key', 'key'])).toThrow(
-    CliUsageError
-  )
-})
-
 describe('Session package CLI', () => {
   it('requires confirmation and rejects conflicting destinations', () => {
     expect(() => parseCliArgs(['session', 'import', 'input.science'])).toThrow(
@@ -2415,92 +2452,42 @@ describe('Session package CLI', () => {
       ])
     ).toThrow('Use only one of --project and --new-project.')
   })
-
-  it('passes resolved paths, destinations and transfer deadlines to the SDK', async () => {
-    const client = {
-      listProjects: vi.fn().mockResolvedValue([{ id: 'project-1', name: 'Research' }]),
-      exportSessionPackage: vi.fn().mockResolvedValue({ saved: true }),
-      importSessionPackage: vi
-        .fn()
-        .mockResolvedValue({ projectId: 'project-2', sessionId: 'session-2' })
-    }
-    const deps = { connect: vi.fn().mockResolvedValue(client), log: vi.fn() }
-    await runTaskCommand(
-      parseCliArgs([
-        'session',
-        'export',
-        'session-1',
-        '--project',
-        'Research',
-        '--output',
-        'out.science',
-        '--timeout-ms',
-        '7200000'
-      ]),
-      deps
-    )
-    expect(client.exportSessionPackage).toHaveBeenCalledWith(
-      'project-1',
-      'session-1',
-      resolve('out.science'),
-      { timeoutMs: 7200000 }
-    )
-    for (const [flags, target] of [
-      [[], {}],
-      [['--project', 'Research'], { projectId: 'project-1' }],
-      [['--new-project', 'Restored'], { projectName: 'Restored' }]
-    ] as const) {
-      await runTaskCommand(
-        parseCliArgs([
-          'session',
-          'import',
-          'in.science',
-          '--non-interactive',
-          '--timeout-ms',
-          '7200000',
-          ...flags
-        ]),
-        deps
-      )
-      expect(client.importSessionPackage).toHaveBeenLastCalledWith(
-        target,
-        resolve('in.science'),
-        { nonInteractive: true },
-        { timeoutMs: 7200000 }
-      )
-    }
-  })
 })
 
 describe('service interruption results', () => {
   it.each(['ready', 'create'])(
-    'releases event resources when stream %s fails before submission',
+    'keeps submission available when the advisory event stream %s fails',
     async (phase) => {
       const failure = Object.assign(new Error('Event stream setup failed.'), { code: 'timeout' })
       let signal: AbortSignal | undefined
       const release = vi.fn().mockResolvedValue({ done: true })
-      const startRun = vi.fn()
-      await expect(
-        runTaskCommand(
-          parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--wait']),
-          {
-            connect: async () => ({
-              listProjects,
-              startRun,
-              events: (options: { signal: AbortSignal }) => {
-                signal = options.signal
-                if (phase === 'create') throw failure
-                return { ready: Promise.reject(failure), return: release }
-              }
-            }),
-            stdinIsTTY: true
-          }
-        )
-      ).rejects.toBe(failure)
+      const submitRun = acceptedSubmission()
+      const waitForRun = vi.fn().mockResolvedValue({
+        ...running,
+        status: 'completed',
+        output: 'Done'
+      })
+      const log = vi.fn()
+      await runTaskCommand(
+        parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--wait']),
+        {
+          connect: async () => ({
+            listProjects,
+            submitRun,
+            waitForRun,
+            events: (options: { signal: AbortSignal }) => {
+              signal = options.signal
+              if (phase === 'create') throw failure
+              return { ready: Promise.reject(failure), return: release }
+            }
+          }),
+          stdinIsTTY: true,
+          log
+        }
+      )
       expect(signal?.aborted).toBe(true)
-      expect(startRun).not.toHaveBeenCalled()
-      expect(failure).not.toHaveProperty('completionStatus')
-      expect(failure).not.toHaveProperty('runId')
+      expect(submitRun).toHaveBeenCalledOnce()
+      expect(log).toHaveBeenCalledWith('Done')
       if (phase === 'ready') expect(release).toHaveBeenCalledOnce()
     }
   )
@@ -2510,16 +2497,14 @@ describe('service interruption results', () => {
       code: 'command-unavailable',
       status: 503
     })
-    const startRun = vi
-      .fn()
-      .mockResolvedValue({ id: 'run-accepted', sessionId: 'session-1', status: 'running' })
+    const submitRun = acceptedSubmission('run-accepted')
     await expect(
       runTaskCommand(
         parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--wait', '--json']),
         {
           connect: async () => ({
             listProjects,
-            startRun,
+            submitRun,
             waitForRun: async () => {
               throw failure
             }
@@ -2528,12 +2513,9 @@ describe('service interruption results', () => {
         }
       )
     ).rejects.toMatchObject({
-      code: 'command-unavailable',
-      status: 503,
-      runId: 'run-accepted',
-      completionStatus: 'unconfirmed'
+      details: { code: 'request_failed', runId: 'run-accepted', completionStatus: 'unconfirmed' }
     })
-    expect(startRun).toHaveBeenCalledOnce()
+    expect(submitRun).toHaveBeenCalledOnce()
     const error = vi.fn(),
       setExitCode = vi.fn()
     reportCliError(failure, ['run', '--json'], { error, setExitCode })
@@ -2546,85 +2528,88 @@ describe('service interruption results', () => {
       code: 'command-unavailable',
       status: 503
     })
-    const startRun = vi.fn().mockRejectedValue(failure)
+    failure.completionStatus = 'submission-unconfirmed'
+    const submitRun = vi.fn().mockRejectedValue(failure)
     await expect(
       runTaskCommand(parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--json']), {
-        connect: async () => ({ listProjects, startRun }),
+        connect: async () => ({ listProjects, submitRun }),
         stdinIsTTY: true
       })
-    ).rejects.toBe(failure)
-    expect(failure).not.toHaveProperty('completionStatus')
-    expect(failure).not.toHaveProperty('runId')
-    expect(startRun).toHaveBeenCalledOnce()
+    ).rejects.toMatchObject({
+      details: { code: 'request_failed', completionStatus: 'submission-unconfirmed' }
+    })
+    expect(submitRun).toHaveBeenCalledOnce()
   })
 
-  it('returns nonzero for a cancelled wait while keeping a successful cancel command successful', async () => {
-    const cancelled = { id: 'run-1', sessionId: 'session-1', status: 'cancelled' }
-    const client = {
-      listProjects,
-      startRun: async () => ({ ...cancelled, status: 'running' }),
-      waitForRun: async () => cancelled,
-      cancelRun: async () => cancelled
-    }
-    const setExitCode = vi.fn(),
-      log = vi.fn()
-    await runTaskCommand(
-      parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--wait', '--json']),
-      {
+  it.each([false, true])(
+    'returns nonzero for cancelled waiting (reattach=%s) while keeping cancel successful',
+    async (reattach) => {
+      const cancelled = { id: 'run-1', sessionId: 'session-1', status: 'cancelled' }
+      const client = {
+        listProjects,
+        submitRun: acceptedSubmission(),
+        waitForRun: async () => cancelled,
+        cancelRun: async () => cancelled
+      }
+      const setExitCode = vi.fn(),
+        log = vi.fn()
+      await runTaskCommand(
+        parseCliArgs(
+          reattach
+            ? ['run', 'wait', 'run-1', '--json']
+            : ['run', '--project', 'Research', '--prompt', 'work', '--wait', '--json']
+        ),
+        {
+          connect: async () => client,
+          stdinIsTTY: true,
+          setExitCode,
+          log
+        }
+      )
+      expect(client.submitRun).toHaveBeenCalledTimes(reattach ? 0 : 1)
+      expect(setExitCode).toHaveBeenCalledExactlyOnceWith(1)
+      setExitCode.mockClear()
+      await runTaskCommand(parseCliArgs(['run', 'cancel', 'run-1', '--json']), {
         connect: async () => client,
-        stdinIsTTY: true,
         setExitCode,
         log
-      }
-    )
-    expect(setExitCode).toHaveBeenCalledExactlyOnceWith(1)
-    setExitCode.mockClear()
-    await runTaskCommand(parseCliArgs(['run', 'cancel', 'run-1', '--json']), {
-      connect: async () => client,
-      setExitCode,
-      log
-    })
-    expect(setExitCode).not.toHaveBeenCalled()
-  })
-
-  it.each(['text', 'json'])('explains submit-only Plan attention in %s output', async (format) => {
-    const started = {
-      id: 'run-1',
-      sessionId: 'session-1',
-      status: 'running',
-      attention: { kind: 'plan-approval', plan: { artifactVersionId: 'plan-1', revision: 1 } }
-    }
-    const log = vi.fn()
-    await runTaskCommand(
-      parseCliArgs([
-        'run',
-        '--project',
-        'Research',
-        '--prompt',
-        'work',
-        ...(format === 'text' ? [] : [`--${format}`])
-      ]),
-      {
-        connect: async () => ({ listProjects, startRun: async () => started }),
-        stdinIsTTY: true,
-        log
-      }
-    )
-    if (format === 'text') {
-      expect(log).toHaveBeenCalledWith(expect.stringContaining('waiting for Plan approval'))
-      expect(log).toHaveBeenCalledWith(
-        expect.stringContaining('Exiting the App may interrupt this work')
-      )
-    } else {
-      expect(log).toHaveBeenCalledOnce()
-      expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
-        id: 'run-1',
-        submissionStatus: 'submitted-not-completed',
-        next: ['run', 'status', 'run-1'],
-        notice: expect.stringContaining('Exiting the App')
       })
+      expect(setExitCode).not.toHaveBeenCalled()
     }
-  })
+  )
+
+  it.each(['text', 'json'])(
+    'returns a durable receipt for a submit-only Run in %s output',
+    async (format) => {
+      const submitRun = acceptedSubmission()
+      const log = vi.fn()
+      await runTaskCommand(
+        parseCliArgs([
+          'run',
+          '--project',
+          'Research',
+          '--prompt',
+          'work',
+          ...(format === 'text' ? [] : [`--${format}`])
+        ]),
+        {
+          connect: async () => ({ listProjects, submitRun }),
+          stdinIsTTY: true,
+          log
+        }
+      )
+      if (format === 'text') {
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('Submission accepted'))
+      } else {
+        expect(log).toHaveBeenCalledOnce()
+        expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+          requestId: expect.any(String),
+          runId: 'run-1',
+          status: 'accepted'
+        })
+      }
+    }
+  )
 
   it.each([true, false])(
     'reports an unconfirmed result without fabricating an ID (submitted=%s)',
@@ -2634,32 +2619,31 @@ describe('service interruption results', () => {
       })
       const client = {
         listProjects,
-        startRun: submitted
-          ? vi
-              .fn()
-              .mockResolvedValue({ id: 'run-observed', sessionId: 'session-1', status: 'running' })
-          : vi.fn().mockRejectedValue(failure),
+        submitRun: submitted
+          ? acceptedSubmission('run-observed')
+          : vi.fn().mockRejectedValue({ ...failure, completionStatus: 'submission-unconfirmed' }),
         waitForRun: vi.fn().mockRejectedValue(failure)
       }
-      await expect(
-        runTaskCommand(
+      let caught
+      try {
+        await runTaskCommand(
           parseCliArgs(['run', '--project', 'Research', '--prompt', 'work', '--wait', '--json']),
-          {
-            connect: async () => client,
-            stdinIsTTY: true
-          }
+          { connect: async () => client, stdinIsTTY: true }
         )
-      ).rejects.toBe(failure)
-      expect(failure).toMatchObject({
-        code: 'daemon_unavailable',
-        completionStatus: submitted ? 'unconfirmed' : 'submission-unconfirmed'
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({
+        details: {
+          code: 'daemon_unavailable',
+          completionStatus: submitted ? 'unconfirmed' : 'submission-unconfirmed'
+        }
       })
-      if (submitted) expect(failure).toHaveProperty('runId', 'run-observed')
-      else expect(failure).not.toHaveProperty('runId')
-      expect(client.startRun).toHaveBeenCalledOnce()
+      if (submitted) expect(client.waitForRun).toHaveBeenCalledOnce()
+      else expect(client.waitForRun).not.toHaveBeenCalled()
       const error = vi.fn()
       const setExitCode = vi.fn()
-      reportCliError(failure, ['run', '--json'], { error, setExitCode })
+      reportCliError(caught, ['run', '--json'], { error, setExitCode })
       expect(JSON.parse(error.mock.calls[0][0]).error.completionStatus).toBe(
         submitted ? 'unconfirmed' : 'submission-unconfirmed'
       )
@@ -2674,7 +2658,7 @@ describe('service interruption results', () => {
         ready: Promise.resolve(),
         [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) })
       }),
-      startRun: async () => ({ id: 'run-1', sessionId: 'session-1', status: 'running' }),
+      submitRun: acceptedSubmission(),
       waitForRun: async () => ({
         id: 'run-1',
         sessionId: 'session-1',
@@ -2762,34 +2746,37 @@ describe('local service CLI status', () => {
     }
   )
 
-  it('waits for the accepted owner rather than reporting stopped from a stale discovery PID', async () => {
-    let clock = 0
-    const oldState = { pid: 11111, port: 12345, configRoot: '/private-fixture' }
-    const generation = 'd1ed69cd-9883-452a-9ddd-e67c4a530a1e'
-    const serviceGeneration = '042a3798-beda-4e60-9d8a-179223668d45'
-    const service = {
-      pid: 22222,
-      generation,
-      lifetime: {
-        version: 1,
-        generation: serviceGeneration,
-        stopping: true,
-        explicit: false,
-        apps: 0
-      },
-      identity: {
-        configRoot: oldState.configRoot,
+  it.each([undefined, 25_000])(
+    'observes the accepted owner through the auth-aware stop window: %s',
+    async (exitAfter) => {
+      let clock = 0
+      const oldState = { pid: 11111, port: 12345, configRoot: '/private-fixture' }
+      const generation = 'd1ed69cd-9883-452a-9ddd-e67c4a530a1e'
+      const serviceGeneration = '042a3798-beda-4e60-9d8a-179223668d45'
+      const service = {
         pid: 22222,
         generation,
-        serviceGeneration,
-        birthToken: 'birth-B',
-        version: '9.2.1'
+        lifetime: {
+          version: 1,
+          generation: serviceGeneration,
+          stopping: true,
+          explicit: false,
+          apps: 0
+        },
+        identity: {
+          configRoot: oldState.configRoot,
+          pid: 22222,
+          generation,
+          serviceGeneration,
+          birthToken: 'birth-B',
+          version: '9.2.1'
+        }
       }
-    }
-    const isAlive = vi.fn((pid) => pid === service.pid)
-    const log = vi.fn()
-    await expect(
-      stopCommand(
+      const isAlive = vi.fn(
+        (pid) => pid === service.pid && (exitAfter === undefined || clock < exitAfter)
+      )
+      const log = vi.fn()
+      const stopping = stopCommand(
         { json: true },
         {
           findServiceState: async () => oldState,
@@ -2805,11 +2792,19 @@ describe('local service CLI status', () => {
             JSON.stringify({ generation, pid: service.pid, birthToken: 'birth-B' })
         }
       )
-    ).rejects.toMatchObject({ code: 'service_stop_unconfirmed' })
-    expect(isAlive).toHaveBeenCalledWith(service.pid)
-    expect(log).not.toHaveBeenCalled()
-    expect(clock).toBe(22_000)
-  })
+      if (exitAfter === undefined)
+        await expect(stopping).rejects.toMatchObject({ code: 'service_stop_unconfirmed' })
+      else await expect(stopping).resolves.toBeUndefined()
+      expect(isAlive).toHaveBeenCalledWith(service.pid)
+      if (exitAfter === undefined) expect(log).not.toHaveBeenCalled()
+      else
+        expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+          result: 'stopped',
+          pid: service.pid
+        })
+      expect(clock).toBe(exitAfter ?? 42_000)
+    }
+  )
 
   it('reports a live but unreachable service as unknown rather than stopped', async () => {
     const state = { pid: 12345, port: 12345, configRoot: '/private-fixture' }

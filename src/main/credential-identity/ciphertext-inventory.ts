@@ -1,31 +1,29 @@
+import { PROTECTED_STRING_PREFIX } from './protected-string-format'
+import {
+  decodeRayTokenDocument,
+  rayTokenFileName,
+  rayTokenDocumentMaxBytes
+} from './ray-token-document'
+import { computeAccountFileNames, decodeComputeAccountDocument } from './compute-account-document'
 import { decodeDeviceCredentialsDocument } from '../settings/device-credentials-codec'
 import { validateSettingsDocumentShape } from '../settings/document-shape'
 import { settingsDocumentReadError } from '../settings/document-read-error'
-import { researchExecutionProfileDocumentSchema } from '../research-execution-profiles/document'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { withReadOnlySqliteSnapshot as database } from './sqlite-snapshot'
 import { CredentialIdentityError } from './selection'
-import type { CredentialCiphertext } from './cipher-contract'
-import type { SecureStorageCipher } from '../secure-storage'
 import {
   CredentialInventoryFailure,
   credentialSystemCode,
   type InventoryDiagnostic
 } from './diagnostic'
 
-const PROTECTED_PREFIX = 'open-science:protected:v1:'
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
-
-export type { CredentialCiphertext } from './cipher-contract'
 
 // Read the original documents directly: the normal durable store may promote crash-recovery temps
 // or sanitize fields. Neither action is allowed before the selected key proves it can read them.
-export const readCredentialCiphertexts = (options: {
-  configRoot: string
-  profilePath: string
-}): CredentialCiphertext[] => {
-  const values: CredentialCiphertext[] = []
+const readCiphertexts = (options: { configRoot: string; profilePath?: string }): Buffer[] => {
+  const values: Buffer[] = []
   let source: InventoryDiagnostic['source'] = 'configuration'
   let stage: InventoryDiagnostic['stage'] = 'read-files'
   function fail(reason: InventoryDiagnostic['reason'], message: string): never {
@@ -42,19 +40,23 @@ export const readCredentialCiphertexts = (options: {
     const bytes = Buffer.from(encoded, 'base64')
     if (!bytes.length || bytes.toString('base64') !== encoded)
       fail('invalid-ciphertext', 'Invalid ciphertext reference')
-    values.push({ kind: 'application', value: bytes })
+    values.push(bytes)
   }
   const collectDocument = (contents: string, name: string): void => {
+    if (name === rayTokenFileName) {
+      for (const { sealed } of decodeRayTokenDocument(contents).entries)
+        collectRef(sealed, PROTECTED_STRING_PREFIX)
+      return
+    }
+    if (name !== 'settings.json' && name !== 'credentials.json') {
+      const account = decodeComputeAccountDocument(contents)
+      if (account.source === 'managed') collectRef(account.sealed, PROTECTED_STRING_PREFIX)
+      return
+    }
     const value: unknown =
       name === 'credentials.json' ? decodeDeviceCredentialsDocument(contents) : JSON.parse(contents)
     if (name === 'settings.json') validateSettingsDocumentShape(value)
     const document = record(value)
-    if (name === 'research-execution-profiles.json') {
-      const profiles = researchExecutionProfileDocumentSchema.parse(value)
-      for (const profile of profiles.profiles)
-        for (const reference of Object.values(profile.credentialRefs)) collectRef(reference)
-      return
-    }
     if (name === 'credentials.json') {
       for (const item of list(document.credentials)) {
         const credential = record(item)
@@ -71,9 +73,13 @@ export const readCredentialCiphertexts = (options: {
     for (const provider of list(document.providers)) collectRef(record(provider).keyRef)
     for (const service of list(record(document.classification).services))
       collectRef(record(service).keyRef)
+    for (const service of list(document.imageServices)) collectRef(record(service).keyRef)
     const connectors = record(document.connectors)
     collectRef(connectors.ncbiApiKeyRef)
     collectRef(connectors.openAlexApiKeyRef)
+    // Retain retired refs in the startup inventory until an explicit migration removes them from
+    // settings.json. They are no longer exposed or writable, but skipping them could select a new
+    // credential identity before the encrypted legacy value is safely discarded.
     collectRef(connectors.semanticScholarApiKeyRef)
     for (const item of list(connectors.customMcpServers)) {
       const server = record(item)
@@ -95,7 +101,7 @@ export const readCredentialCiphertexts = (options: {
       'lastPollError',
       'harvestError'
     ])
-      collectRef(row[field], PROTECTED_PREFIX)
+      collectRef(row[field], PROTECTED_STRING_PREFIX)
     for (const field of [
       'resourceRequest',
       'inputManifest',
@@ -109,11 +115,11 @@ export const readCredentialCiphertexts = (options: {
       const container: unknown = JSON.parse(value)
       if (Array.isArray(container)) {
         if (container.length === 2 && container[0] === 'open-science:protected-json:v1')
-          collectRef(container[1], PROTECTED_PREFIX)
+          collectRef(container[1], PROTECTED_STRING_PREFIX)
       } else {
         const object = record(container)
         if (Object.keys(object).length === 1)
-          collectRef(object['open-science:protected-json:v1'], PROTECTED_PREFIX)
+          collectRef(object['open-science:protected-json:v1'], PROTECTED_STRING_PREFIX)
       }
     }
   }
@@ -123,23 +129,21 @@ export const readCredentialCiphertexts = (options: {
       for (const name of [
         'settings.json',
         'credentials.json',
-        'research-execution-profiles.json'
+        ...Object.values(computeAccountFileNames),
+        rayTokenFileName
       ]) {
-        source =
-          name === 'settings.json'
-            ? 'settings'
-            : name === 'credentials.json'
-              ? 'credentials'
-              : 'configuration'
+        source = name === 'settings.json' ? 'settings' : 'credentials'
         stage = 'read-files'
         if (entries.some((entry) => entry.startsWith(`${name}.`) && entry.endsWith('.tmp')))
           fail('pending-document', 'Pending credential document requires recovery')
         const path = join(options.configRoot, name)
         if (!existsSync(path)) continue
         try {
-          const limit =
-            name === 'research-execution-profiles.json' ? 8 * 1024 * 1024 : MAX_DOCUMENT_BYTES
-          if (statSync(path).size > limit) fail('too-large', 'Credential document is too large')
+          if (
+            statSync(path).size >
+            (name === rayTokenFileName ? rayTokenDocumentMaxBytes : MAX_DOCUMENT_BYTES)
+          )
+            fail('too-large', 'Credential document is too large')
           const contents = readFileSync(path, 'utf8')
           stage = 'parse-document'
           collectDocument(contents, name)
@@ -172,7 +176,7 @@ export const readCredentialCiphertexts = (options: {
         for (const row of db.prepare('SELECT ciphertext FROM ComputeCredential').iterate()) {
           if (!(row.ciphertext instanceof Uint8Array))
             fail('invalid-ciphertext', 'Invalid compute ciphertext')
-          values.push({ kind: 'application', value: Buffer.from(row.ciphertext) })
+          values.push(Buffer.from(row.ciphertext))
         }
       }
       if (tables.has('ComputeJob')) {
@@ -197,6 +201,7 @@ export const readCredentialCiphertexts = (options: {
         }
       }
     })
+    if (options.profilePath === undefined) return values
     // Electron stores persistent partitions alongside its default profile. Opening either in
     // Chromium before this check can discard cookies which the newly selected key cannot decrypt.
     const profiles = [options.profilePath]
@@ -214,28 +219,12 @@ export const readCredentialCiphertexts = (options: {
         source = 'cookies'
         stage = 'read-database'
         database(join(profile, relative), (db) => {
-          if (!db.prepare('SELECT 1 FROM cookies WHERE length(encrypted_value) > 0 LIMIT 1').get())
-            return
-          const versions = db.prepare("SELECT value FROM meta WHERE key = 'version'").all()
-          const version = versions[0]?.value
-          if (versions.length !== 1 || (typeof version !== 'string' && typeof version !== 'number'))
-            fail('invalid-document', 'Invalid cookie database version')
-          const databaseVersion = Number(version)
-          if (!/^[1-9][0-9]*$/.test(String(version)) || !Number.isSafeInteger(databaseVersion))
-            fail('invalid-document', 'Invalid cookie database version')
           for (const row of db
-            .prepare(
-              'SELECT host_key, encrypted_value FROM cookies WHERE length(encrypted_value) > 0'
-            )
+            .prepare('SELECT encrypted_value FROM cookies WHERE length(encrypted_value) > 0')
             .iterate()) {
-            if (!(row.encrypted_value instanceof Uint8Array) || typeof row.host_key !== 'string')
+            if (!(row.encrypted_value instanceof Uint8Array))
               fail('invalid-ciphertext', 'Invalid encrypted cookie')
-            values.push({
-              kind: 'cookie',
-              value: Buffer.from(row.encrypted_value),
-              hostKey: row.host_key,
-              databaseVersion
-            })
+            values.push(Buffer.from(row.encrypted_value))
           }
         })
       }
@@ -254,19 +243,25 @@ export const readCredentialCiphertexts = (options: {
   }
 }
 
+// Shared application credentials determine which profile key an older CLI requires. Cookies in
+// an unselected browser profile keep their own key and must not be assigned to another profile.
+export const readConfigurationCredentialCiphertexts = (configRoot: string): Buffer[] =>
+  readCiphertexts({ configRoot })
+
+// Startup always validates the complete inventory of the profile it will actually open.
+export const readCredentialCiphertexts = (options: {
+  configRoot: string
+  profilePath: string
+}): Buffer[] => readCiphertexts(options)
+
 // This is a real secret-read phase, deliberately separate from metadata probing. The caller runs
-// it only after the host has bound OSCrypt to the selected identity, before any app/profile writer.
+// it only after Electron has bound OSCrypt to the selected identity, before any app/profile writer.
 export const verifyCredentialCiphertexts = (
-  ciphertexts: readonly CredentialCiphertext[],
-  cipher: Pick<SecureStorageCipher, 'decryptString' | 'validateEncryptedCookie'>
+  ciphertexts: readonly Buffer[],
+  decrypt: (value: Buffer) => string
 ): void => {
   try {
-    for (const entry of ciphertexts) {
-      if (entry.kind === 'cookie') {
-        if (!cipher.validateEncryptedCookie) throw new Error('Cookie validation is unavailable')
-        cipher.validateEncryptedCookie(entry.value, entry)
-      } else cipher.decryptString(entry.value)
-    }
+    for (const value of ciphertexts) decrypt(value)
   } catch (error) {
     if (error instanceof CredentialIdentityError) throw error
     throw new CredentialIdentityError('decryption-failed')

@@ -24,7 +24,8 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 import type { PersistedChatSession } from '../../shared/session-persistence'
-import { CODEX_SUBSCRIPTION_PROVIDER_ID, type AgentFrameworkId } from '../../shared/settings'
+import type { AgentFrameworkId } from '../../shared/settings'
+import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/settings-runtime'
 import {
   claudeCodeFramework,
   codeBuddyFramework,
@@ -37,6 +38,7 @@ import * as runtimeComposition from '../acp/runtime-composition'
 import * as openCodeProcess from '../agent-framework/opencode'
 import { AcpAgentConnectionAdapter } from '../acp/agent-connection-adapter'
 import { AcpBackendGenerationOwner } from '../acp/backend-generation-owner'
+import { AcpConnectionResourceOwner } from '../acp/connection-resource-owner'
 import { terminateProcessTree } from '../process-tree'
 import { acquireRuntimeDirectorySync } from '../runtime-ownership'
 import * as fsPromises from 'node:fs/promises'
@@ -578,6 +580,39 @@ describe('production delegated framework runtime bridge', () => {
     }
   })
 
+  it('starts a subscription Attempt with its own configuration and the admitted regional credentials', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delegated-codebuddy-subscription-'))
+    try {
+      const source = join(root, 'source')
+      await mkdir(source)
+      await writeFile(join(source, 'settings.json'), '{}')
+      await writeFile(join(source, 'main-session'), 'private')
+      const input = await codeBuddyFramework.prepareDelegatedSpawn!(
+        {
+          ...backend('codebuddy'),
+          modelRoute: 'codebuddy-subscription',
+          args: ['--system-prompt-file', join(source, 'system-prompt.md')],
+          persistentSystemPrompt: 'admitted instructions',
+          env: {
+            CODEBUDDY_CONFIG_DIR: source,
+            CODEBUDDY_INTERNET_ENVIRONMENT: 'internal',
+            USERPROFILE: root,
+            HOME: root
+          }
+        },
+        join(root, 'attempt')
+      )
+      const config = input.env.CODEBUDDY_CONFIG_DIR!
+      expect(input.env.HOME).toBe(root)
+      expect(config).toBe(join(root, 'attempt', 'codebuddy', 'internal'))
+      expect(input.args).toEqual(['--system-prompt-file', join(config, 'system-prompt.md')])
+      expect(await readFile(input.args[1]!, 'utf8')).toBe('admitted instructions')
+      await expect(stat(join(config, 'main-session'))).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('copies app-owned Codex subscription authentication before spawning a delegated Attempt', async () => {
     const dataRoot = await mkdtemp(join(tmpdir(), 'delegated-codex-auth-'))
     const workspaceCwd = await mkdtemp(join(tmpdir(), 'delegated-codex-workspace-'))
@@ -765,6 +800,17 @@ describe('production delegated framework runtime bridge', () => {
       await expect(running.completion).rejects.not.toThrow('configured provider is unavailable')
       expect(resolveAdmittedSubagentBackend).not.toHaveBeenCalled()
       expect(issueDelegatedNotebookConnection).toHaveBeenCalledOnce()
+      expect(issueDelegatedNotebookConnection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          viewImageBackend: {
+            frameworkId: admittedBackend.framework.id,
+            backendId: admittedBackend.backendId,
+            modelRoute: admittedBackend.modelRoute,
+            model: admittedBackend.contextUsageModel ?? admittedBackend.sessionModel,
+            supportsImageInput: admittedBackend.supportsImageInput === true
+          }
+        })
+      )
     } finally {
       await Promise.all([
         rm(dataRoot, { recursive: true, force: true }),
@@ -1671,6 +1717,7 @@ it.each([true, false])(
         return {
           createSession: async () => {
             const backendOwner = new AcpBackendGenerationOwner(opencodeFramework)
+            const resources = new AcpConnectionResourceOwner()
             candidate = await new AcpAgentConnectionAdapter().open(
               {
                 epoch: 1,
@@ -1679,6 +1726,8 @@ it.each([true, false])(
                   backendOwner.prepare({ epoch: 1, assertCurrent: vi.fn() }, resolved),
                 isCurrent: () => true,
                 isShuttingDown: () => false,
+                cleanupUnattached: (resource, onFailure) =>
+                  resources.cleanupUnattached(resource, onFailure),
                 spawnAgent: options.spawnAgent,
                 spawnProcess: options.spawnProcess,
                 registerOpenCodeStoreRelease: options.registerOpenCodeStoreRelease
@@ -1698,8 +1747,7 @@ it.each([true, false])(
                 onProcessError: vi.fn(),
                 onProcessExit: vi.fn(),
                 onConnectionClosed: vi.fn(),
-                reportCleanupFailure: vi.fn(),
-                reportProcessTreeError: vi.fn()
+                reportCleanupFailure: vi.fn()
               }
             )
             receiptsAtStartup = owner.receipts({ ...key, attemptId: 'companion-attempt' }).length

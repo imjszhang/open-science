@@ -1,6 +1,9 @@
-import type { CredentialCiphertext } from './credential-identity/cipher-contract'
+import { CREDENTIAL_AUTHORIZATION_TIMEOUT_MS } from './credential-identity/identity-contract'
 import {
   readServiceLifetime,
+  serviceStopDeadline,
+  LOCAL_SERVICE_STOP_ESCALATION_MS,
+  LOCAL_SERVICE_STOP_BUDGET_MS,
   serviceLifetimeRecordSchema,
   type ServiceLifetimeRecord
 } from './local-service-lifetime'
@@ -19,6 +22,8 @@ import {
   terminateVerifiedLegacyRuntime,
   type LegacyTerminationDeps
 } from './legacy-service-termination'
+import { startLaunchLogReader } from '../../packages/open-science/launch-log.mjs'
+import { pruneBackendStartupLogs } from './backend-startup-log-retention'
 import { randomUUID } from 'node:crypto'
 import {
   backendStartupStatusSchema,
@@ -195,6 +200,7 @@ export async function discoverDesktopBackend(
       if (startupOptions) verifyStartupOptions?.(startupOptions)
       let probe: Awaited<ReturnType<typeof connectDesktopRuntime>> | undefined
       let retirementTimer: ReturnType<typeof setTimeout> | undefined
+      const retirementDeadline = legacy ? Date.now() + 12_000 : serviceStopDeadline()
       const retirement = new AbortController()
       const retirementSignal = signal
         ? AbortSignal.any([signal, retirement.signal])
@@ -222,7 +228,7 @@ export async function discoverDesktopBackend(
                 await probe.lifecycle({
                   operation: 'prepare',
                   fingerprint: work.fingerprint,
-                  deadlineAt: Date.now() + 10_000
+                  deadlineAt: legacy ? Date.now() + 10_000 : retirementDeadline
                 })
                 await probe.refreshControl()
                 const finalInfo = probe.runtimeInfo()
@@ -234,7 +240,10 @@ export async function discoverDesktopBackend(
                   return false
                 }
                 retirementSignal.throwIfAborted()
-                const lease = await probe.stopRuntime('restart', { requireCleanExit: false })
+                const lease = await probe.stopRuntime('restart', {
+                  requireCleanExit: false,
+                  ...(!legacy ? { deadlineAt: retirementDeadline } : {})
+                })
                 lease.release()
                 const intent = await readServiceLifetime(configRoot)
                 if (
@@ -249,11 +258,14 @@ export async function discoverDesktopBackend(
             return false
           })(),
           new Promise<never>((_, reject) => {
-            retirementTimer = setTimeout(() => {
-              retirement.abort()
-              probe?.close()
-              reject(new Error('Abandoned desktop service retirement timed out.'))
-            }, 12_000)
+            retirementTimer = setTimeout(
+              () => {
+                retirement.abort()
+                probe?.close()
+                reject(new Error('Abandoned desktop service retirement timed out.'))
+              },
+              Math.max(1, retirementDeadline - Date.now())
+            )
           })
         ])
         if (retired) return undefined
@@ -292,6 +304,7 @@ export async function discoverDesktopBackend(
                 throw new Error('The service retirement still has connected Apps.')
               onRetired?.(intent, startupOptions)
               signal?.throwIfAborted()
+              const stopDeadline = serviceStopDeadline()
               let lease
               try {
                 lease = await waitForRuntimeStopped({
@@ -299,7 +312,10 @@ export async function discoverDesktopBackend(
                   generation: owner.desktop.generation,
                   pid: owner.pid,
                   requireCleanExit: false,
-                  timeoutMs: 1500,
+                  timeoutMs: Math.max(
+                    1,
+                    stopDeadline - Date.now() - LOCAL_SERVICE_STOP_ESCALATION_MS
+                  ),
                   signal
                 })
               } catch (error) {
@@ -311,7 +327,7 @@ export async function discoverDesktopBackend(
                     generation: owner.desktop.generation,
                     pid: owner.pid,
                     birthToken: owner.birthToken,
-                    deadlineAt: Date.now() + 5000
+                    deadlineAt: stopDeadline
                   })
                 } catch (terminationError) {
                   // The graceful stop may finish during the asynchronous identity read.
@@ -322,7 +338,7 @@ export async function discoverDesktopBackend(
                   generation: owner.desktop.generation,
                   pid: owner.pid,
                   requireCleanExit: false,
-                  timeoutMs: 5000,
+                  timeoutMs: Math.max(1, stopDeadline - Date.now()),
                   signal
                 })
               }
@@ -475,9 +491,9 @@ export function desktopBackendPaths(options: {
   applicationPath: string
   resourcesPath: string
   packaged: boolean
-}): { command: string; entry: string } {
+}): { command: string; entry: string; serviceLauncher?: string } {
   const executable = process.platform === 'win32' ? 'node.exe' : 'node'
-  return options.packaged
+  const paths = options.packaged
     ? {
         command: join(options.resourcesPath, 'node-runtime', executable),
         entry: join(options.resourcesPath, 'backend', 'out', 'backend', 'index.cjs')
@@ -492,9 +508,14 @@ export function desktopBackendPaths(options: {
         ),
         entry: join(options.applicationPath, 'out', 'backend', 'index.cjs')
       }
+  if (process.platform !== 'darwin') return paths
+  const directory = options.packaged
+    ? join(options.resourcesPath, 'backend')
+    : join(options.applicationPath, 'out')
+  return { ...paths, serviceLauncher: join(directory, 'desktop-service-launcher') }
 }
 
-const OWNERSHIP_RELEASE_WAIT_MS = 20_000
+const OWNERSHIP_RELEASE_WAIT_MS = LOCAL_SERVICE_STOP_BUDGET_MS
 const MAX_OWNERSHIP_RESPAWNS = 2
 
 // A stopping runtime is waited out; if it does not exit, only an identity-verified runtime is stopped.
@@ -558,10 +579,11 @@ export async function startOrAttachDesktopBackend(options: {
   profilePath: string
   version: string
   command: string
+  serviceLauncher?: string
   entry: string
   packaged: boolean
   args?: readonly string[]
-  credentialInventory?: readonly CredentialCiphertext[]
+  credentialInventory?: readonly Buffer[]
   credentialInventoryCapturedAt?: number
   timeoutMs?: number
   // Bounds for waiting out a stopping runtime or a lock still held after exit 75.
@@ -584,11 +606,10 @@ export async function startOrAttachDesktopBackend(options: {
   await Promise.all([access(options.command), access(options.entry)])
   const logs = join(options.configRoot, 'logs')
   await mkdir(logs, { recursive: true, mode: 0o700 })
-  const file = await open(
-    join(logs, `desktop-backend-${process.pid}-${Date.now()}.log`),
-    'wx',
-    0o600
-  )
+  const logName = `desktop-backend-${process.pid}-${Date.now()}.log`
+  const file = await open(join(logs, logName), 'wx', 0o600)
+  // Retention is best effort. Files that cannot be inspected are retried on a later launch.
+  void pruneBackendStartupLogs(logs, logName).catch(() => undefined)
   // The explicit config root must not make Node select a different credential profile.
   const attemptId = randomUUID()
   let credentialInventoryPath: string | undefined
@@ -596,6 +617,8 @@ export async function startOrAttachDesktopBackend(options: {
     ...process.env,
     OPEN_SCIENCE_CONFIG_ROOT: options.configRoot,
     OPEN_SCIENCE_USER_DATA: options.profilePath,
+    OPEN_SCIENCE_CAPTURED_LAUNCH_OUTPUT: '1',
+    OPEN_SCIENCE_LAUNCH_LOG_PIPE: '4',
     OPEN_SCIENCE_STARTUP_ATTEMPT: attemptId
   }
   // A direct backend/CLI process may inherit a stale handoff path from its parent. Never let a
@@ -625,10 +648,18 @@ export async function startOrAttachDesktopBackend(options: {
   let failure: Error | undefined
   let status: BackendStartupStatus | undefined
   const startedAt = Date.now()
+  let deadline = startedAt + (options.timeoutMs ?? 60_000)
+  let credentialWaitGranted = false
   const onMessage = (message: unknown): void => {
     const result = backendStartupStatusSchema.safeParse(message)
     if (result.success && result.data.attemptId === attemptId && status?.kind !== 'failed') {
       status = result.data
+      if (status.stage === 'credentials' && status.kind === 'progress' && !credentialWaitGranted) {
+        credentialWaitGranted = true
+        // Grant once; repeated status messages cannot keep startup alive indefinitely.
+        if (options.timeoutMs === undefined)
+          deadline = Math.max(deadline, Date.now() + CREDENTIAL_AUTHORIZATION_TIMEOUT_MS + 60_000)
+      }
       try {
         options.onStatus?.({ ...status, elapsedMs: Date.now() - startedAt })
       } catch {
@@ -639,13 +670,21 @@ export async function startOrAttachDesktopBackend(options: {
   const onError = (error: Error): void => {
     failure = error
   }
+  let capture: Awaited<ReturnType<typeof startLaunchLogReader>> | undefined
   try {
     options.signal?.throwIfAborted()
     await options.beforeLaunch?.()
     options.signal?.throwIfAborted()
+    capture = await startLaunchLogReader(options.command, file.fd, {
+      entryPath: options.entry,
+      packaged: options.packaged,
+      serviceLauncher: options.serviceLauncher
+    })
+    options.signal?.throwIfAborted()
     child = spawn(
-      options.command,
+      options.serviceLauncher ?? options.command,
       [
+        ...(options.serviceLauncher ? [options.command] : []),
         options.entry,
         ...(!options.packaged ? ['--development'] : []),
         ...(options.args ?? []),
@@ -656,21 +695,22 @@ export async function startOrAttachDesktopBackend(options: {
         env,
         detached: true,
         windowsHide: true,
-        stdio: ['ignore', file.fd, file.fd, 'ipc']
+        stdio: ['ignore', capture.input, capture.input, 'ipc', capture.control]
       }
     )
     // Spawn errors can fire before the asynchronous descriptor close settles.
     child.on('error', onError)
     child.on('message', onMessage)
   } catch (error) {
-    await file.close()
     if (credentialInventoryPath) await removeCredentialInventory(credentialInventoryPath)
     throw error
+  } finally {
+    capture?.input.destroy()
+    capture?.control.destroy()
+    await file.close()
   }
-  await file.close()
   child.unref()
   child.channel?.unref()
-  const deadline = startedAt + (options.timeoutMs ?? 60_000)
   try {
     while (Date.now() < deadline) {
       options.signal?.throwIfAborted()
@@ -724,6 +764,26 @@ export async function startOrAttachDesktopBackend(options: {
       logs,
       status
     )
+  } catch (error) {
+    if (
+      status?.stage === 'credentials' &&
+      child.exitCode === null &&
+      child.signalCode === null &&
+      (options.signal?.aborted || (error instanceof DesktopBackendStartupError && !error.canRetry))
+    ) {
+      // A blocked credential helper must not outlive an abandoned launch attempt.
+      const { terminateProcessTree } = await import('./process-tree.js')
+      const stopped = await terminateProcessTree(child, 'SIGKILL')
+      if (stopped.reaped && error instanceof DesktopBackendStartupError)
+        throw new DesktopBackendStartupError(
+          `Node backend startup timed out. See ${logs}.`,
+          status.stage,
+          true,
+          logs,
+          status
+        )
+    }
+    throw error
   } finally {
     child.off('message', onMessage)
     if (child.connected) child.disconnect()

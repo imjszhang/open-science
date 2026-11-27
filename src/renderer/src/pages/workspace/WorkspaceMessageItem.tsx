@@ -4,6 +4,7 @@ import { MessageScrollerItem } from '@/components/ui/message-scroller'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatDisplayNumber } from '@/lib/locale-format'
 import { cn, formatByteSize } from '@/lib/utils'
+import { useDesktopRuntimeRecoveryStore } from '@/stores/desktop-runtime-recovery-store'
 import { useNavigationStore } from '@/stores/navigation-store'
 import type { ChatMessage, ChatSession } from '@/stores/session-store-contract'
 import { useSessionStore } from '@/stores/session-store'
@@ -11,6 +12,7 @@ import { useSettingsStore } from '@/stores/settings-store'
 import {
   BookOpenText,
   Bot,
+  Clock,
   Brain,
   Check,
   ChevronDown,
@@ -26,12 +28,23 @@ import {
   Pencil
 } from 'lucide-react'
 import { Collapsible } from 'radix-ui'
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AcpTurnTokenUsage } from '../../../../shared/acp-usage-contract'
 import type { ProvenanceMessagePart } from '../../../../shared/artifact-provenance'
+import { createArtifactVersionLocator } from '../../../../shared/artifact-version-locator'
 import type { ArtifactPreviewResult } from '../../../../shared/artifacts'
 import type { PersistedRuntimeSegment } from '../../../../shared/conversation-graph'
+import type { NotebookSessionReference } from '../../../../shared/notebook'
 import { resolvePdfPreparationScope } from '../../../../shared/pdf-preparation-scope'
 import type {
   LiteratureReference,
@@ -76,6 +89,7 @@ import { ArtifactPreview } from './artifact-preview'
 import {
   ARTIFACT_PREVIEW_BYTES,
   getArtifactName,
+  getArtifactPreviewFormat,
   isPendingArtifactPublication,
   shouldReadArtifactPreview
 } from './artifact-preview-utils'
@@ -134,13 +148,17 @@ type ReviewerCorrectionState = 'waiting' | 'responding' | 'completed' | 'failed'
 type WorkspaceMessageItemProps = {
   message: ChatMessage
   projectId?: string
+  workspaceCwd?: string
+  notebookReference?: NotebookSessionReference
   isPackageSession?: boolean
+  deletedDiscussionSourceId?: string
   onPreviewArtifact: (artifact: MessageArtifact) => void
   onPreviewArtifactModal?: (artifact: MessageArtifact) => void
   onPreviewUploadAttachment: (attachment: MessageUploadAttachment) => void
   onOpenSkillMention: (skillId: string, name: string) => void
   onOpenLibraryMention?: (scope: LibraryMentionScopeRequest) => void
   onPreviewMentionArtifact: (part: ArtifactMentionPart) => void
+  fileReferences?: MessageArtifact[]
   artifacts?: MessageArtifact[]
   // Inline editing is only enabled once the session's run settles; confirming forks the
   // conversation at this message and resends the adjusted doc as a fresh turn.
@@ -188,6 +206,7 @@ type WorkspaceMessageItemProps = {
   // live row remains below it, the message keeps only its natural text-line height.
   reserveLoadingRowHeight?: boolean
   // Whole-window find owns scroll positioning while it is open.
+  skipScrollAnchorOnMount?: boolean
   disableScrollAnchor?: boolean
   // Durable lifecycle of an application-authored correction request. Keeping the response state
   // explicit prevents a missing historical response from looking like a successfully started one.
@@ -237,7 +256,9 @@ const TurnTokenUsage = ({
   const frameworkName = framework?.displayName
   const providerId = resolveSessionProviderId(runtimeIdentity?.backendId)
   const provider = providers?.find((candidate) => candidate.id === providerId)
-  const kindKey = provider ? providerKindKey(provider.type, provider.vendorId) : undefined
+  const kindKey = provider
+    ? providerKindKey(provider.type, provider.vendorId, provider.localPresetId)
+    : undefined
   const model = runtimeIdentity?.model?.trim()
   const accessibleLabel = usage
     ? t('Token usage for this response')
@@ -565,7 +586,7 @@ const editCardClassName =
 const editCancelButtonClassName =
   'flex h-7 items-center rounded-md px-2.5 text-[12px] font-medium text-text-300 transition-colors duration-200 ease-out hover:bg-bg-200 hover:text-text-100'
 const editSendButtonClassName =
-  'flex h-7 items-center rounded-md bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-colors duration-200 ease-out hover:bg-primary/80 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-primary'
+  'flex h-7 items-center rounded-md bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-colors duration-200 ease-out hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-primary'
 // The inline editor ignores pasted files; plain-text paste is handled by the editor itself.
 const ignoreEditPaste = (): void => {}
 // A branch-changing resend with several downstream turns asks for confirmation first.
@@ -696,8 +717,8 @@ const CollapsibleUserMessageContent = ({
   const contentId = useId()
   const measurementRef = useRef<HTMLDivElement>(null)
   const [isExpanded, setIsExpanded] = useState(false)
-  const [canExpand, setCanExpand] = useState(false)
-  const isCollapsed = canExpand && !isExpanded
+  const [canExpand, setCanExpand] = useState<boolean>()
+  const isCollapsed = canExpand === true && !isExpanded
   const measurementParts =
     staticParts && staticParts.length > 0
       ? staticParts
@@ -710,6 +731,7 @@ const CollapsibleUserMessageContent = ({
     if (!measurement) return
 
     setIsExpanded(false)
+    setCanExpand(undefined)
     const measureOverflow = (): void => {
       // Reading a skipped subtree's geometry defeats content-visibility containment.
       // ResizeObserver measures it again when the browser resumes rendering the row.
@@ -760,7 +782,8 @@ const CollapsibleUserMessageContent = ({
       <div
         id={contentId}
         data-slot="user-message-content"
-        className={cn(isCollapsed && 'max-h-[12.5lh] overflow-hidden')}
+        // Cap the first layout even when containment defers the overflow measurement.
+        className={cn(canExpand !== false && !isExpanded && 'max-h-[12.5lh] overflow-hidden')}
       >
         {isCollapsed && hasInteractiveContent ? (
           <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
@@ -861,11 +884,18 @@ const VisibleArtifactPreview = ({
         if (!canceled) setPreviewState({ requestKey, preview })
       })
       .catch((error: unknown) => {
-        // Missing or cross-root files are represented by the card badge, not noisy console errors.
+        // An in-flight thumbnail can settle after unmount or after desktop shutdown starts.
+        if (
+          canceled ||
+          useDesktopRuntimeRecoveryStore.getState().closing ||
+          (error instanceof Error &&
+            String(error).endsWith('ApplicationCommandError: The local service is stopping.'))
+        )
+          return
         if (!isUnavailableFileError(error) && !isManagedFilePublicationPendingError(error)) {
           console.error('Failed to read artifact preview', error)
         }
-        if (!canceled) setPreviewState({ requestKey, preview: undefined })
+        setPreviewState({ requestKey, preview: undefined })
       })
 
     return () => {
@@ -900,18 +930,40 @@ const ArtifactCard = ({
   const sizeLabel = formatByteSize(artifact.size) ?? ''
   const [setElement, isNearViewport] = useNearViewport<HTMLButtonElement>()
   const publicationPending = isPendingArtifactPublication(artifact)
+  const isPdf = getArtifactPreviewFormat(artifact) === 'pdf'
+  // The publication event can replace a Version locator with a storage path for the same PDF.
+  // Keep the thumbnail attached to the immutable Version across that metadata update.
+  const thumbnailPath =
+    isPdf &&
+    artifact.resolvedProjectId &&
+    artifact.resolvedSessionId &&
+    artifact.artifactId &&
+    artifact.versionId
+      ? createArtifactVersionLocator({
+          projectId: artifact.resolvedProjectId,
+          appSessionId: artifact.resolvedSessionId,
+          artifactId: artifact.artifactId,
+          versionId: artifact.versionId
+        })
+      : artifact.path
   const requestKey = JSON.stringify([
     artifact.id,
     artifact.artifactId ?? null,
     artifact.versionId ?? null,
     artifact.resolvedProjectId ?? null,
     artifact.resolvedSessionId ?? null,
-    artifact.path,
+    thumbnailPath,
     artifact.size ?? null,
     artifact.mtimeMs ?? null
   ])
-  const missing = useUnavailablePreviewProbe({
+  const [missingPdfKey, setMissingPdfKey] = useState<string>()
+  const reportPdfUnavailable = useCallback(
+    (unavailable: boolean) => setMissingPdfKey(unavailable ? requestKey : undefined),
+    [requestKey]
+  )
+  const probeMissing = useUnavailablePreviewProbe({
     enabled:
+      !isPdf &&
       isNearViewport &&
       !publicationPending &&
       Boolean(artifact.resolvedProjectId && artifact.artifactId),
@@ -924,6 +976,7 @@ const ArtifactCard = ({
     size: artifact.size,
     mtimeMs: artifact.mtimeMs
   })
+  const missing = isPdf ? !publicationPending && missingPdfKey === requestKey : probeMissing
 
   return (
     <GeneratedFileCard
@@ -937,17 +990,21 @@ const ArtifactCard = ({
       preview={
         <>
           <span className={cn('block size-full', missing && 'opacity-40')}>
-            {/* Unmount the reader outside the overscan window so message history stays lightweight. */}
-            {publicationPending ? null : isNearViewport ? (
+            {/* PDFs own visibility and availability as part of their shared thumbnail job. */}
+            {publicationPending ? null : isNearViewport && !isPdf ? (
               <VisibleArtifactPreview artifact={artifact} requestKey={requestKey} />
             ) : (
               <ArtifactPreview
-                artifact={artifact}
+                artifact={
+                  thumbnailPath === artifact.path ? artifact : { ...artifact, path: thumbnailPath }
+                }
                 projectId={artifact.resolvedProjectId}
                 sessionId={artifact.resolvedSessionId}
                 managedFileId={artifact.artifactId}
                 selectedVersionId={artifact.versionId}
-                isVisible={false}
+                isVisible={isNearViewport}
+                pdfIsVisible={isPdf ? isNearViewport : undefined}
+                onPdfUnavailableChange={isPdf ? reportPdfUnavailable : undefined}
               />
             )}
           </span>
@@ -1111,6 +1168,7 @@ const MessagePdfReadingContext = ({
 const MessagePartsContent = ({
   parts,
   isStatic = false,
+  deletedDiscussionSourceId,
   projectId,
   onOpenSkillMention,
   onOpenLibraryMention,
@@ -1119,6 +1177,7 @@ const MessagePartsContent = ({
 }: {
   parts: Array<MessagePart | ProvenanceMessagePart>
   isStatic?: boolean
+  deletedDiscussionSourceId?: string
   projectId?: string
   onOpenSkillMention: (skillId: string, name: string) => void
   onOpenLibraryMention?: (scope: LibraryMentionScopeRequest) => void
@@ -1301,7 +1360,12 @@ const MessagePartsContent = ({
         return isStatic ? (
           <span key={index}>{part.text}</span>
         ) : (
-          <ReplayReferenceText key={index} text={part.text} projectId={projectId} />
+          <ReplayReferenceText
+            deletedDiscussionSourceId={deletedDiscussionSourceId}
+            key={index}
+            text={part.text}
+            projectId={projectId}
+          />
         )
       })}
     </div>
@@ -1312,7 +1376,10 @@ const MessagePartsContent = ({
 const WorkspaceMessageItemImpl = ({
   message,
   projectId,
+  workspaceCwd,
+  notebookReference,
   isPackageSession = false,
+  deletedDiscussionSourceId,
   onPreviewArtifact,
   onPreviewArtifactModal = onPreviewArtifact,
   onPreviewUploadAttachment,
@@ -1335,15 +1402,20 @@ const WorkspaceMessageItemImpl = ({
   subsequentTurns = 0,
   revisionNavigation,
   artifacts = [],
+  fileReferences = artifacts,
   staticParts,
   onPresentationChange,
   presentationSourceOpen,
   presentationAnimateOnMount,
   reserveLoadingRowHeight = true,
-  disableScrollAnchor = false,
+  skipScrollAnchorOnMount = false,
+  disableScrollAnchor: suppressScrollAnchor = false,
   reviewerCorrectionState = 'failed'
 }: WorkspaceMessageItemProps): React.JSX.Element => {
   const { t } = useTranslation()
+  // Enabling a previously skipped prompt anchor would jump back to that prompt on resume.
+  const [skippedPromptAnchor] = useState(skipScrollAnchorOnMount)
+  const disableScrollAnchor = suppressScrollAnchor || skippedPromptAnchor
   const bookmarks = useBookmarks()
   const isUserMessage = message.role === 'user'
   const isHumanUser = isHumanUserMessage(message)
@@ -1535,6 +1607,7 @@ const WorkspaceMessageItemImpl = ({
   const userMessageContent =
     staticParts && staticParts.length > 0 ? (
       <MessagePartsContent
+        deletedDiscussionSourceId={deletedDiscussionSourceId}
         parts={staticParts}
         isStatic
         projectId={projectId}
@@ -1545,6 +1618,7 @@ const WorkspaceMessageItemImpl = ({
       />
     ) : message.parts && message.parts.length > 0 ? (
       <MessagePartsContent
+        deletedDiscussionSourceId={deletedDiscussionSourceId}
         parts={message.parts}
         projectId={projectId}
         onOpenSkillMention={onOpenSkillMention}
@@ -1554,7 +1628,11 @@ const WorkspaceMessageItemImpl = ({
       />
     ) : message.content ? (
       <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-        <ReplayReferenceText text={message.content} projectId={projectId} />
+        <ReplayReferenceText
+          deletedDiscussionSourceId={deletedDiscussionSourceId}
+          text={message.content}
+          projectId={projectId}
+        />
       </div>
     ) : null
   const hasInteractiveUserMessageContent = Boolean(
@@ -1751,6 +1829,12 @@ const WorkspaceMessageItemImpl = ({
               </div>
             ) : (
               <div className="group flex flex-col items-end">
+                {message.attribution?.feature === 'schedule' && (
+                  <span className="mb-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
+                    <Clock className="size-3" aria-hidden="true" />
+                    {t('Sent by scheduled task')}
+                  </span>
+                )}
                 <div
                   data-slot="user-bubble-row"
                   className="flex w-full max-w-full items-center justify-end gap-1"
@@ -1793,6 +1877,7 @@ const WorkspaceMessageItemImpl = ({
                   <WorkspaceUserMessageBubble>
                     <MessagePdfReadingContext message={message} projectId={projectId} />
                     <AnnotationMessageCards
+                      deletedDiscussionSourceId={deletedDiscussionSourceId}
                       annotations={message.annotations ?? []}
                       onReveal={requestAnnotationReveal}
                     />
@@ -1934,7 +2019,9 @@ const WorkspaceMessageItemImpl = ({
                     <SessionMessageMarkdown
                       content={assistantPresentation.content}
                       isAnimating={isAssistantPresenting}
-                      artifacts={artifacts}
+                      artifacts={fileReferences}
+                      workspaceCwd={workspaceCwd}
+                      notebookReference={notebookReference}
                       onPreviewArtifact={onPreviewArtifact}
                       onPreviewArtifactModal={onPreviewArtifactModal}
                     />
@@ -1943,7 +2030,9 @@ const WorkspaceMessageItemImpl = ({
                   <SessionMessageMarkdown
                     content={assistantPresentation.content}
                     isAnimating={isAssistantPresenting}
-                    artifacts={artifacts}
+                    artifacts={fileReferences}
+                    workspaceCwd={workspaceCwd}
+                    notebookReference={notebookReference}
                     onPreviewArtifact={onPreviewArtifact}
                     onPreviewArtifactModal={onPreviewArtifactModal}
                   />
@@ -2060,6 +2149,9 @@ const areWorkspaceMessageItemPropsEqual = (
 ): boolean =>
   previous.message === next.message &&
   previous.projectId === next.projectId &&
+  previous.workspaceCwd === next.workspaceCwd &&
+  previous.notebookReference === next.notebookReference &&
+  previous.deletedDiscussionSourceId === next.deletedDiscussionSourceId &&
   (previous.isPackageSession ?? false) === (next.isPackageSession ?? false) &&
   previous.onPreviewArtifact === next.onPreviewArtifact &&
   previous.onPreviewArtifactModal === next.onPreviewArtifactModal &&
@@ -2081,6 +2173,7 @@ const areWorkspaceMessageItemPropsEqual = (
   (previous.showAssistantFooter ?? true) === (next.showAssistantFooter ?? true) &&
   (previous.subsequentTurns ?? 0) === (next.subsequentTurns ?? 0) &&
   previous.staticParts === next.staticParts &&
+  previous.fileReferences === next.fileReferences &&
   areMessageArtifactsEqual(previous.artifacts, next.artifacts) &&
   areRuntimeIdentitiesEqual(previous.runtimeIdentity, next.runtimeIdentity) &&
   areRevisionNavigationsEqual(previous.revisionNavigation, next.revisionNavigation) &&

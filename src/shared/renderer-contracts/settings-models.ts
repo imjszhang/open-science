@@ -1,3 +1,12 @@
+import type { CodeBuddyAccountRequest } from '../codebuddy-subscription'
+import type {
+  ImageModelCatalogRequest,
+  ImageModelCatalogResult,
+  ImageModelTestRequest,
+  ImageModelTestResult,
+  ImageModelSettingsMutation,
+  ImageModelSettingsSnapshot
+} from '../image-model-settings'
 // Ordered fragments keep the public registration order when capabilities interleave.
 import type {
   ClaudeDetectResult,
@@ -9,6 +18,7 @@ import type {
   XaiOAuthDeviceAuthorization,
   InstallClaudeRequest,
   InstallCodeBuddyRequest,
+  InstallPiRequest,
   InstallCodexRequest,
   InstallOpencodeRequest,
   Preflight,
@@ -16,6 +26,7 @@ import type {
   RefreshProviderModelsResult,
   SetActiveProviderRequest,
   SetReviewerModelRequest,
+  SetPromptOptimizationModelRequest,
   SetSessionDetailsModelRequest,
   SetSubagentModelRequest,
   SetVisionModelRequest,
@@ -33,11 +44,11 @@ export const settingsBeginXaiOAuthLoginContracts = {
     'settings',
     ['settings:begin-xai-oauth-login', LOCAL]
   ),
-  'settings.cancelClaudeLogin': callable<() => Promise<void>>()('settings', [
-    'settings:cancel-claude-login',
-    LOCAL
-  ]),
-  'settings.cancelCodexLogin': callable<() => Promise<void>>()('settings', [
+  'settings.cancelClaudeLogin': callable<(signInInstallId?: string) => Promise<void>>()(
+    'settings',
+    ['settings:cancel-claude-login', LOCAL]
+  ),
+  'settings.cancelCodexLogin': callable<(signInInstallId?: string) => Promise<void>>()('settings', [
     'settings:cancel-codex-login',
     LOCAL
   ])
@@ -91,6 +102,10 @@ export const settingsInstallClaudeContracts = {
   'settings.installCodeBuddy': callable<
     (request: InstallCodeBuddyRequest) => Promise<ClaudeInstallResult>
   >()('settings', ['settings:install-codebuddy', LOCAL]),
+  'settings.installPi': callable<(request: InstallPiRequest) => Promise<ClaudeInstallResult>>()(
+    'settings',
+    ['settings:install-pi', LOCAL]
+  ),
   'settings.installCodex': callable<
     (request: InstallCodexRequest) => Promise<ClaudeInstallResult>
   >()('settings', ['settings:install-codex', LOCAL]),
@@ -114,6 +129,9 @@ export const settingsLoginIsolatedClaudeContracts = {
     'settings',
     ['settings:login-isolated-claude-browser', LOCAL]
   ),
+  'settings.codeBuddyAccount': callable<
+    (request: CodeBuddyAccountRequest) => Promise<ValidateProviderResult>
+  >()('settings', ['settings:codebuddy-account', LOCAL]),
   'settings.loginIsolatedCodex': callable<() => Promise<ValidateProviderResult>>()('settings', [
     'settings:login-isolated-codex',
     LOCAL
@@ -167,6 +185,12 @@ export const settingsSetReviewerModelContracts = {
   >()('settings', ['settings:set-session-details-model'])
 } as const
 
+export const settingsSetPromptOptimizationModelContracts = {
+  'settings.setPromptOptimizationModel': callable<
+    (request: SetPromptOptimizationModelRequest) => Promise<SettingsSnapshot>
+  >()('settings', ['settings:set-prompt-optimization-model'])
+} as const
+
 export const settingsSetSubagentModelContracts = {
   'settings.setSubagentModel': callable<
     (request: SetSubagentModelRequest) => Promise<SettingsSnapshot>
@@ -183,6 +207,10 @@ export const settingsSetVisionModelContracts = {
   ]),
   'settings.uninstallCodeBuddy': callable<() => Promise<SettingsSnapshot>>()('settings', [
     'settings:uninstall-codebuddy',
+    LOCAL
+  ]),
+  'settings.uninstallPi': callable<() => Promise<SettingsSnapshot>>()('settings', [
+    'settings:uninstall-pi',
     LOCAL
   ]),
   'settings.uninstallCodex': callable<() => Promise<SettingsSnapshot>>()('settings', [
@@ -209,4 +237,20 @@ export const settingsUpsertProviderContracts = {
     'settings:wait-xai-oauth-login',
     LOCAL
   ])
+} as const
+
+export const settingsImageModelsContracts = {
+  'settings.testImageModel': callable<
+    (request: ImageModelTestRequest) => Promise<ImageModelTestResult>
+  >()('settings', ['settings:test-image-model', LOCAL]),
+  'settings.refreshImageModelCatalog': callable<
+    (request: ImageModelCatalogRequest) => Promise<ImageModelCatalogResult>
+  >()('settings', ['settings:refresh-image-model-catalog', LOCAL]),
+  'settings.getImageModels': callable<() => Promise<ImageModelSettingsSnapshot>>()('settings', [
+    'settings:get-image-models',
+    LOCAL
+  ]),
+  'settings.updateImageModels': callable<
+    (request: ImageModelSettingsMutation) => Promise<ImageModelSettingsSnapshot>
+  >()('settings', ['settings:update-image-models', LOCAL])
 } as const

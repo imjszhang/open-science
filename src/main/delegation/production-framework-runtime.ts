@@ -1,5 +1,6 @@
+import { notebookExecutionIntent } from '../notebook/execution-intent'
 import { resolveEffectiveSpecialistSkills } from '@aipoch/specialists'
-import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-server'
+import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-constants'
 import { DelegatedProcessOwnership } from './process-ownership'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { chmod, lstat, mkdir, readdir, rm } from 'node:fs/promises'
@@ -330,7 +331,15 @@ const createProductionDelegatedFrameworkRuntime = (
             }
           }
           const capability = await options.notebookRpcServer().issueDelegatedNotebookConnection({
+            viewImageBackend: {
+              frameworkId: runtimeBackend.framework.id,
+              backendId: runtimeBackend.backendId,
+              modelRoute: runtimeBackend.modelRoute,
+              model: runtimeBackend.contextUsageModel ?? runtimeBackend.sessionModel,
+              supportsImageInput: runtimeBackend.supportsImageInput === true
+            },
             permissionPrompts,
+            executionIntent: notebookExecutionIntent(input),
             projectId: input.session.projectId,
             sessionId: input.session.sessionId,
             rootFrameId: graph.rootFrameId,
@@ -369,7 +378,9 @@ const createProductionDelegatedFrameworkRuntime = (
             runtimeHome,
             frameworkId,
             runtimeConstructionIsProcessFree:
-              frameworkId === 'claude-code' || frameworkId === 'opencode',
+              frameworkId === 'claude-code' ||
+              frameworkId === 'opencode' ||
+              frameworkId === 'open-science-agent',
             permissionPrompts,
             permissionProfile:
               options.resolvePermissionProfile?.(input.session.sessionId) ??

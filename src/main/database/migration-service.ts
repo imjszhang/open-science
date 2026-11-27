@@ -1,4 +1,11 @@
-import { sessionResearchMembershipMigration } from './migrations/0052-session-research-membership'
+import { sessionSchedulesMigration } from './migrations/0058-session-schedules'
+import {
+  imageModelsMigration,
+  IMAGE_MODELS_ALLOWED_SUFFIX_CHECKS
+} from './migrations/0060-image-models'
+import { computeKubernetesWorkspaceMigration } from './migrations/0056-compute-kubernetes-workspace'
+import { sessionDiscussionParentMigration } from './migrations/0055-session-discussion-parent'
+import { projectOptimizationPromptMigration } from './migrations/0057-project-optimization-prompt'
 import { pascalcaseTableNamesMigration } from './migrations/0049-pascalcase-table-names'
 import { pdfAnnotationSharingMigration } from './migrations/0048-pdf-annotation-sharing'
 import { journalAttributesMigration } from './migrations/0046-journal-attributes'
@@ -6,8 +13,27 @@ import { sessionReplayMigration } from './migrations/0047-session-replay'
 import { literatureSmartCollectionsMigration } from './migrations/0044-literature-smart-collections'
 import { literatureSmartPauseRunMigration } from './migrations/0045-literature-smart-pause-run'
 import { literatureTranslationMigration } from './migrations/0050-literature-translation'
+import {
+  jsonlSessionHistory0055Migration,
+  jsonlSessionHistory0058Migration,
+  legacySessionHistoryMigration,
+  sessionHistoryMigration
+} from './migrations/0059-session-history'
 import { literatureReadingStatusMigration } from './migrations/0051-literature-reading-status'
+import {
+  literaturePersonalNoteSearchMigration,
+  backfillLiteraturePersonalNoteSearch
+} from './migrations/0052-literature-personal-note-search'
+import {
+  slurmJobReliabilityMigration,
+  SLURM_JOB_RELIABILITY_ALLOWED_SUFFIX_CHECKS,
+  SLURM_JOB_RELIABILITY_ADDED_COLUMNS
+} from './migrations/0054-slurm-job-reliability'
 import { classificationUsageMigration } from './migrations/0042-classification-usage'
+import {
+  literatureDoiIdentityMigration,
+  backfillLiteratureDoiIdentity
+} from './migrations/0053-literature-doi-identity'
 import { literatureCollectionRevisionMigration } from './migrations/0040-literature-collection-revision'
 import { bookmarksMigration } from './migrations/0041-bookmarks'
 import { pdfAnnotationsMigration } from './migrations/0043-pdf-annotations'
@@ -223,9 +249,6 @@ const serializeMigrationVerifier = (verifier: MigrationVerifierDescriptor): stri
 }
 
 const BASELINE_ID = runtimeSchemaBaselineMigration.id
-const LEGACY_RESEARCH_MEMBERSHIP_ID = '0051_session_research_membership'
-const LEGACY_RESEARCH_MEMBERSHIP_CHECKSUM =
-  'fbba1e83ef4fb800b7713330a1c1f34e1a758017236ec8fac9bf5cd7eac746db'
 
 const checksumMigrationPayload = (
   id: string,
@@ -255,10 +278,21 @@ const checksumMigrationPayload = (
   return hash.digest('hex')
 }
 
+const LITERATURE_DOI_IDENTITY_CHECKSUM = checksumMigrationPayload(
+  literatureDoiIdentityMigration.id,
+  literatureDoiIdentityMigration.statements,
+  literatureDoiIdentityMigration.verifiers
+)
 const LITERATURE_SEARCH_TEXT_CHECKSUM = checksumMigrationPayload(
   literatureSearchTextMigration.id,
   literatureSearchTextMigration.statements,
   literatureSearchTextMigration.verifiers
+)
+const LITERATURE_PERSONAL_NOTE_SEARCH_CHECKSUM = checksumMigrationPayload(
+  literaturePersonalNoteSearchMigration.id,
+  literaturePersonalNoteSearchMigration.statements,
+  literaturePersonalNoteSearchMigration.verifiers,
+  literaturePersonalNoteSearchMigration.operations
 )
 const BASELINE_CHECKSUM = checksumMigrationPayload(
   BASELINE_ID,
@@ -537,16 +571,28 @@ const NUMERIC_AND_NULL_ALLOWED_SUFFIX_CHECKS: AllowedSuffixCheckConstraints = Ob
 )
 const CLASSIFICATION_ALLOWED_SUFFIX_CHECKS: AllowedSuffixCheckConstraints = {
   SessionAuxiliaryTurnUsage: {
-    SessionAuxiliaryTurnUsage_source_check: `"source" IN ('reviewer', 'side-chat', 'vision', 'session-details', 'host-llm', 'artifact-code-reconstruction', 'context-compaction', 'classification')`
+    // Keep both suffixes accepted while replaying a ledger that predates image usage.
+    SessionAuxiliaryTurnUsage_source_check: [
+      `"source" IN ('reviewer', 'side-chat', 'vision', 'session-details', 'host-llm', 'artifact-code-reconstruction', 'context-compaction', 'classification')`,
+      `"source" IN ('reviewer', 'side-chat', 'vision', 'session-details', 'host-llm', 'artifact-code-reconstruction', 'context-compaction', 'classification', 'image-generation')`
+    ]
   }
 }
 const mergeAllowedSuffixChecks = (
   ...contracts: readonly AllowedSuffixCheckConstraints[]
 ): AllowedSuffixCheckConstraints => {
-  const merged: Record<string, Record<string, string>> = {}
+  const merged: Record<string, Record<string, string | readonly string[]>> = {}
   for (const contract of contracts) {
     for (const [table, constraints] of Object.entries(contract)) {
-      merged[table] = { ...merged[table], ...constraints }
+      merged[table] ??= {}
+      for (const [name, value] of Object.entries(constraints)) {
+        const prior = merged[table][name]
+        const values = [
+          ...(prior === undefined ? [] : Array.isArray(prior) ? prior : [prior]),
+          ...(Array.isArray(value) ? value : [value])
+        ]
+        merged[table][name] = [...new Set(values)]
+      }
     }
   }
   return merged
@@ -954,12 +1000,89 @@ const MIGRATION_MANIFEST = [
     backupRetention: 'retain'
   },
   {
-    ...sessionResearchMembershipMigration,
+    ...literaturePersonalNoteSearchMigration,
+    checksum: LITERATURE_PERSONAL_NOTE_SEARCH_CHECKSUM,
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...literatureDoiIdentityMigration,
+    checksum: LITERATURE_DOI_IDENTITY_CHECKSUM,
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...slurmJobReliabilityMigration,
     checksum: checksumMigrationPayload(
-      sessionResearchMembershipMigration.id,
-      sessionResearchMembershipMigration.statements,
-      sessionResearchMembershipMigration.verifiers,
-      sessionResearchMembershipMigration.operations
+      slurmJobReliabilityMigration.id,
+      slurmJobReliabilityMigration.statements,
+      slurmJobReliabilityMigration.verifiers,
+      slurmJobReliabilityMigration.operations
+    ),
+    foreignKeysDuringApply: 'disabled',
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...sessionDiscussionParentMigration,
+    checksum: checksumMigrationPayload(
+      sessionDiscussionParentMigration.id,
+      sessionDiscussionParentMigration.statements,
+      sessionDiscussionParentMigration.verifiers
+    ),
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...computeKubernetesWorkspaceMigration,
+    checksum: checksumMigrationPayload(
+      computeKubernetesWorkspaceMigration.id,
+      computeKubernetesWorkspaceMigration.statements,
+      computeKubernetesWorkspaceMigration.verifiers,
+      computeKubernetesWorkspaceMigration.operations
+    ),
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...projectOptimizationPromptMigration,
+    checksum: checksumMigrationPayload(
+      projectOptimizationPromptMigration.id,
+      projectOptimizationPromptMigration.statements,
+      projectOptimizationPromptMigration.verifiers
+    ),
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...sessionSchedulesMigration,
+    checksum: checksumMigrationPayload(
+      sessionSchedulesMigration.id,
+      sessionSchedulesMigration.statements,
+      sessionSchedulesMigration.verifiers
+    ),
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...sessionHistoryMigration,
+    checksum: checksumMigrationPayload(
+      sessionHistoryMigration.id,
+      sessionHistoryMigration.statements,
+      sessionHistoryMigration.verifiers,
+      sessionHistoryMigration.operations
+    ),
+    backupOnApply: 'required',
+    backupRetention: 'retain'
+  },
+  {
+    ...imageModelsMigration,
+    foreignKeysDuringApply: 'disabled',
+    checksum: checksumMigrationPayload(
+      imageModelsMigration.id,
+      imageModelsMigration.statements,
+      imageModelsMigration.verifiers,
+      imageModelsMigration.operations
     ),
     backupOnApply: 'required',
     backupRetention: 'retain'
@@ -1230,12 +1353,17 @@ const runMigrationVerifiers = async (
           if (
             !tableSql ||
             table.constraints.some(({ name, expression }) => {
-              const upgradedExpression = allowedSuffixChecks[table.table]?.[name]
+              const upgradedExpressions = allowedSuffixChecks[table.table]?.[name]
               return (
                 !tableSql.includes(`CONSTRAINT "${name}" CHECK (${expression})`) &&
                 !(
-                  upgradedExpression &&
-                  tableSql.includes(`CONSTRAINT "${name}" CHECK (${upgradedExpression})`)
+                  upgradedExpressions &&
+                  (Array.isArray(upgradedExpressions)
+                    ? upgradedExpressions
+                    : [upgradedExpressions]
+                  ).some((candidate) =>
+                    tableSql.includes(`CONSTRAINT "${name}" CHECK (${candidate})`)
+                  )
                 )
               )
             })
@@ -1366,7 +1494,10 @@ const currentApplicationSchemaExtensions = {
 const verifyCurrentApplicationSchema = async (client: PrismaClient): Promise<void> => {
   await verifyCurrentRuntimeSchema(client, currentApplicationSchemaExtensions)
   await runMigrationVerifiers(client, literatureTranslationMigration.verifiers)
+  await runMigrationVerifiers(client, sessionHistoryMigration.verifiers)
   await runMigrationVerifiers(client, literatureReadingStatusMigration.verifiers)
+  await runMigrationVerifiers(client, literaturePersonalNoteSearchMigration.verifiers)
+  await runMigrationVerifiers(client, slurmJobReliabilityMigration.verifiers)
   // The generated schema enforces the latest checks; frozen auxiliary verifiers also accept
   // the exact stronger expressions from the immutable suffix.
   await runMigrationVerifiers(
@@ -1379,7 +1510,8 @@ const verifyCurrentApplicationSchema = async (client: PrismaClient): Promise<voi
     sessionAuxiliaryTurnUsageMigration.verifiers,
     mergeAllowedSuffixChecks(
       NUMERIC_AND_NULL_ALLOWED_SUFFIX_CHECKS,
-      CLASSIFICATION_ALLOWED_SUFFIX_CHECKS
+      CLASSIFICATION_ALLOWED_SUFFIX_CHECKS,
+      IMAGE_MODELS_ALLOWED_SUFFIX_CHECKS
     )
   )
   await runMigrationVerifiers(client, sessionUsageAttributionMigration.verifiers)
@@ -1389,7 +1521,10 @@ const verifyCurrentApplicationSchema = async (client: PrismaClient): Promise<voi
   await runMigrationVerifiers(
     client,
     computeJobOperationMigration.verifiers,
-    NUMERIC_AND_NULL_ALLOWED_SUFFIX_CHECKS
+    mergeAllowedSuffixChecks(
+      NUMERIC_AND_NULL_ALLOWED_SUFFIX_CHECKS,
+      SLURM_JOB_RELIABILITY_ALLOWED_SUFFIX_CHECKS
+    )
   )
   await runMigrationVerifiers(client, computeJobFileEvidenceMigration.verifiers)
   // The generated contract verifies the owner-scoped source indexes introduced by the suffix.
@@ -1401,7 +1536,11 @@ const verifyCurrentApplicationSchema = async (client: PrismaClient): Promise<voi
   )
   await runMigrationVerifiers(client, literatureInboxIntegrityMigration.verifiers)
   await runMigrationVerifiers(client, computeJobRemoteCleanupMigration.verifiers)
-  await runMigrationVerifiers(client, backgroundResultDeliveryMigration.verifiers)
+  await runMigrationVerifiers(
+    client,
+    backgroundResultDeliveryMigration.verifiers,
+    SLURM_JOB_RELIABILITY_ALLOWED_SUFFIX_CHECKS
+  )
   await runMigrationVerifiers(client, literaturePdfProvenanceMigration.verifiers)
   await runMigrationVerifiers(client, contentVerificationObservationMigration.verifiers)
   await runMigrationVerifiers(client, literatureMetadataCommitReceiptMigration.verifiers)
@@ -1719,64 +1858,6 @@ const validateLedger = (
   return ledger.length
 }
 
-const normalizeLegacyResearchLedger = async (
-  client: PrismaClient,
-  ledger: readonly LedgerRow[],
-  manifest: readonly MigrationManifestEntry[]
-): Promise<readonly LedgerRow[]> => {
-  const legacy = ledger.filter(({ id }) => id === LEGACY_RESEARCH_MEMBERSHIP_ID)
-  if (legacy.length === 0) return ledger
-  const research = manifest.find(({ id }) => id === sessionResearchMembershipMigration.id)
-  const canonicalResearchIndex = MIGRATION_MANIFEST.findIndex(
-    ({ id }) => id === sessionResearchMembershipMigration.id
-  )
-  const canonicalResearch = MIGRATION_MANIFEST[canonicalResearchIndex]!
-  const reading = manifest.find(({ id }) => id === literatureReadingStatusMigration.id)
-  const hasReading = ledger.some(({ id }) => id === literatureReadingStatusMigration.id)
-  const knownPrefix = MIGRATION_MANIFEST.slice(0, canonicalResearchIndex + 1)
-  if (
-    legacy.length !== 1 ||
-    legacy[0]!.checksum !== LEGACY_RESEARCH_MEMBERSHIP_CHECKSUM ||
-    ledger.some(({ id }) => id === sessionResearchMembershipMigration.id) ||
-    research?.checksum !== canonicalResearch.checksum ||
-    reading?.checksum !==
-      MIGRATION_MANIFEST.find(({ id }) => id === literatureReadingStatusMigration.id)?.checksum ||
-    (!hasReading &&
-      (ledger.length !== knownPrefix.length - 1 ||
-        ledger.at(-1)?.id !== LEGACY_RESEARCH_MEMBERSHIP_ID))
-  ) {
-    throw new DatabaseMigrationError(
-      'database_history_invalid',
-      'The legacy research migration history does not match its released compatibility contract.',
-      false,
-      LEGACY_RESEARCH_MEMBERSHIP_ID
-    )
-  }
-  // Keep the original row, checksum and appliedAt on disk. This one exact released
-  // payload is equivalent to 0052; do not sort away holes or accept both identities.
-  const normalized = ledger.map((row) =>
-    row.id === LEGACY_RESEARCH_MEMBERSHIP_ID
-      ? { id: canonicalResearch.id, checksum: canonicalResearch.checksum }
-      : row
-  )
-  validateLedger(
-    hasReading ? normalized.slice(0, knownPrefix.length) : normalized,
-    hasReading
-      ? knownPrefix
-      : knownPrefix.filter(({ id }) => id !== literatureReadingStatusMigration.id)
-  )
-  validateLedger(
-    normalized,
-    hasReading ? manifest : manifest.filter(({ id }) => id !== literatureReadingStatusMigration.id)
-  )
-  try {
-    await runMigrationVerifiers(client, sessionResearchMembershipMigration.verifiers)
-  } catch (error) {
-    throw classifyDatabaseFailure(error, 'validation', LEGACY_RESEARCH_MEMBERSHIP_ID)
-  }
-  return normalized
-}
-
 const readForeignKeyState = async (client: PrismaClient): Promise<number> => {
   const rows = await migrationSqlExecutor.query<SqliteForeignKeyStateRow[]>(
     client,
@@ -1838,7 +1919,10 @@ const classifyDatabaseFailure = (
   if (validationFailure) {
     return new DatabaseMigrationError(
       'database_validation_failed',
-      'The existing database does not satisfy the required schema contract.',
+      error instanceof DatabaseValidationError &&
+        error.data.kind === 'literature-doi-identity-alias-conflict'
+        ? error.message
+        : 'The existing database does not satisfy the required schema contract.',
       false,
       migrationId,
       { cause: error }
@@ -1979,14 +2063,38 @@ const applyManifestMigration = async (
   options: {
     repairVisionEvidenceReference?: boolean
     repairLiteratureManifestReference?: boolean
+    replaceLegacyLedgerRow?: Readonly<{ id: string; checksum: string }>
   } = {}
 ): Promise<void> => {
   const preserveCurrentSchema = await hasCurrentManagedFileVersionFoundation(client)
+  const hasSlurmColumns = async (table: string): Promise<boolean> => {
+    const columns = await migrationSqlExecutor.query<Array<{ name: string }>>(
+      client,
+      `PRAGMA table_info("${table}")`
+    )
+    return columns.some(({ name }) => SLURM_JOB_RELIABILITY_ADDED_COLUMNS[table]?.includes(name))
+  }
+  // These two frozen rebuilds need adaptation only when an earlier current-schema adoption has
+  // already introduced Slurm diagnostics. Otherwise retain their original replay boundaries.
+  const preservesSlurmColumns =
+    preserveCurrentSchema &&
+    (migration.id === computeJobRemoteCleanupMigration.id
+      ? (await hasSlurmColumns('ComputeJob')) || (await hasSlurmColumns('ComputeJobOperation'))
+      : migration.id === computeJobHarvestRetryMigration.id &&
+        (await hasSlurmColumns('ComputeJob')))
   const canAdaptCurrentSchema =
     preserveCurrentSchema &&
     migration.id !== managedFileVersionFoundationMigration.id &&
     (migration.id < managedFileVersionFoundationMigration.id ||
-      migration.id === numericAndNullConstraintsMigration.id) &&
+      migration.id === numericAndNullConstraintsMigration.id ||
+      preservesSlurmColumns ||
+      (migration.id === slurmJobReliabilityMigration.id &&
+        (
+          await migrationSqlExecutor.query<{ name: string }[]>(
+            client,
+            'PRAGMA table_info("ComputeJob")'
+          )
+        ).some(({ name }) => name === 'kubernetesWorkspace'))) &&
     MIGRATION_MANIFEST.some(
       (candidate) => candidate.id === migration.id && candidate.checksum === migration.checksum
     )
@@ -1998,10 +2106,14 @@ const applyManifestMigration = async (
   // An unledgered current schema can already carry 0028's stronger CHECKs. Accept that exact
   // immutable suffix while verifying older steps, so their ALTERs are not replayed over it.
   const allowedCheckUpgrades = mergeAllowedSuffixChecks(
+    migration.id < imageModelsMigration.id ? IMAGE_MODELS_ALLOWED_SUFFIX_CHECKS : {},
     migration.id < numericAndNullConstraintsMigration.id
       ? NUMERIC_AND_NULL_ALLOWED_SUFFIX_CHECKS
       : {},
-    migration.id < classificationUsageMigration.id ? CLASSIFICATION_ALLOWED_SUFFIX_CHECKS : {}
+    migration.id < classificationUsageMigration.id ? CLASSIFICATION_ALLOWED_SUFFIX_CHECKS : {},
+    migration.id < slurmJobReliabilityMigration.id
+      ? SLURM_JOB_RELIABILITY_ALLOWED_SUFFIX_CHECKS
+      : {}
   )
   const verifyMigrationTarget = async (targetClient: PrismaClient): Promise<void> => {
     if (
@@ -2071,6 +2183,22 @@ const applyManifestMigration = async (
     await client.$transaction(
       async (transaction) => {
         const transactionClient = transaction as unknown as PrismaClient
+        if (options.replaceLegacyLedgerRow) {
+          const removed = await migrationSqlExecutor.execute(
+            transactionClient,
+            'DELETE FROM "_open_science_migrations" WHERE "id" = ? AND "checksum" = ?',
+            options.replaceLegacyLedgerRow.id,
+            options.replaceLegacyLedgerRow.checksum
+          )
+          if (removed !== 1) {
+            throw new DatabaseMigrationError(
+              'database_history_invalid',
+              'The fork database migration row changed before its atomic replacement.',
+              false,
+              options.replaceLegacyLedgerRow.id
+            )
+          }
+        }
         // A pre-ledger build may already have emitted the current generated schema. When this
         // migration's complete verifier contract is already satisfied, adopt its immutable ledger
         // identity without replaying non-idempotent SQLite ALTER TABLE statements.
@@ -2132,6 +2260,18 @@ const applyManifestMigration = async (
           migration.checksum === LITERATURE_SEARCH_TEXT_CHECKSUM
         ) {
           await backfillLiteratureSearchText(transaction)
+        }
+        if (
+          migration.id === literaturePersonalNoteSearchMigration.id &&
+          migration.checksum === LITERATURE_PERSONAL_NOTE_SEARCH_CHECKSUM
+        ) {
+          await backfillLiteraturePersonalNoteSearch(transaction)
+        }
+        if (
+          migration.id === literatureDoiIdentityMigration.id &&
+          migration.checksum === LITERATURE_DOI_IDENTITY_CHECKSUM
+        ) {
+          await backfillLiteratureDoiIdentity(transaction)
         }
         if (options.repairVisionEvidenceReference && !contractAlreadySatisfied) {
           // The upstream history created VisionEvidence before this immutable migration. Rebuild it
@@ -2226,7 +2366,7 @@ const migrateApplicationDatabaseWithManifest = async (
   options: SchemaMigrationOptions = {}
 ): Promise<SchemaMigrationResult> => {
   options.onProgress?.({ phase: 'checking' })
-  let ledger: readonly LedgerRow[]
+  let ledger: LedgerRow[]
   try {
     ledger = await readLedger(client)
   } catch (error) {
@@ -2303,18 +2443,67 @@ const migrateApplicationDatabaseWithManifest = async (
   }
 
   const applied: string[] = []
-  // Only the released legacy fork may lack the independently published reading-status
-  // predecessor. A canonical 0052 ledger with that hole remains invalid.
-  const bridgesLegacyReadingStatus =
-    ledger.some(({ id }) => id === LEGACY_RESEARCH_MEMBERSHIP_ID) &&
-    !ledger.some(({ id }) => id === literatureReadingStatusMigration.id)
-  ledger = await normalizeLegacyResearchLedger(client, ledger, manifest)
-  if (bridgesLegacyReadingStatus) {
-    const readingStatus = manifest.find(({ id }) => id === literatureReadingStatusMigration.id)!
-    await ensureBackupBeforeMigration(readingStatus)
-    await applyManifestMigration(client, readingStatus)
-    applied.push(readingStatus.id)
-    ledger = await normalizeLegacyResearchLedger(client, await readLedger(client), manifest)
+  // The personal fork shipped history as 0051 before upstream assigned that number, and
+  // intermediate fork releases used 0055 and 0058 before upstream reassigned those numbers.
+  // Only bridge an exact, complete released ledger. Keep the derived tables and authoritative
+  // Session files intact; the 0059 history migration adopts them after the upstream suffix.
+  const legacyHistoryCandidates = [
+    {
+      migration: jsonlSessionHistory0058Migration,
+      expectedThroughId: '0057_project_optimization_prompt'
+    },
+    {
+      migration: legacySessionHistoryMigration,
+      expectedThroughId: '0050_literature_translation'
+    },
+    {
+      migration: jsonlSessionHistory0055Migration,
+      expectedThroughId: '0054_slurm_job_reliability'
+    }
+  ] as const
+  const legacyHistory = legacyHistoryCandidates
+    .map((candidate) => ({
+      ...candidate,
+      row: ledger.find(({ id }) => id === candidate.migration.id)
+    }))
+    .find(({ row }) => row !== undefined)
+  if (legacyHistory?.row && manifest.some(({ id }) => id === sessionHistoryMigration.id)) {
+    const { row, migration, expectedThroughId } = legacyHistory
+    const prefix = ledger.slice(0, -1)
+    const expectedPrefix = MIGRATION_MANIFEST.filter(({ id }) => id <= expectedThroughId)
+    const legacyChecksum = checksumMigrationPayload(
+      migration.id,
+      migration.statements,
+      migration.verifiers,
+      migration.operations
+    )
+    if (
+      ledger.at(-1) !== row ||
+      prefix.length !== expectedPrefix.length ||
+      row.checksum !== legacyChecksum
+    ) {
+      throw new DatabaseMigrationError(
+        'database_history_invalid',
+        'The fork database migration history does not match its released history migration.',
+        false,
+        migration.id
+      )
+    }
+    validateLedger(prefix, expectedPrefix)
+    // Also validate against the requested manifest before any mutation or backup retirement.
+    validateLedger(prefix, manifest)
+    const next = manifest[prefix.length]!
+    await runMigrationVerifiers(client, migration.verifiers)
+    // Keep the pre-upgrade snapshot: it must retain the exact released fork row and checksum.
+    // The frozen row is replaced only inside the first upstream migration's transaction, so a
+    // failure there rolls back both the schema work and the legacy ledger row.
+    options.onProgress?.({ phase: 'migrating', migrationId: next.id })
+    await ensureBackupBeforeMigration(next)
+    await applyManifestMigration(client, next, {
+      replaceLegacyLedgerRow: { id: row.id, checksum: legacyChecksum }
+    })
+    applied.push(next.id)
+    ledger = await readLedger(client)
   }
   const appliedCount = validateLedger(ledger, manifest)
   if (appliedCount === manifest.length) {
@@ -2393,6 +2582,9 @@ const migrateApplicationDatabaseWithManifest = async (
   )
   const adoptedLegacy = appliedCount === 0 && hasExistingApplicationTables
   const allowedSuffixChecks = mergeAllowedSuffixChecks(
+    manifest.some((entry) => entry.id === imageModelsMigration.id)
+      ? IMAGE_MODELS_ALLOWED_SUFFIX_CHECKS
+      : {},
     adoptsDatabaseDomainConstraints ? DATABASE_DOMAIN_ALLOWED_SUFFIX_CHECKS : {},
     adoptsNotificationAttentionMetadata ? NOTIFICATION_ATTENTION_ALLOWED_SUFFIX_CHECKS : {},
     adoptsDatabaseJsonConstraints ? DATABASE_JSON_ALLOWED_SUFFIX_CHECKS : {},
@@ -2404,6 +2596,9 @@ const migrateApplicationDatabaseWithManifest = async (
     adoptsComputeJobOperation ? COMPUTE_JOB_OPERATION_ALLOWED_SUFFIX_CHECKS : {},
     manifest.some((entry) => entry.id === classificationUsageMigration.id)
       ? CLASSIFICATION_ALLOWED_SUFFIX_CHECKS
+      : {},
+    manifest.some((entry) => entry.id === slurmJobReliabilityMigration.id)
+      ? SLURM_JOB_RELIABILITY_ALLOWED_SUFFIX_CHECKS
       : {}
   )
 

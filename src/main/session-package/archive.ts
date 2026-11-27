@@ -14,14 +14,16 @@ import {
   type PackageProgress
 } from '../../shared/session-package'
 import { readFileWithinLimit } from '@aipoch/durable-files'
-import { resolveStorageKey } from '../artifacts/provenance-storage'
+import { assertRegularStoragePath as assertPackageSourcePath } from '../artifacts/provenance-storage'
 import { digestFileWithinBudget } from '../bounded-file-io'
 import { pacedFileTransform } from '../file-io-pacing'
-import { assertPackageCapacity, packageCapacityChecker } from './capacity'
+import { assertPackageCapacity, packageCapacityChecker, packageDiskReserveBytes } from './capacity'
 import { createPackageContentVerifier } from './materialize'
 
 // Keep this diagnostic stable across the inspection worker's error-message boundary.
 export const PACKAGE_REQUIRES_UPDATE = 'Session package requires a newer version of Open Science.'
+export const isInvalidPackageArchive = (error: unknown): boolean =>
+  error instanceof Error && 'tarCode' in error && error.tarCode === 'TAR_BAD_ARCHIVE'
 const compatibilityHeaderSchema = z.object({
   format: z.literal('open-science-session'),
   schemaVersion: z.number().int().positive(),
@@ -44,17 +46,7 @@ const MAX_ENTRIES = 10004
 const ENTRY_PATH =
   /^(manifest\.json|session\.json|records\.json|ro-crate-metadata\.json|README\.md|objects\/[a-f0-9]{64})$/
 
-// The configured root may itself use a platform alias (/var -> /private/var). Below that owned
-// root, reject links at every level so a Notebook directory cannot include unrelated local data.
-export const assertPackageSourcePath = async (root: string, key: string): Promise<void> => {
-  resolveStorageKey(root, key)
-  const segments = key.split('/')
-  for (let length = 1; length <= segments.length; length++) {
-    const info = await lstat(join(root, ...segments.slice(0, length)))
-    if (info.isSymbolicLink() || (!info.isDirectory() && !info.isFile()))
-      throw new Error('Session package source contains a link or special file.')
-  }
-}
+export { assertPackageSourcePath }
 
 export const fileChecksum = async (path: string, signal?: AbortSignal): Promise<string> =>
   (await digestFileWithinBudget(path, PACKAGE_MAX_BYTES, signal)).checksum
@@ -195,7 +187,7 @@ export const readPackageArchive = async (
     if (!metadata.isFile() || metadata.size > PACKAGE_MAX_BYTES)
       throw new Error('Session package exceeds the archive limit.')
     await mkdir(directory, { recursive: true, mode: 0o700 })
-    const checkCapacity = await packageCapacityChecker(directory)
+    const checkCapacity = await packageCapacityChecker(directory, packageDiskReserveBytes)
     const entries = new Set<string>()
     let total = 0
     let unknownEntries = false
@@ -321,7 +313,8 @@ export const validatePackageDirectory = async (
   directory: string,
   signal?: AbortSignal,
   entries?: Set<string>,
-  onProgress?: (progress: PackageProgress) => void
+  onProgress?: (progress: PackageProgress) => void,
+  omittedStorageKeys: ReadonlySet<string> = new Set()
 ): Promise<SessionPackageManifest> => {
   const rawManifest: unknown = JSON.parse(
     await readFileWithinLimit(join(directory, 'manifest.json'), MAX_MANIFEST_BYTES)
@@ -374,6 +367,9 @@ export const validatePackageDirectory = async (
       contentPaths.set(entry.path, entry)
     }
     declared.add(entry.path)
+    // Forwarding replaces optional film objects from verified local copies. Import callers
+    // never omit content, and a shared object still needs verification for its other aliases.
+    if (entry.storageKey && omittedStorageKeys.has(entry.storageKey)) continue
     const file = join(directory, entry.path)
     await assertPackageSourcePath(directory, entry.path)
     const details = await lstat(file)
@@ -382,7 +378,10 @@ export const validatePackageDirectory = async (
       details.size !== entry.sizeBytes ||
       (await verifyContent(file, entry.sizeBytes, signal)).checksum !== entry.checksum
     ) {
-      throw new Error('Session package content checksum or size mismatch.')
+      // The inspection worker already preserves this archive classification across processes.
+      throw Object.assign(new Error('Session package content checksum or size mismatch.'), {
+        tarCode: 'TAR_BAD_ARCHIVE'
+      })
     }
     onProgress?.({
       phase: 'validating',

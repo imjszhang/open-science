@@ -1,4 +1,18 @@
-import { hasPendingLifecycleSettlement, waitForLifecycleSettlement } from './lifecycle-settlement'
+import { composeImageTasks } from './composition/image-tasks'
+import { RestrictedInferenceRunner } from './acp/restricted-inference-runner'
+import { PromptOptimizationService } from './projects/prompt-optimization'
+import { ScheduleRunSessions } from './schedules/run-session'
+import { ScheduleMcp } from './schedules/mcp'
+import { ScheduleManagement } from './schedules/management'
+import { ScheduleRepository } from './schedules/repository'
+import { ScheduleDispatcher } from './schedules/dispatcher'
+import { createScheduleExecution } from './schedules/execution'
+import { getProjectDbClient as getScheduleDatabase } from './projects/prisma-client'
+import { resolveConfigRoot as scheduleConfigRoot } from './storage-root'
+import { composeResearchFilm } from './composition/research-film'
+import { composeImageModel } from './composition/image-model'
+import { createLocalModelApi } from './local-models/owner'
+import { registerLocalModelIpcHandlers } from './desktop-surface-declarations'
 import { type DiagnosticOperation } from '@aipoch/diagnostics/node'
 import type { ArtifactReproducibilityCheckState } from '../shared/artifact-reproducibility'
 import type { SessionSummary } from '../shared/session-persistence'
@@ -26,7 +40,7 @@ import { composeDesktopUtilities } from './composition/desktop-utilities'
 import { composeDocumentReading } from './composition/document-reading'
 import { composeHandoff, composeStorageHandoff } from './composition/handoff'
 import { composeManagedFiles } from './composition/managed-files'
-import { composeManagedExecution } from './composition/managed-execution'
+import { toPptxDraftChangedEvent } from './pptx-edit/draft-summary'
 import { composeNotebookBridge } from './composition/notebook-bridge'
 import { composeNotebookRuntime } from './composition/notebook-runtime'
 import { composeNotebookSurfaces } from './composition/notebook-surfaces'
@@ -59,11 +73,16 @@ import {
   createElectronSurfaceAdapter
 } from './desktop-surface-declarations'
 import { LocalePreferenceOwner } from './locale/owner'
+import { netFetchStandard } from './network-fetch'
+import { OrgCaseService } from './session-package/org-cases'
 import { createManagedPreviewProtocolHandler } from './managed-preview-handler'
 import { runtimeMetadata } from './runtime-metadata'
 
-import { QUIT_SHUTDOWN_BUDGET_MS, type ShutdownStepOutcome } from './lifecycle-shutdown'
-import { createLogger, diagnosticErrorFields } from '@aipoch/diagnostics/node'
+import {
+  createQuitPreparation,
+  QUIT_SHUTDOWN_BUDGET_MS,
+  type ShutdownStepOutcome
+} from './lifecycle-shutdown'
 import { type NativeTranslator } from './locale/main-process-messages'
 import type { PreviewProtocolRegistrar } from './managed-preview-protocol'
 import { TaskNotificationService } from './notifications/task-notifications'
@@ -85,15 +104,14 @@ import { detectActiveSessions } from './storage/detect-active'
 import {
   isMigrationInProgress,
   isMigrationPending,
-  runDataRootStartupRecovery,
   withDataRootWrite
 } from './storage/migration-state'
 import type { TaskControlPorts } from './tasks/task-control-ports'
 import type { TaskAgentPort } from './tasks/task-runner'
 import type { TrayNavigationSession } from './tray-navigation'
+import { defaultOcrLanguagesForLocale } from '../shared/local-models'
 
 export type IpcRegistrationOptions = {
-  invokeObservationNative?: import('./observation-desktop/contract').ObservationNativeInvoke
   notificationDelivery?: (
     translate: NativeTranslator
   ) => import('./notifications/desktop-delivery').DesktopNotificationDelivery
@@ -159,12 +177,17 @@ export type ApplicationRuntimeInterfaces = {
     'configureDesktop' | 'syncViewState' | 'handleAppFocus' | 'handleWindowCreated' | 'refreshBadge'
   >
   settingsService: WindowSettingsCapabilities
+  initializeDesktopKiloDefaults: (upgrading: boolean) => Promise<void>
   commitClosePreference: (
     preference: Parameters<WindowSettingsCapabilities['setClosePreference']>[0]
   ) => Promise<void>
   taskAgent: TaskAgentPort
-  managedExecution: import('./managed-execution-external-port').ManagedExecutionExternalPort
-  sessionPackageTransfer: import('./session-package-external-port').SessionPackageExternalPort
+  taskNotebook: Pick<
+    import('./notebook/runtime-service').NotebookRuntimeService,
+    'inspectTaskExecution'
+  >
+  taskNotebookEnvironment: import('./notebook/environment-lifecycle-workflows').ManagedNotebookSetup
+  taskNotebookRuntimes: import('./web-service/task-api').TaskNotebookRuntimes
   taskControls: TaskControlPorts
   computePreferences: Pick<SessionEnabledComputeHostsOwner, 'withReservation' | 'set'>
   sessionDeletionCapability: Pick<SessionDeletion, 'setSessionDeletionHandlers'>
@@ -172,7 +195,9 @@ export type ApplicationRuntimeInterfaces = {
   detectActiveSessions: () => ReturnType<typeof detectActiveSessions>
   listTrayNavigationSessions: () => Promise<readonly TrayNavigationSession[]>
   prepareDesktopUpdate: import('./update/strategy').InstallGate
-  inspectDesktopUpdate: () => Promise<import('./update/strategy').InstallReadiness>
+  inspectDesktopUpdate: (
+    signal?: AbortSignal
+  ) => Promise<import('./update/strategy').InstallReadiness>
   abortDesktopUpdate: () => void
   hasActivePackageTransfer: () => boolean
   hasActiveReviewerWork: () => boolean
@@ -195,7 +220,6 @@ export type IpcRegistration = ApplicationRuntimeInterfaces & {
 export const createApplicationModules = async (
   {
     mainEntryPath,
-    invokeObservationNative,
     settingsStore,
     managedPreviewProtocol,
     headless = false,
@@ -291,6 +315,12 @@ export const createApplicationModules = async (
     runtimeRef,
     modules
   })
+  const imageModel = await composeImageModel({
+    managedFileVersionService: uploadStorage.managedFileVersionService,
+    ...settingsBootstrap,
+    ...sessionFoundation,
+    modules
+  })
   const sessionPackages = await composeSessionPackages({
     ...settingsBootstrap,
     ...storageStartup,
@@ -298,6 +328,12 @@ export const createApplicationModules = async (
     ...sessionFoundation,
     getDetectSessionExportBlockingSessions: () =>
       projectLifecycle.detectSessionExportBlockingSessions,
+    getSessionExportOwners: () => ({
+      archiveCoordinator: projectLifecycle.archiveCoordinator,
+      sessionPersistenceCoordinator: sessionAuthority.sessionPersistenceCoordinator,
+      notebookService: notebookRuntime.notebookService
+    }),
+    readImageTasks: (scope) => imageTasks.list(scope, true),
     modules
   })
   const managedFiles = composeManagedFiles({
@@ -305,9 +341,14 @@ export const createApplicationModules = async (
     managedFileVersionService: uploadStorage.managedFileVersionService,
     ...sessionFoundation,
     getNotebookInputRegistry: () => sessionAuthority.notebookInputRegistry,
+    captureImageGenerationPreviewScope: (request) =>
+      notebookBridge.notebookRpcServer.captureImageGenerationPreviewScope(request),
     // Catalog access begins after composition, sharing the application's sole Literature owner.
     readLiteratureItems: (itemIds) => researchCatalog.literatureCatalog.getMany(itemIds)
   })
+  managedFiles.pptxDrafts.subscribe((event) =>
+    applicationEvents.publish('pptx-draft:changed', toPptxDraftChangedEvent(event))
+  )
   const sessionAuthority = await composeSessionAuthority({
     uploadRepository: uploadStorage.uploadRepository,
     managedFileVersionService: uploadStorage.managedFileVersionService,
@@ -320,7 +361,6 @@ export const createApplicationModules = async (
   })
   const documentReading = await composeDocumentReading({
     sessionPackageService: sessionPackages.sessionPackageService,
-    declareElectronAdapter,
     applicationEvents,
     pdfUploadImporter: uploadStorage.pdfUploadImporter,
     uploadRepository: uploadStorage.uploadRepository,
@@ -328,10 +368,69 @@ export const createApplicationModules = async (
     ...managedFiles,
     ...sessionAuthority,
     modules,
-    settingsService: settingsBootstrap.settingsService
+    settingsService: settingsBootstrap.settingsService,
+    defaultOcrLanguages: () => defaultOcrLanguagesForLocale(localeOwner.snapshot().locale)
   })
+  const optimizationRunner = new RestrictedInferenceRunner({
+    appVersion: runtimeMetadata().version,
+    configRoot: sessionAuthority.configRoot,
+    profileNamespace: 'prompt-optimization',
+    taskOnly: true,
+    allowNativeCodexSubscription: true,
+    resolveTarget: (target, context) =>
+      settingsBootstrap.settingsService.resolveExplicitAgentBackend(target, context)
+  })
+  await modules.add({ optimizationRunner }, ({ optimizationRunner: runner }) => ({
+    name: 'prompt-optimization',
+    capability: undefined,
+    start: () => runner.sweepStaleProfiles(),
+    dispose: () => runner.shutdown()
+  }))
+  const promptOptimization = new PromptOptimizationService({
+    getProject: (id) => sessionPackages.projectRepository.get(id),
+    resolveTarget: settingsBootstrap.resolveSessionAgentTarget,
+    runner: optimizationRunner
+  })
+  const imageTasks = await composeImageTasks({
+    imageModel,
+    managedFiles,
+    sessionAuthority,
+    sessionRepository: sessionFoundation.sessionRepository,
+    modules
+  })
+  const notifications = composeNotifications({
+    surfaceAdapters,
+    settingsBootstrap,
+    storageStartup,
+    sessionAuthority,
+    notificationDelivery,
+    headless,
+    translate
+  })
+  const researchFilm = await composeResearchFilm({
+    translate,
+    applicationEvents,
+    taskNotifications: notifications.taskNotifications,
+    previewResources: managedFiles.previewResources,
+    ...settingsBootstrap,
+    ...sessionFoundation,
+    ...sessionAuthority,
+    ...sessionPackages,
+    modules
+  })
+  const localModels = createLocalModelApi(
+    documentReading.localModelOwner,
+    documentReading.localTranslationModels,
+    documentReading.ocrModels,
+    researchFilm.researchNarrationModels,
+    researchFilm.videoExportModels
+  )
+  declareElectronAdapter('local-models', () => registerLocalModelIpcHandlers(localModels))
+  const scheduleRepository = new ScheduleRepository(() => getScheduleDatabase(scheduleConfigRoot()))
   const projectLifecycle = composeProjectLifecycle({
-    stopManagedProject: (projectId) => managedExecution.stopProject(projectId),
+    imageTasks,
+    promptOptimization,
+    scheduleRepository,
     applicationEvents,
     ...storageStartup,
     uploadRepository: uploadStorage.uploadRepository,
@@ -366,20 +465,6 @@ export const createApplicationModules = async (
     composition
   })
   const specialistCatalog = await composeSpecialistCatalog({ ...settingsBootstrap, composition })
-  const managedExecution = await composeManagedExecution({
-    invokeObservationNative,
-    desktopLocale: () => localeOwner.snapshot().locale,
-    applicationEvents,
-    managedFiles,
-    sessionAuthority,
-    sessionPackages,
-    projectLifecycle,
-    notebookRuntime,
-    runtimeRef,
-    modules
-  })
-  notebookRuntime.notebookLifecycle = managedExecution.notebookLifecycle
-  sessionAuthority.notebookActivityRef.current = managedExecution.notebookLifecycle
   const researchCatalog = await composeResearchCatalog({
     applicationEvents,
     ...settingsBootstrap,
@@ -409,15 +494,6 @@ export const createApplicationModules = async (
     ...notebookRuntime,
     ...specialistCatalog,
     modules
-  })
-  const notifications = composeNotifications({
-    surfaceAdapters,
-    settingsBootstrap,
-    storageStartup,
-    sessionAuthority,
-    notificationDelivery,
-    headless,
-    translate
   })
   const connectors = await composeConnectors({
     canRequestDesktopCredential,
@@ -481,7 +557,6 @@ export const createApplicationModules = async (
     mainEntryPath
   })
   const notebookBridge = await composeNotebookBridge({
-    managedExecution: managedExecution.internal,
     ...settingsBootstrap,
     managedFileVersionService: uploadStorage.managedFileVersionService,
     runtimeRef,
@@ -498,6 +573,7 @@ export const createApplicationModules = async (
     ...computeAdmission,
     ...agentControls,
     ...delegation,
+    imageModel,
     modules,
     composition
   })
@@ -523,10 +599,19 @@ export const createApplicationModules = async (
     sessionAuthority,
     translate
   })
+  let wakeSchedules = (): void => {}
+  const publishScheduleChange = (projectId: string, sessionId: string | null): void => {
+    applicationEvents.publish('schedules:changed', { projectId, sessionId })
+    wakeSchedules()
+  }
+  const schedules = new ScheduleManagement(
+    scheduleRepository,
+    sessionAuthority.sessionPersistenceCoordinator,
+    projectLifecycle.archiveCoordinator,
+    publishScheduleChange
+  )
   const agentRuntime = await composeAgentRuntime({
-    stopManagedSession: (projectId, sessionId) =>
-      managedExecution.stopSession(projectId, sessionId),
-    runtimeSessionOwner: managedExecution.runtimeSessions,
+    schedules: new ScheduleMcp(schedules),
     sandboxNetworkApprovalOwner: sessionProjection.sandboxNetworkApprovalOwner,
     ...settingsBootstrap,
     ...storageStartup,
@@ -610,8 +695,8 @@ export const createApplicationModules = async (
   })
   const handoff = await composeHandoff({
     holdUpdateAdmission: () => applicationCommandComposition.holdUpdateAdmission(),
-    loadSessionSummaries: () => sessionFoundation.sessionRepository.loadSessionSummaries(),
-    managedExecution,
+    loadSessionSummaries: (signal) =>
+      sessionFoundation.sessionRepository.loadSessionSummaries(signal),
     declareElectronAdapter,
     webSessionPersistenceFlush,
     ...settingsBootstrap,
@@ -674,7 +759,6 @@ export const createApplicationModules = async (
     composition
   })
   const storageHandoff = composeStorageHandoff({
-    resumeManagedExecution: () => managedExecution.resume(),
     declareElectronAdapter,
     webSessionPersistenceFlush,
     ...settingsBootstrap,
@@ -689,17 +773,6 @@ export const createApplicationModules = async (
   })
   const artifactSurfaces = composeArtifactSurfaces({
     reportReproducibilityCheck,
-    onArtifactsPublished: async (artifacts) => {
-      const scopes = new Map<string, { projectId: string; sessionId: string }>()
-      for (const artifact of artifacts) {
-        if (!artifact.projectId) continue
-        const scope = { projectId: artifact.projectId, sessionId: artifact.sessionId }
-        scopes.set(JSON.stringify([scope.projectId, scope.sessionId]), scope)
-      }
-      await Promise.all(
-        [...scopes.values()].map((scope) => managedExecution.reconcilePublishedOutputs(scope))
-      )
-    },
     surfaceAdapters,
     declareElectronAdapter,
     ...storageStartup,
@@ -727,13 +800,6 @@ export const createApplicationModules = async (
     ...projectLifecycle,
     ...agentRuntime,
     translate
-  })
-  await runDataRootStartupRecovery(() => managedExecution.recover(), {
-    reportFailure: (error) =>
-      createLogger('managed-research-execution').error(
-        'Managed execution recovery remains pending',
-        diagnosticErrorFields(error)
-      )
   })
   surfaceAdapters.push(
     ...createCoreElectronSurfaces({
@@ -807,17 +873,58 @@ export const createApplicationModules = async (
     declareElectronAdapter
   })
   sessionAuthority.reviewerCommandOwnerRef.current = reviewerCommandOwner
+  const orgCases = new OrgCaseService({
+    getLabView: () => settingsBootstrap.settingsService.getLabView?.() ?? { state: 'unconfigured' },
+    listLabCases: (query, signal) => settingsBootstrap.settingsService.listLabCases(query, signal),
+    getLabCase: (caseId, signal) => settingsBootstrap.settingsService.getLabCase(caseId, signal),
+    getLabCaseDownload: (caseId, signal) =>
+      settingsBootstrap.settingsService.getLabCaseDownload(caseId, signal),
+    uploadLabCase: (input, signal) =>
+      settingsBootstrap.settingsService.uploadLabCase(input, signal),
+    enqueuePackageFile: (path, onReleased, validateBeforeTarget) =>
+      sessionPackageSurfaces.sessionPackageDesktop.enqueueFile(
+        path,
+        onReleased,
+        validateBeforeTarget
+      ),
+    isImportBusy: () =>
+      sessionPackageSurfaces.sessionPackageDesktop.operations.active ||
+      sessionPackageSurfaces.browserPackageImport.active,
+    cancelQueuedFile: (path) =>
+      sessionPackageSurfaces.sessionPackageDesktop.cancelReceivedFile(path),
+    publishDownloadChanged: (snapshot) =>
+      applicationEvents.publish('sessions:org-case-download-changed', snapshot),
+    downloadFetch: netFetchStandard
+  })
+  const unregisterOrgCaseUploader =
+    sessionPackageSurfaces.sessionPackageDesktop.registerOrgCaseUploader?.((input, signal) =>
+      orgCases.uploadCase(input, signal)
+    )
+  const unregisterOrgTransferCheck = sessionPackageSurfaces.registerExternalTransferCheck?.(() =>
+    orgCases.hasActiveDownload()
+  )
+  const unsubscribeOrgCasesLabSync = applicationEvents.subscribe?.((event) => {
+    if (event.channel === 'settings:changed') {
+      orgCases.handleLabViewChanged(event.payload.lab)
+    }
+  })
+  await modules.add(orgCases, (cases) => ({
+    name: 'org-cases',
+    capability: cases,
+    dispose: () => {
+      unregisterOrgCaseUploader?.()
+      unregisterOrgTransferCheck?.()
+      unsubscribeOrgCasesLabSync?.()
+      cases.dispose()
+    }
+  }))
   const commandDependencies = composeCommandDependencies({
-    runObservation: managedExecution.external.observation!,
-    browserRecording: managedExecution.external.projectRecordings!,
-    researchRuns: managedExecution.researchRuns,
-    researchDemos: managedExecution.researchDemos,
-    researchExecutionProfiles: managedExecution.service,
+    schedules,
+    imageTasks,
     localeOwner,
     reportUploadProgress,
     sideChatCommands,
     applicationEvents,
-    readObservationBindings: managedExecution.readObservationBindings,
     settingsBootstrap,
     storageStartup,
     ...uploadStorage,
@@ -827,6 +934,8 @@ export const createApplicationModules = async (
     managedFiles,
     sessionAuthority,
     documentReading,
+    researchFilm,
+    localModels,
     projectLifecycle,
     notebookRuntime,
     researchCatalog,
@@ -846,10 +955,12 @@ export const createApplicationModules = async (
     storageHandoff,
     artifactSurfaces,
     sessionPackageSurfaces,
+    orgCases,
     reviewerCommandOwner,
     listAppIconPreviews
   })
   await composeBackendLifecycle({
+    notebookService: notebookRuntime.notebookService,
     settingsBootstrap,
     managedFiles,
     sessionAuthority,
@@ -870,8 +981,59 @@ export const createApplicationModules = async (
     dispose: () => owner.dispose(),
     disposeTimeoutMs: QUIT_SHUTDOWN_BUDGET_MS
   }))
+  // Deferred catalog cleanup starts after foreground commands are ready. Session Details recovery
+  // is triggered by the Session load path when the user opens a Session.
+  await modules.add(sessionProjection, (projection) => {
+    const recovery = projection.createDeferredRecovery(async () => undefined)
+    return {
+      name: 'deferred-session-recovery',
+      capability: recovery,
+      start: () => recovery.start(),
+      dispose: () => recovery.dispose(),
+      disposeTimeoutMs: QUIT_SHUTDOWN_BUDGET_MS
+    }
+  })
+  const scheduleDispatcher = await modules.add(undefined, () => {
+    const owner = new ScheduleDispatcher(
+      () => getScheduleDatabase(scheduleConfigRoot()),
+      createScheduleExecution({
+        runSessions: new ScheduleRunSessions(
+          sessionAuthority.sessionPersistenceCoordinator,
+          projectLifecycle.archiveCoordinator,
+          (id) => sessionPackages.projectRepository.get(id),
+          () => settingsBootstrap.settingsService.getSettingsView()
+        ),
+        sessions: sessionAuthority.sessionPersistenceCoordinator,
+        runtime: agentRuntime.runtime,
+        notebook: notebookRuntime.notebookService,
+        archive: projectLifecycle.archiveCoordinator,
+        resolveAgentTarget: settingsBootstrap.resolveSessionAgentTarget
+      }),
+      publishScheduleChange
+    )
+    wakeSchedules = () => owner.wake()
+    owner.start()
+    return {
+      name: 'session-schedules',
+      capability: owner,
+      dispose: () => owner.dispose(QUIT_SHUTDOWN_BUDGET_MS),
+      disposeTimeoutMs: QUIT_SHUTDOWN_BUDGET_MS
+    }
+  })
   composition.phase('commands')
-  let quitPreparationGeneration = 0
+  const quitPreparation = createQuitPreparation({
+    quiesceAuthentication: () => settingsBootstrap.settingsService.quiesceAuthentication(),
+    prepareAgent: () => {
+      scheduleDispatcher.suspend()
+      return agentRuntime.runtime.prepareForQuit()
+    },
+    prepareBackends: () => handoff.shutdownCoordinator.runForQuitPreparation(),
+    abortAgent: () => {
+      agentRuntime.runtime.abortQuitPreparation()
+      scheduleDispatcher.start()
+    },
+    resumeSideChat: () => sideChat.sideChatRuntime.resumeAfterHandoff()
+  })
 
   return {
     fetchPreview: createManagedPreviewProtocolHandler(managedFiles.previewResources),
@@ -899,15 +1061,30 @@ export const createApplicationModules = async (
     taskNotifications: notifications.taskNotifications,
     notificationInbox: storageStartup.notificationInbox,
     settingsService: settingsBootstrap.settingsService,
+    initializeDesktopKiloDefaults: async (upgrading) => {
+      const added =
+        await settingsBootstrap.settingsRepository.initializeDesktopKiloDefaults(upgrading)
+      if (added) await settingsBootstrap.settingsSnapshotCommits.projectAfter(Promise.resolve())
+    },
     commitClosePreference: async (preference) => {
       await settingsBootstrap.settingsSnapshotCommits.currentSnapshotAfter(
         settingsBootstrap.settingsService.setClosePreference(preference)
       )
     },
     taskAgent: agentWorkflows.taskAgent,
-    managedExecution: managedExecution.external,
-    sessionPackageTransfer: sessionPackageSurfaces.sessionPackageHeadless,
+    taskNotebook: notebookRuntime.notebookService,
+    taskNotebookEnvironment: notebookSurfaces.notebookEnvironmentLifecycle.managedSetup,
+    taskNotebookRuntimes: notebookSurfaces.runtimeWorkflows,
     taskControls: {
+      findSessionAfterCatalogHydration: (sessionId) =>
+        withDataRootWrite(() => sessionProjection.findSessionAfterCatalogHydration(sessionId)),
+      findArtifactSessions: (artifactId) =>
+        withDataRootWrite(() =>
+          sessionFoundation.sessionRepository.findArtifactSessions(
+            artifactId,
+            sessionProjection.ensureSessionProjection
+          )
+        ),
       specialists: {
         resolve: (reference) =>
           specialistCatalog.specialistService.resolveRunnableByReference(reference)
@@ -933,8 +1110,8 @@ export const createApplicationModules = async (
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'Session projection is not ready.')
             throw error
-          await sessionProjection.ensureSessionProjection()
-          summaries = await sessionFoundation.sessionRepository.loadSessionSummaries()
+          // Recovery can return readable sessions while the projection is still incomplete.
+          summaries = (await sessionProjection.ensureSessionProjection()).sessions
         }
         const projects = await sessionPackages.projectRepository.list()
         const projectsById = new Map(
@@ -962,30 +1139,14 @@ export const createApplicationModules = async (
     abortDesktopUpdate: handoff.abortDesktopUpdate,
     hasActivePackageTransfer: () =>
       sessionPackageSurfaces.browserPackageImport.active ||
-      sessionPackageSurfaces.sessionPackageDesktop.hasActiveTransfer(),
+      sessionPackageSurfaces.sessionPackageDesktop.hasActiveTransfer() ||
+      orgCases.hasActiveDownload(),
     hasActiveReviewerWork: () =>
       handoff.reviewerModelRuntimeShutdown.current?.hasActiveWork() ?? false,
     getActiveSettingsInstallId: () => settingsBootstrap.settingsService.getActiveInstallId(),
     holdSettingsInstallAdmission: () => settingsBootstrap.settingsService.holdInstallAdmission(),
-    prepareForQuit: async () => {
-      quitPreparationGeneration += 1
-      const outcome = await agentRuntime.runtime.prepareForQuit()
-      if (outcome !== 'completed') return outcome
-      return handoff.shutdownCoordinator.runForQuitPreparation()
-    },
-    abortQuitPreparation: () => {
-      try {
-        agentRuntime.runtime.abortQuitPreparation()
-      } finally {
-        const generation = quitPreparationGeneration
-        const resume = (): void => {
-          if (generation === quitPreparationGeneration)
-            sideChat.sideChatRuntime.resumeAfterHandoff()
-        }
-        if (hasPendingLifecycleSettlement()) void waitForLifecycleSettlement().then(resume)
-        else resume()
-      }
-    },
+    prepareForQuit: quitPreparation.prepareForQuit,
+    abortQuitPreparation: quitPreparation.abortQuitPreparation,
     electronAdapters: {
       beforeCompute: beforeComputeAdapters,
       compute: {

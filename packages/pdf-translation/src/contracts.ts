@@ -213,12 +213,17 @@ const pdfGenerationCodes = [
 export type PdfGenerationFailure = Readonly<{
   code: (typeof pdfGenerationCodes)[number]
   pageNumber?: number
+  pageLocal?: true
 }>
 export function isPdfGenerationFailure(value: unknown): value is PdfGenerationFailure {
   if (!value || typeof value !== 'object') return false
-  const { code, pageNumber } = value as PdfGenerationFailure
+  const { code, pageNumber, pageLocal } = value as PdfGenerationFailure
   return (
     pdfGenerationCodes.includes(code) &&
+    (pageLocal === undefined ||
+      (pageLocal === true &&
+        pageNumber !== undefined &&
+        ['annotations', 'unsupported-layout', 'source-mismatch'].includes(code))) &&
     (pageNumber === undefined ||
       (Number.isInteger(pageNumber) && pageNumber >= 1 && pageNumber <= 500))
   )
@@ -226,19 +231,41 @@ export function isPdfGenerationFailure(value: unknown): value is PdfGenerationFa
 // Match the existing Electron error transport: no raw engine error or document text crosses IPC.
 export class PdfGenerationError extends Error {
   constructor(readonly failure: PdfGenerationFailure) {
-    super(`[pdf-generation:${failure.code}:${failure.pageNumber ?? 0}]`)
+    super(
+      `[pdf-generation:${failure.code}:${failure.pageNumber ?? 0}]${failure.pageLocal ? '[pdf-page-local]' : ''}`
+    )
   }
 }
 export function pdfGenerationFailure(error: unknown): PdfGenerationFailure {
   const match =
-    error instanceof Error ? error.message.match(/\[pdf-generation:([a-z-]+):(\d+)\]/) : null
+    error instanceof Error
+      ? error.message.match(/\[pdf-generation:([a-z-]+):(\d+)\](\[pdf-page-local\])?/)
+      : null
   const failure = match
-    ? { code: match[1], ...(Number(match[2]) ? { pageNumber: Number(match[2]) } : {}) }
+    ? {
+        code: match[1],
+        ...(match[3] ? { pageLocal: true } : {}),
+        ...(Number(match[2]) ? { pageNumber: Number(match[2]) } : {})
+      }
     : undefined
   return isPdfGenerationFailure(failure) ? failure : { code: 'worker-failed' }
 }
 
 /** Local rendering input. The main process owns all cache destinations. */
+export const pdfTranslationLinkLocationSchema = z
+  .object({
+    pageNumber: z.number().int().min(1).max(500),
+    index: z.number().int().nonnegative(),
+    rect: z.tuple([
+      z.number().finite(),
+      z.number().finite(),
+      z.number().finite(),
+      z.number().finite()
+    ])
+  })
+  .strict()
+export type PdfTranslationLinkLocation = z.infer<typeof pdfTranslationLinkLocationSchema>
+
 export type PdfTranslationPdfRequest = Readonly<{
   id: string
   /** Content-first, single-column pagination; original crops retain figures and unsupported glyphs. */
@@ -252,6 +279,9 @@ export type PdfTranslationPdfRequest = Readonly<{
   preserveUnsupported?: boolean
   /** Leave unmatched source objects untouched instead of rejecting the entire PDF. Requires preserveUnsupported. */
   preserveUnmatched?: boolean
+  allowLinkOmission?: boolean
+  /** Source links whose moved hit areas failed preview verification. */
+  dropLinks?: readonly PdfTranslationLinkLocation[]
   /** Reuse only this saved edition; permission and content checks remain main-owned. */
   cache?: Readonly<{
     source: PdfTranslationCheckpointRequest
@@ -300,6 +330,7 @@ export type PdfTranslationPdfResult = Readonly<{
   /** A generated candidate is published only after renderer verification. */
   cacheToken?: string
   cacheHit?: boolean
+  omittedLinks?: readonly PdfTranslationLinkLocation[]
   layoutFailures: readonly (PdfTranslationLayoutFailure & { unitIndex: number })[]
 }>
 export const pdfTranslationReflowLayoutSchema = z

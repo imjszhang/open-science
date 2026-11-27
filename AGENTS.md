@@ -116,7 +116,7 @@ t('{{count}} files', { count: n, defaultValue_one: '{{count}} file' })
 Use `_verb` when the same English word is used as both a noun and a verb and a translated locale
 needs different copy (example: "Archive" → 压缩包 as noun, 归档 as verb). Add the context at the call
 site: `t('Archive', { context: 'verb' })`. Both the bare key and the `_verb` key need catalog entries when both meanings are used.
-The guard currently permits context suffixes `ago`, `duration`, `files`, `inUse`, `language`,
+The guard currently permits context suffixes `ago`, `audit`, `duration`, `files`, `inUse`, `language`,
 `runtime`, `specialists`, `step`, `theme`, `verb`, and `window`; new contexts must be added
 to the guard deliberately, with their call sites and translations.
 
@@ -193,6 +193,21 @@ The suite checks: no empty strings, placeholder parity, correct plural categorie
 Trans tags, no orphaned catalog keys, no missing translations for every `t()` call site, and no
 bare JSX text nodes left unwrapped.
 
+## CLI/MCP Contract
+
+For every new or changed business capability, decide external-agent exposure before coding.
+
+When exposed, register it in the `packages/open-science` Agent capability registry with a stable
+`snake_case` name, the correct group (`discovery`, `setup`, `research`, `delivery`, or
+`literature`), a strict input schema, description, MCP annotations, exposure flags, and a handler
+that reuses the existing Open-Science client or service.
+
+Add unit and real stdio MCP integration tests. Verify correct group isolation. When a first-class CLI
+command is required, update its parsing, help, dispatch, and tests. Record the capability name,
+MCP group, CLI entrypoint, and validation commands in the PR.
+
+For Desktop-only or internal capabilities, record the CLI/MCP boundary and rationale in the PR.
+
 ## Reusable error surfaces
 
 ### ErrorNotice (`src/renderer/src/components/error-notice.tsx`)
@@ -225,6 +240,13 @@ should compose `ErrorNotice` instead of rolling their own layout.
 - `StartupIssueDialog` owns the editable diagnostics preview and exact-payload consent. Keep the
   external GitHub link disabled until the user has reviewed the current URL; editing diagnostics
   invalidates prior consent.
+
+## Split buttons
+
+For a primary action with a separate dropdown arrow, reuse
+`src/renderer/src/components/ui/split-button.tsx`. Keep options, permissions and effects in the
+caller. Use `kind="menu"` for actions or radio choices; use `kind="popover"` for search and custom
+panels. See [SplitButton usage](docs/design.md#splitbutton) before adding a new control.
 
 ## Shared context menus
 

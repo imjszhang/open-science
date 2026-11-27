@@ -425,6 +425,33 @@ describe('HomePage package export progress', () => {
 })
 
 describe('HomePage environment repair notice', () => {
+  it('defers pending project creation until the onboarding backdrop becomes active', async () => {
+    useNavigationStore.setState({ pendingProjectCreation: true })
+
+    await act(async () =>
+      root.render(
+        <HomePage
+          isActive={false}
+          canDeleteProjects={false}
+          hasCompleteSessionCatalog
+          onOpenGlobalSearch={vi.fn()}
+        />
+      )
+    )
+
+    expect(document.body.textContent).not.toContain('Group related sessions under a project.')
+    expect(useNavigationStore.getState().pendingProjectCreation).toBe(true)
+
+    await act(async () =>
+      root.render(
+        <HomePage canDeleteProjects hasCompleteSessionCatalog onOpenGlobalSearch={vi.fn()} />
+      )
+    )
+
+    expect(document.body.textContent).toContain('Group related sessions under a project.')
+    expect(useNavigationStore.getState().pendingProjectCreation).toBe(false)
+  })
+
   it('consumes a global-search request and opens the New Project dialog', async () => {
     useNavigationStore.setState({ pendingProjectCreation: true })
 
@@ -645,7 +672,7 @@ describe('HomePage activity overview', () => {
 
     expect(document.body.textContent).toContain('Project Settings')
     expect(document.body.textContent).toContain(
-      "Update this project's name, description, and agent context."
+      "Update this project's name, description, agent context, and optimization prompt."
     )
     expect(document.body.textContent).toContain('Save')
     expect(document.body.textContent).not.toContain('Save changes')
@@ -680,43 +707,51 @@ describe('HomePage activity overview', () => {
     expect(action.classList).not.toContain('sm:group-hover:opacity-100')
   })
 
-  it('explains unavailable archive in menu content without relying on native title', async () => {
-    useProjectStore.setState({
-      ...createInitialProjectState(),
-      projects: [project],
-      isLoaded: true
-    })
-    useSessionStore.setState({
-      ...createInitialSessionState(),
-      sessions: [
-        sessionWithDelegatedRuns('idle', [
+  it.each([undefined, 600_000])(
+    'explains the archive block for delegated work with archivedAt=%s',
+    async (archivedAt) => {
+      useProjectStore.setState({
+        ...createInitialProjectState(),
+        projects: [project],
+        isLoaded: true
+      })
+      useSessionStore.setState({
+        ...createInitialSessionState(),
+        sessions: [
           {
-            frameId: 'branch-a-child',
-            originMessageId: 'branch-a-prompt',
-            startedAt: 500_000,
-            status: 'running'
+            ...sessionWithDelegatedRuns('idle', [
+              {
+                frameId: 'branch-a-child',
+                originMessageId: 'branch-a-prompt',
+                startedAt: 500_000,
+                status: 'running'
+              }
+            ]),
+            archivedAt
           }
-        ])
-      ]
-    })
+        ]
+      })
 
-    await act(async () =>
-      root.render(
-        <HomePage canDeleteProjects hasCompleteSessionCatalog onOpenGlobalSearch={vi.fn()} />
+      await act(async () =>
+        root.render(
+          <HomePage canDeleteProjects hasCompleteSessionCatalog onOpenGlobalSearch={vi.fn()} />
+        )
       )
-    )
-    openRadixMenu(
-      container.querySelector<HTMLButtonElement>('[aria-label="Open actions for Research project"]')
-    )
+      openRadixMenu(
+        container.querySelector<HTMLButtonElement>(
+          '[aria-label="Open actions for Research project"]'
+        )
+      )
 
-    const archiveItem = Array.from(
-      document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')
-    ).find((item) => item.textContent?.trim().startsWith('Archive'))
-    expect(archiveItem?.getAttribute('aria-disabled')).toBe('true')
-    expect(document.body.querySelector('[role="menu"]')?.textContent).toContain(
-      'Finish or stop active sessions before archiving this project.'
-    )
-  })
+      const archiveItem = Array.from(
+        document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')
+      ).find((item) => item.textContent?.trim().startsWith('Archive'))
+      expect(archiveItem?.getAttribute('aria-disabled')).toBe('true')
+      expect(document.body.querySelector('[role="menu"]')?.textContent).toContain(
+        'Finish or stop active sessions before archiving this project.'
+      )
+    }
+  )
 
   it('pins and unpins a Project from the first menu action', async () => {
     const updateProject = vi.fn(async ({ pinned }: { pinned?: boolean }) => {
@@ -952,7 +987,12 @@ describe('HomePage activity overview', () => {
     const cardGrid = activeSection?.firstElementChild
     const cards = activeSection?.querySelectorAll<HTMLButtonElement>('button') ?? []
     expect(home?.classList.contains('h-svh')).toBe(true)
-    expect(home?.classList.contains('overflow-y-auto')).toBe(true)
+    const scrollingContent = container.querySelector('[data-home-scroll]')
+    expect(scrollingContent).not.toBeNull()
+    expect(scrollingContent?.contains(activeSection!)).toBe(true)
+    expect(scrollingContent?.contains(container.querySelector('[aria-label="Projects"]')!)).toBe(
+      true
+    )
     expect(cardGrid?.classList.contains('grid')).toBe(true)
     expect(cardGrid?.classList.contains('grid-cols-1')).toBe(true)
     expect(cardGrid?.classList.contains('md:grid-cols-2')).toBe(true)
@@ -1538,6 +1578,66 @@ describe('HomePage activity overview', () => {
       expect(
         container.querySelector('[aria-label="Open session Remote analysis, running"]')
       ).not.toBeNull()
+    }
+  )
+
+  it.each(['submitted', 'running'] as const)(
+    'stops counting a %s direct SSH job as Running after cancellation confirmation fails and resumes for Retry',
+    async (status) => {
+      const candidate = session('remote-compute', 'Remote analysis', 'idle', 590_000)
+      useProjectStore.setState({
+        ...createInitialProjectState(),
+        projects: [project],
+        isLoaded: true
+      })
+      useSessionStore.setState({ ...createInitialSessionState(), sessions: [candidate] })
+      const stoppedJob: JobSummary = {
+        ...computeJob(candidate.id, status),
+        execution_mode: 'direct_ssh',
+        cancellation_status: 'failed',
+        cancellation_error: {
+          code: 'cancel_confirmation_failed',
+          message: 'Remote cancellation could not be confirmed.'
+        }
+      }
+      useSessionJobStore.getState().applyUpdate(stoppedJob)
+
+      await act(async () =>
+        root.render(
+          <HomePage canDeleteProjects hasCompleteSessionCatalog onOpenGlobalSearch={vi.fn()} />
+        )
+      )
+
+      const runningCard = (): Element | null =>
+        container.querySelector('[aria-label="Open session Remote analysis, running"]')
+      expect(runningCard()).toBeNull()
+      expect(container.querySelector('[aria-label="1 running"]')).toBeNull()
+
+      await act(async () =>
+        useSessionJobStore.getState().applyUpdate({
+          ...stoppedJob,
+          cancellation_status: 'cancelling',
+          cancellation_error: undefined
+        })
+      )
+      expect(runningCard()).not.toBeNull()
+      expect(container.querySelector('[aria-label="1 running"]')).not.toBeNull()
+
+      // Other execution modes keep their existing active projection on the same failure.
+      await act(async () =>
+        useSessionJobStore.getState().applyUpdate({ ...stoppedJob, execution_mode: 'slurm' })
+      )
+      expect(runningCard()).not.toBeNull()
+
+      await act(async () => useSessionJobStore.getState().applyUpdate(stoppedJob))
+      expect(runningCard()).toBeNull()
+      expect(container.querySelector('[aria-label="1 running"]')).toBeNull()
+
+      // Stopping remote tracking must not suppress a foreground run in the same Session.
+      await act(async () =>
+        useSessionStore.setState({ sessions: [{ ...candidate, status: 'running' }] })
+      )
+      expect(runningCard()).not.toBeNull()
     }
   )
 

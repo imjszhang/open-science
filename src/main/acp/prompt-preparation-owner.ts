@@ -16,11 +16,13 @@ import {
 } from '@aipoch/diagnostics/node'
 import type { AcpPromptRequest } from '../../shared/acp'
 import type { ArtifactReference, FileReference } from '../../shared/artifacts'
+import type { ShellRuntimeBinding } from '../../shared/notebook'
 import { resolveFileTextBudget } from '../../shared/history-preamble'
 import type { NotebookPromptInput } from '../../shared/notebook'
 import { hasCurrentPageIntent, hasFullDocumentIntent } from '../../shared/pdf-preparation-scope'
-import type { UploadedAttachment } from '../../shared/uploads'
+import { imageAttachmentMimeType, type UploadedAttachment } from '../../shared/uploads'
 import type { ResolvedAgentBackend, SkillSelectorUsageObservation } from '../agent-framework/types'
+import { HARNESS_USER_TEXT_RANGE } from '../harness-acp/config'
 import type { NotebookHandoffContext } from '../notebook/session-read-model'
 import type { AcpBackendGenerationView } from './backend-generation-owner'
 import type {
@@ -53,9 +55,10 @@ type NotebookTurnInputs = Readonly<{
   references: FileReference[]
 }>
 type AcpPromptPreparationOwnerOptions = Readonly<{
+  shellRuntimeBindingFor?: (sessionId: string) => ShellRuntimeBinding | undefined
   promptContent: Pick<AcpPromptContentOwner, 'prepare'>
   classificationImages: Pick<AcpClassificationImageLoader, 'load'>
-  imageInputCompatibility?: Pick<ImageInputCompatibilityPort, 'prepare'>
+  imageInputCompatibility?: ImageInputCompatibilityPort
   presentation: Pick<
     AcpSessionPresentationPolicy,
     'buildTurnPromptPrefix' | 'computeExecutionTargetReminder' | 'continuationText'
@@ -92,6 +95,11 @@ type AcpPromptPreparationOwnerOptions = Readonly<{
   isMemoryEnabledForSession?: (sessionId: string) => boolean
   notebook?: Readonly<{
     peekHandoffContext?: (sessionId: string) => NotebookHandoffContext | undefined
+    isReplNamespaceUnavailable?: (
+      projectId: string,
+      sessionId: string,
+      rootFrameId?: string
+    ) => boolean
     registerTurnInputs?: (
       input: NotebookTurnInputs
     ) => Promise<readonly NotebookPromptInput[] | void>
@@ -109,10 +117,12 @@ type AcpPromptPreparationInput = Readonly<{
   projectId: string
   fallbackPromptMessageId?: string
   classificationEnabled?: boolean
+  markUserPromptText?: boolean
   bridgeSkillsAvailable: boolean
   skillImportEnabled: boolean
   skillImportTurnToken: string
   turnSkill: TurnSkillHandle
+  omitMainScopeGuidance?: () => boolean
   protectedContext?: string
   selectedComputeHostIds?: readonly string[]
   turnPromptReminders?: readonly string[]
@@ -351,6 +361,7 @@ class AcpPromptPreparationOwner {
           .filter((segment): segment is string => Boolean(segment))
           .join('\n\n'),
         promptText: requestText,
+        omitMainScopeGuidance: input.omitMainScopeGuidance,
         codex: {
           home: input.backend.adapter.codexHome,
           bridgeSkillsAvailable: input.bridgeSkillsAvailable,
@@ -362,6 +373,9 @@ class AcpPromptPreparationOwner {
           ? {
               codebuddy: {
                 root: codeBuddySkillRuntimeRoot(input.backend.session.options),
+                ...(this.options.shellRuntimeBindingFor
+                  ? { shellRuntime: this.options.shellRuntimeBindingFor(input.request.sessionId) }
+                  : {}),
                 selectorAvailable: input.bridgeSkillsAvailable,
                 selectSkills,
                 signal: input.signal,
@@ -429,6 +443,14 @@ class AcpPromptPreparationOwner {
         input.request.provenanceContext?.promptMessageId ?? input.fallbackPromptMessageId
       )
       if (await cancelled()) return cancelPrepared()
+      const replNamespaceUnavailable =
+        input.tooling.notebook &&
+        (input.role ?? 'primary') === 'primary' &&
+        this.options.notebook?.isReplNamespaceUnavailable?.(
+          input.projectId,
+          input.request.sessionId,
+          input.request.provenanceContext?.rootFrameId
+        )
       const promptText = [
         input.protectedContext,
         selectedContent.history,
@@ -438,13 +460,16 @@ class AcpPromptPreparationOwner {
         buildSessionReferencePrompt(input.request.referencedSessions),
         buildLiteratureReferencePrompt(input.request.parts),
         selectedContent.context,
+        replNamespaceUnavailable
+          ? '<open_science_repl_state>At turn preparation, no retained REPL namespace is available. Previous JavaScript variables are unavailable. Initialize needed values from verified conversation results or saved data before using them; do not probe old variable names or replay side effects. This does not invalidate prior results or saved files.</open_science_repl_state>'
+          : undefined,
         selectedContent.text
       ]
         .filter((segment): segment is string => Boolean(segment))
         .join('\n\n')
 
       const skillImportAttachmentPaths = new Set<string>()
-      const references = input.request.referencedArtifacts ?? []
+      const references = [...(input.request.referencedArtifacts ?? [])]
       const requestedHistoryUploads = input.request.historyAttachments ?? []
       const historyUploads = filterUnlinkedPdfHistory(requestedHistoryUploads, references)
       if (historyUploads.length < requestedHistoryUploads.length) {
@@ -513,6 +538,17 @@ class AcpPromptPreparationOwner {
           })
         }
       }
+      const imageReferencesOnly =
+        input.tooling.images === true &&
+        input.backend.context.supportsImageInput === false &&
+        references.some(
+          (reference) =>
+            (reference.source === 'artifact' || reference.source === 'upload') &&
+            Boolean(reference.versionId) &&
+            Boolean(imageAttachmentMimeType(reference.name, reference.mimeType))
+        ) &&
+        !(await this.options.imageInputCompatibility?.isAvailable())
+      if (input.signal.aborted || !input.isCurrent()) return cancelPrepared()
       const prepared = await this.options.promptContent.prepare({
         appSessionId: input.request.sessionId,
         projectId: input.projectId,
@@ -526,6 +562,7 @@ class AcpPromptPreparationOwner {
         references,
         codexSkillInputs,
         skillImportEnabled: input.skillImportEnabled,
+        ...(imageReferencesOnly ? { imageReferencesOnly } : {}),
         imageCompatibilityRelay:
           input.backend.context.supportsImageInput === false &&
           this.options.imageInputCompatibility !== undefined,
@@ -586,6 +623,36 @@ class AcpPromptPreparationOwner {
       )
       if (!contextEstimateCurrent) return cancelPrepared()
       if (await cancelled()) return cancelPrepared()
+
+      // Mark the exact user-authored suffix of the composed text. Omit the marker if an
+      // adapter rewrote the block or if the user's text no longer has a verified range.
+      if (
+        input.markUserPromptText &&
+        input.backend.framework.id === 'open-science-agent' &&
+        input.request.text &&
+        selectedContent.text.endsWith(input.request.text)
+      ) {
+        const blocks: ContentBlock[] =
+          typeof providerContent === 'string'
+            ? [{ type: 'text', text: providerContent }]
+            : providerContent
+        const first = blocks[0]
+        if (first?.type === 'text' && first.text === promptText) {
+          providerContent = [
+            {
+              ...first,
+              _meta: {
+                ...first._meta,
+                [HARNESS_USER_TEXT_RANGE]: [
+                  promptText.length - input.request.text.length,
+                  promptText.length
+                ]
+              }
+            },
+            ...blocks.slice(1)
+          ]
+        }
+      }
 
       let transferred = false
       return Object.freeze({

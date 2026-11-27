@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import type { DownloadedUpdateHelper as SdkDownloadHelper } from 'electron-updater/out/DownloadedUpdateHelper'
-import { expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   ElectronUpdaterStrategy,
   type MinimalAutoUpdater,
@@ -36,6 +36,59 @@ const { NodeHttpExecutor } = requireRepo('builder-util/out/nodeHttpExecutor')
 const { ElectronHttpExecutor } = requireRepo('electron-updater/out/electronHttpExecutor')
 const { DownloadedUpdateHelper } = requireRepo('electron-updater/out/DownloadedUpdateHelper')
 const log = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }
+// NodeHttpExecutor ignores NO_PROXY. Loopback fixtures must not use the host's proxy.
+beforeEach(() => {
+  vi.stubEnv('http_proxy', undefined)
+  vi.stubEnv('https_proxy', undefined)
+})
+afterEach(() => vi.unstubAllEnvs())
+it('falls back on a corrupt Windows patch and propagates cancellation without staging an installer', async () => {
+  const { applyWindowsDelta } = requireRepo('./build/windows-delta/apply.cjs')
+  const dir = await mkdtemp(join(tmpdir(), 'windows-delta-'))
+  try {
+    const oldFile = join(dir, 'old.exe')
+    await writeFile(oldFile, 'old')
+    const hash = (data: string): string => createHash('sha512').update(data).digest('base64')
+    const token = new CancellationToken()
+    const fetch = vi.fn(async () => new Response('corrupt'))
+    const destination = join(dir, 'pending.exe')
+    const options = {
+      fileInfo: {
+        url: new URL('https://cdn.example.test/releases/2.0.0/app-win-x64-setup.exe'),
+        info: {
+          size: 100,
+          sha512: hash('new'),
+          windowsDelta: {
+            format: 1,
+            from: '1.0.0',
+            sourceSha512: hash('old'),
+            sha512: hash('correct'),
+            size: 7,
+            oldViewSize: 8,
+            newViewSize: 8
+          }
+        }
+      },
+      from: '1.0.0',
+      target: '2.0.0',
+      oldFile,
+      destination,
+      token,
+      fetch,
+      logger: log,
+      executable: process.execPath
+    }
+    expect(await applyWindowsDelta(options)).toBe(false)
+    expect(fetch.mock.calls).toHaveLength(1)
+    token.cancel()
+    await expect(applyWindowsDelta(options)).rejects.toThrow()
+    expect(fetch.mock.calls).toHaveLength(1)
+    await expect(readFile(destination)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 const offline = async (): Promise<never> => {
   throw new Error('No network in audit')
 }
@@ -119,7 +172,9 @@ const realCacheFixture = async (
   const session = freshSession()
   try {
     await session.strategy.check()
-    expect((await session.strategy.download()).state).toBe('ready')
+    const downloaded = await session.strategy.download()
+    expect(downloaded.error).toBeUndefined()
+    expect(downloaded.state).toBe('ready')
     expect(await session.strategy.getInstaller()).toMatchObject({ format: 'deb' })
     expect(session.helper()).toBeInstanceOf(DownloadedUpdateHelper)
   } catch (error) {

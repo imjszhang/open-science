@@ -5,8 +5,368 @@ import { proveNativeUniqueWholeFonts } from './literature-pdf-table-evidence.mjs
 import { collectClosedFigureFrames } from './literature-pdf-graphics.mjs'
 import { isDeepStrictEqual as sameNativeHeader } from 'node:util'
 import { nativeFigureLabelBounds } from './literature-pdf-figure-crop-geometry.mjs'
+import { nativeFigurePathPaint } from './literature-pdf-figure-native-complete-form.mjs'
+import { nativeOriginalRasterHeaderInk } from './literature-pdf-figure-native-captioned-form.mjs'
 import { tableTextToken } from './literature-pdf-orientation.mjs'
-import { nativePageTextPacketInventory } from './literature-pdf-figure-native-plot-labels.mjs'
+import {
+  nativePageTextPacketInventory,
+  nativeClosedProgramInkPacket
+} from './literature-pdf-figure-native-plot-labels.mjs'
+import {
+  retainNativeRecoveryInputs,
+  nativeRecoveryOwnValues
+} from './literature-pdf-native-figure-recovery-profile.mjs'
+const nativeVectorFigureLabelCertificates = new WeakMap()
+
+// A repeated pair of column titles belongs to a complete raster comparison,
+// not to prose. This grants only an original crop and whole source retention;
+// the ordinary glyph/paint packet contracts are deliberately unchanged.
+function repeatedRasterPanelHeaders(page, figure, captions, tables, tokens, foreignOwns, context) {
+  try {
+    const finite = (a, n) =>
+        (Array.isArray(a) || ArrayBuffer.isView(a)) &&
+        a.length === n &&
+        Array.from(a).every(Number.isFinite),
+      valid = (r) => finite(r, 4) && r[0] < r[2] && r[1] < r[3],
+      inside = (a, b) => b.every((x, n) => (n < 2 ? x >= a[n] - 1e-6 : x <= a[n] + 1e-6)),
+      compact = (s) => s.replace(/\s/gu, ''),
+      o = context?.operators,
+      v = context?.viewport,
+      rect = figure?.rect,
+      caption = figure?.caption
+    if (
+      figure?.reason !== 'native-raster-composite-grid' ||
+      !valid(rect) ||
+      !valid(caption?.rect) ||
+      page?.rotation !== 0 ||
+      page.invalidGraphicsBounds !== 0 ||
+      !Number.isSafeInteger(page.pageNumber) ||
+      page.pageNumber < 1 ||
+      context?.pageNumber !== page.pageNumber ||
+      caption.page !== page.pageNumber ||
+      !/^[a-f0-9]{64}$/u.test(context.sourceSha256 ?? '') ||
+      ![
+        captions,
+        tables,
+        tokens,
+        page.graphicsBounds,
+        context.graphicsBounds,
+        context.content?.items,
+        o?.fnArray,
+        o?.argsArray
+      ].every(Array.isArray) ||
+      !sameNativeHeader(page.graphicsBounds, context.graphicsBounds) ||
+      !sameNativeHeader(v?.transform, [1, 0, 0, -1, 0, page.height]) ||
+      v.scale !== 1 ||
+      v.rotation !== 0 ||
+      v.width !== page.width ||
+      v.height !== page.height ||
+      o.fnArray.length !== o.argsArray.length ||
+      o.fnArray.length > 20000 ||
+      captions.filter((c) => c === caption).length !== 1 ||
+      !caption.lines?.every((s) => typeof s === 'string') ||
+      !inside([0, 0, page.width, page.height], rect) ||
+      typeof foreignOwns !== 'function'
+    )
+      return
+    const labels = tokens
+      .filter(
+        (t) =>
+          t.text?.trim() &&
+          valid(t.rect) &&
+          t.rect[3] <= rect[1] &&
+          t.rect[0] >= rect[0] &&
+          t.rect[2] <= rect[2] &&
+          rect[1] - t.rect[3] <= t.height * 2
+      )
+      .sort((a, b) => a.rect[0] - b.rect[0])
+    if (
+      labels.length < 5 ||
+      labels.length > 9 ||
+      labels.length % 2 !== 1 ||
+      !proveNativeUniqueWholeFonts(labels, tokens)
+    )
+      return
+    const em = labels[0].height,
+      captionFonts = tokens.filter((t) => valid(t.rect) && inside(caption.rect, t.rect))
+    if (
+      !(em > 0) ||
+      !Number.isFinite(em) ||
+      !captionFonts.length ||
+      compact(captionFonts.map((t) => t.text).join('')) !== compact(caption.lines.join('')) ||
+      em < Math.max(...captionFonts.map((t) => t.height)) * 0.7 ||
+      em > Math.max(...captionFonts.map((t) => t.height)) * 1.3 ||
+      caption.rect[1] < rect[3] ||
+      caption.rect[1] - rect[3] > em * 5
+    )
+      return
+    const nativeRows = context.content.items.flatMap((r, index) =>
+      r.str?.trim() ? [{ r, index }] : []
+    )
+    const boxes = []
+    for (const [i, t] of labels.entries()) {
+      const origin = t.sourceItem,
+        raw = context.content.items[origin?.index],
+        style = context.content.styles?.[raw?.fontName]
+      if (
+        !origin ||
+        origin.pageNumber !== page.pageNumber ||
+        raw?.str !== t.text ||
+        nativeRows[i]?.index !== origin.index ||
+        t.text !== t.text.trim() ||
+        !/^[A-Za-z]+(?: [A-Za-z]+)?$/u.test(t.text) ||
+        t.text.length > 32 ||
+        t.horizontal !== true ||
+        !finite(raw.transform, 6) ||
+        raw.transform[0] <= 0 ||
+        raw.transform[0] !== raw.transform[3] ||
+        raw.transform[1] !== 0 ||
+        raw.transform[2] !== 0 ||
+        ![raw.width, raw.height].every((n) => Number.isFinite(n) && n > 0) ||
+        !style ||
+        style.vertical !== false ||
+        !Number.isFinite(style.ascent) ||
+        !Number.isFinite(style.descent) ||
+        style.ascent <= 0 ||
+        style.ascent > 1.5 ||
+        style.descent > 0 ||
+        style.descent < -0.5 ||
+        t.fontAscent !== style.ascent ||
+        t.fontDescent !== style.descent ||
+        Math.abs(t.height - em) > em * 0.05 ||
+        Math.abs(t.baseline - labels[0].baseline) > em * 0.05 ||
+        raw.fontName !== nativeRows[0].r.fontName ||
+        (i && t.rect[0] <= labels[i - 1].rect[2]) ||
+        (i > 2 && t.text !== labels[1 + ((i - 1) % 2)].text)
+      )
+        return
+      const measured = tableTextToken(raw, v, 0),
+        ink = nativeFigureLabelBounds(raw, style, v)
+      if (
+        !valid(ink) ||
+        !valid(t.nativeLabelRect) ||
+        !ink.every((x, n) => Math.abs(x - t.nativeLabelRect[n]) < 1e-6) ||
+        !measured.rect.every((x, n) => Math.abs(x - t.rect[n]) < 1e-6)
+      )
+        return
+      boxes.push(
+        union([
+          t.rect,
+          ink,
+          [t.rect[0], t.rect[1], t.rect[2], t.baseline - style.descent * t.height]
+        ])
+      )
+    }
+    if (
+      labels[0].text === labels[1].text ||
+      labels[0].text === labels[2].text ||
+      labels[1].text === labels[2].text
+    )
+      return
+    const extension = [rect[0], Math.min(...boxes.map((r) => r[1])), rect[2], rect[1]]
+    if (
+      !valid(extension) ||
+      boxes.some((b) => b[3] > rect[1]) ||
+      foreignOwns(extension) ||
+      captions.some((c) => c.page === page.pageNumber && intersection(c.rect, extension) > 0) ||
+      tables.some((r) => !valid(r) || intersection(r, extension) > 0) ||
+      tokens.some(
+        (t) =>
+          t.text?.trim() &&
+          (!valid(t.rect) || (!labels.includes(t) && intersection(t.rect, extension) > 0))
+      )
+    )
+      return
+    const evidence = { images: [], paths: new Map(), texts: new Map(), frames: new Map() }
+    collectClosedFigureFrames(o, v, evidence)
+    for (const g of page.graphicsBounds) {
+      if (
+        !['image', 'path'].includes(g.kind) ||
+        !valid(g.normalizedRect) ||
+        g.normalizedRect.some((n) => n < 0 || n > 1)
+      )
+        return
+    }
+    const graphics = page.graphicsBounds.filter((g) => g.kind === 'image')
+    if (graphics.length !== evidence.images.length || graphics.length !== labels.length * 3) return
+    const ids = new Set(),
+      images = []
+    for (const g of graphics) {
+      const matches = evidence.images.filter((image) => image.operationIndex === g.operationIndex),
+        coarse = g.normalizedRect?.map((x, n) => x * (n % 2 ? page.height : page.width))
+      if (
+        !Number.isSafeInteger(g.operationIndex) ||
+        ids.has(g.operationIndex) ||
+        !/^[a-f0-9]{64}$/u.test(g.imageHash ?? '') ||
+        !valid(coarse) ||
+        matches.length !== 1 ||
+        !valid(matches[0].rect) ||
+        !inside(coarse, matches[0].rect) ||
+        intersection(matches[0].rect, rect) / area(matches[0].rect) < 0.75 ||
+        matches[0].rect[2] - matches[0].rect[0] < em * 4 ||
+        matches[0].rect[3] - matches[0].rect[1] < em * 4
+      )
+        return
+      ids.add(g.operationIndex)
+      images.push(matches[0])
+    }
+    const rows = []
+    for (const image of images.toSorted((a, b) => a.rect[1] - b.rect[1])) {
+      const row = rows.find(
+        (r) => Math.abs(r[0].rect[1] + r[0].rect[3] - image.rect[1] - image.rect[3]) < em
+      )
+      if (row) row.push(image)
+      else rows.push([image])
+    }
+    if (rows.length !== 3 || rows.some((r) => r.length !== labels.length)) return
+    for (const row of rows) row.sort((a, b) => a.rect[0] - b.rect[0])
+    for (const [r, row] of rows.entries())
+      for (const [c, image] of row.entries()) {
+        const b = image.rect,
+          first = rows[0][c].rect,
+          t = labels[c],
+          center = (b[0] + b[2]) / 2
+        if (
+          Math.abs(center - (first[0] + first[2]) / 2) > em / 2 ||
+          Math.abs((t.rect[0] + t.rect[2]) / 2 - center) > em / 2 ||
+          t.rect[0] < b[0] ||
+          t.rect[2] > b[2] ||
+          row.filter(
+            (g) =>
+              (t.rect[0] + t.rect[2]) / 2 > g.rect[0] && (t.rect[0] + t.rect[2]) / 2 < g.rect[2]
+          ).length !== 1 ||
+          (r && b[1] < rows[r - 1][c].rect[3] - em * 0.15)
+        )
+          return
+      }
+    const program = nativeOriginalRasterHeaderInk(page, tokens, context)
+    if (!program) return
+    const selected = program.records.filter((r) =>
+      labels.some((t) => t.sourceItem.index === r.index)
+    )
+    if (
+      selected.length !== labels.length ||
+      selected.some(
+        (r, i) =>
+          !valid(r.ink) ||
+          !inside(boxes[i], r.ink) ||
+          r.part.some((g) => !g.visible || !inside(g.clip, r.ink))
+      )
+    )
+      return
+    const origins = new Set(selected.flatMap((r) => r.part.map((p) => p.origin)))
+    if (
+      program.glyphInk.some(
+        (g) => g.visible && !origins.has(g.origin) && intersection(g.rect, extension) > 0
+      ) ||
+      selected.some((r) => r.part.some((g) => !g.opaque)) ||
+      [...program.outsidePaint, ...program.forms.flatMap((f) => f.paint)].some(
+        (g) => g.visible && intersection(g.rect, extension) > 0
+      )
+    )
+      return
+    // The same complete native program closes the partially intersecting
+    // footer row. Expand its original crop without claiming those independent
+    // source owners: ordinary per-label translation remains available.
+    const lastImageBottom = Math.max(...rows[2].map((r) => r.rect[3])),
+      footer = program.records.filter(
+        (r) =>
+          r.form === selected[0].form &&
+          r.token.rect[0] >= rect[0] &&
+          r.token.rect[2] <= rect[2] &&
+          r.token.rect[1] >= lastImageBottom &&
+          r.token.rect[1] < rect[3] &&
+          r.token.rect[3] >= rect[3] - em &&
+          r.token.rect[1] < caption.rect[1]
+      )
+    if (
+      footer.length < 2 ||
+      footer.length > 4 ||
+      Math.max(...footer.map((r) => r.token.baseline)) -
+        Math.min(...footer.map((r) => r.token.baseline)) >
+        em * 0.25
+    )
+      return
+    const footerBoxes = []
+    for (const r of footer) {
+      const t = tokens.find((t) => t.sourceItem.index === r.index),
+        style = context.content.styles[r.r.fontName]
+      if (
+        !t ||
+        !/^[A-Za-z]+$/u.test(t.text) ||
+        t.text.length > 32 ||
+        r.r.fontName !== nativeRows[0].r.fontName ||
+        !finite(r.r.transform, 6) ||
+        r.r.transform[0] <= 0 ||
+        r.r.transform[0] !== r.r.transform[3] ||
+        r.r.transform[1] !== 0 ||
+        r.r.transform[2] !== 0 ||
+        Math.abs(t.height - em) > em * 0.05 ||
+        !valid(r.ink) ||
+        !valid(r.label) ||
+        r.part.some((g) => !g.visible || !g.opaque || !inside(g.clip, r.ink)) ||
+        !Number.isFinite(style?.descent)
+      )
+        return
+      const b = union([
+        t.rect,
+        r.label,
+        r.ink,
+        [t.rect[0], t.rect[1], t.rect[2], t.baseline - style.descent * t.height]
+      ])
+      if (!inside(selected[0].form.rect, b) || b[3] >= caption.rect[1]) return
+      footerBoxes.push(b)
+    }
+    const bottom = [rect[0], rect[3], rect[2], Math.max(...footerBoxes.map((b) => b[3]))],
+      footerOrigins = new Set(footer.flatMap((r) => r.part.map((p) => p.origin)))
+    if (
+      !valid(bottom) ||
+      foreignOwns(bottom) ||
+      tables.some((r) => intersection(r, bottom) > 0) ||
+      captions.some((c) => c.page === page.pageNumber && intersection(c.rect, bottom) > 0) ||
+      footerBoxes.some((b, i) => footerBoxes.some((a, j) => i !== j && intersection(a, b) > 0)) ||
+      program.glyphInk.some(
+        (g) => g.visible && !footerOrigins.has(g.origin) && intersection(g.rect, bottom) > 0
+      ) ||
+      [...program.outsidePaint, ...program.forms.flatMap((f) => f.paint)].some(
+        (g) => g.visible && intersection(g.rect, bottom) > 0
+      )
+    )
+      return
+    boxes.push(...footerBoxes)
+    // Retaining the labels must not certify a still clipped side of a raster.
+    // Exact native image canvases, rather than a fixed margin, bound this crop.
+    const complete = union([rect, ...boxes, ...images.map((i) => i.rect)]),
+      bands = [
+        [complete[0], complete[1], complete[2], rect[1]],
+        [complete[0], rect[3], complete[2], complete[3]],
+        [complete[0], rect[1], rect[0], rect[3]],
+        [rect[2], rect[1], complete[2], rect[3]]
+      ].filter(valid),
+      added = (r) => intersection(r, complete) > intersection(r, rect) + 1e-6
+    if (
+      !inside([0, 0, page.width, page.height], complete) ||
+      images.some((i) => !inside(selected[0].form.rect, i.rect)) ||
+      bands.some(
+        (b) =>
+          foreignOwns(b) ||
+          tables.some((r) => intersection(r, b) > 0) ||
+          captions.some((c) => c.page === page.pageNumber && intersection(c.rect, b) > 0)
+      ) ||
+      program.glyphInk.some(
+        (g) => g.visible && !origins.has(g.origin) && !footerOrigins.has(g.origin) && added(g.rect)
+      ) ||
+      [...program.outsidePaint, ...program.forms.flatMap((f) => f.paint)].some(
+        (g) => g.visible && !(g.kind === 'image' && ids.has(g.operationIndex)) && added(g.rect)
+      )
+    )
+      return
+    boxes.push(...images.map((i) => i.rect))
+    return { rects: boxes, sourceItems: labels.map((t) => ({ ...t.sourceItem })) }
+  } catch {
+    return
+  }
+}
 
 // The same proved margin exclusion must reach face association and completion.
 // Otherwise a later label pass can reattach the printed page number. An explicit
@@ -90,6 +450,16 @@ export function nativeOwnedRasterColumnHeadings(
   foreignOwns,
   operatorContext
 ) {
+  const repeated = repeatedRasterPanelHeaders(
+    page,
+    figure,
+    captions,
+    tables,
+    tokens,
+    foreignOwns,
+    operatorContext
+  )
+  if (repeated) return repeated
   const valid = (r) =>
     Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) && r[2] > r[0] && r[3] > r[1]
   const inside = (a, b) => b.every((v, n) => (n < 2 ? v >= a[n] - 1e-6 : v <= a[n] + 1e-6))
@@ -818,6 +1188,32 @@ export function nativeRasterRowLabels(page, caption, captions, tables, rect, tok
   }
   if (rows.length < 2 || rows.length > 12 || (rows.length < 3 && rows.some((r) => r.length < 2)))
     return []
+  // A terminal period can belong to a single abbreviated row key. Preserve
+  // the prose guard unless one complete native record proves that exact key.
+  const abbreviations = new Map()
+  for (const line of page.lines.filter((l) => /^\p{L}+\.$/u.test(l.text.trim()))) {
+    const matching = tokens.filter(
+      (t) =>
+        t.text === line.text &&
+        t.sourceItem?.pageNumber === page.pageNumber &&
+        t.rect?.every((v, n) => Math.abs(v - lineRect(line)[n]) < 1e-6)
+    )
+    if (matching.length !== 1 || !proveNativeUniqueWholeFonts(matching, tokens)) continue
+    const token = matching[0],
+      ink = token.nativeLabelRect
+    if (
+      !Array.isArray(ink) ||
+      ink.length !== 4 ||
+      !ink.every(Number.isFinite) ||
+      ink[2] <= ink[0] ||
+      ink[3] <= ink[1] ||
+      ink[1] < rect[1] ||
+      ink[3] > rect[3] ||
+      ink.some((v, n) => Math.abs(v - token.rect[n]) > token.height)
+    )
+      continue
+    abbreviations.set(line, union([lineRect(line), ink]))
+  }
   const candidates = page.lines.filter(
     (l) =>
       l.fontSize > 0 &&
@@ -826,7 +1222,7 @@ export function nativeRasterRowLabels(page, caption, captions, tables, rect, tok
       l.height <= font * 1.5 &&
       l.text.trim().length > 1 &&
       l.text.length < 40 &&
-      !/[.!?]$/.test(l.text.trim()) &&
+      (!/[.!?]$/.test(l.text.trim()) || abbreviations.has(l)) &&
       l.width > 0 &&
       l.width <= font * 8 &&
       l.x >= rect[0] - font * 7 &&
@@ -853,12 +1249,21 @@ export function nativeRasterRowLabels(page, caption, captions, tables, rect, tok
     )
   )
     return []
-  const strip = [Math.min(...labels.map((l) => l.x)), rect[1], rect[0], rect[3]]
+  const hasAbbreviation = labels.some((line) => abbreviations.has(line))
+  const strip = [
+    Math.min(...labels.map((l) => abbreviations.get(l)?.[0] ?? l.x)),
+    rect[1],
+    rect[0],
+    rect[3]
+  ]
   if (
     tables.some((t) => intersection(t, strip) > 0) ||
     captions.some((c) => c.page === caption.page && intersection(c.rect, strip) > 0) ||
     page.lines.some(
-      (l) => !labels.includes(l) && l.text.length >= 40 && intersection(lineRect(l), strip) > 0
+      (l) =>
+        !labels.includes(l) &&
+        (hasAbbreviation || l.text.length >= 40) &&
+        intersection(lineRect(l), strip) > 0
     )
   )
     return []
@@ -919,7 +1324,12 @@ export function nativeRasterRowLabels(page, caption, captions, tables, rect, tok
         }))
       )
   }
-  return [...new Set(labels)]
+  return [...new Set(labels)].map((line) => {
+    const ink = abbreviations.get(line)
+    return ink
+      ? { ...line, x: ink[0], y: ink[1], width: ink[2] - ink[0], height: ink[3] - ink[1] }
+      : line
+  })
 }
 // Preserve complete native font boxes already intersecting owned drawing ink.
 // Detached rows require independent repeated panel/label column evidence.
@@ -1929,6 +2339,95 @@ export function nativeOwnedRasterTitleRows(
   return [rect]
 }
 
+// A partial crop through a complete vector axis can lose the bottom rail and
+// native tick row. Only a unique closed frame with a numeric scale and a
+// centered single-line axis label owns the remaining strip.
+function nativeClippedClosedAxisLabels(
+  page,
+  caption,
+  captions,
+  tables,
+  rect,
+  frames,
+  tokens,
+  font,
+  foreignOwns
+) {
+  if (page.invalidGraphicsBounds || rect[3] >= caption.rect[1]) return
+  const candidates = frames.filter(
+    (frame) =>
+      frame[0] >= rect[0] &&
+      frame[2] <= rect[2] &&
+      frame[1] >= rect[1] &&
+      frame[3] > rect[3] &&
+      frame[3] - rect[3] <= font * 3 &&
+      intersection(frame, rect) / area(frame) >= 0.75 &&
+      frame[3] - frame[1] >= font * 6 &&
+      frame[2] - frame[0] >= font * 10
+  )
+  if (candidates.length !== 1) return
+  const [frame] = candidates
+  const ticks = page.lines.filter((line) => {
+    if (
+      line.y < frame[3] ||
+      line.y - frame[3] > font * 0.6 ||
+      line.fontSize > font ||
+      line.x < frame[0] - font ||
+      line.x + line.width > frame[2] + font ||
+      line.width < (frame[2] - frame[0]) * 0.85
+    )
+      return false
+    const parts = line.text.trim().split(/\s+/u)
+    if (parts.length < 5 || !parts.every((s) => /^[−-]?\d+(?:\.\d+)?$/u.test(s))) return false
+    const vals = parts.map((s) => Number(s.replace('−', '-')))
+    const step = vals[1] - vals[0]
+    return step > 0 && vals.slice(1).every((v, n) => Math.abs(v - vals[n] - step) <= step * 0.01)
+  })
+  if (ticks.length !== 1) return
+  const [tick] = ticks
+  const title = tokens.filter(
+    (t) =>
+      t.horizontal &&
+      t.height === tick.fontSize &&
+      /^\p{L}$/u.test(t.text.trim()) &&
+      t.rect[1] > tick.y + tick.height &&
+      t.rect[1] - tick.y - tick.height <= font &&
+      Math.abs(t.rect[0] + t.rect[2] - frame[0] - frame[2]) < font * 1.5
+  )
+  if (title.length !== 1) return
+  const [axis] = title
+  const bottom = axis.rect[3] - axis.height * (axis.fontDescent ?? 0)
+  const strip = [Math.min(rect[0], tick.x), rect[3], Math.max(rect[2], tick.x + tick.width), bottom]
+  if (
+    !(bottom < caption.rect[1] - font * 0.5) ||
+    foreignOwns(strip) ||
+    captions.some((c) => c !== caption && intersection(c.rect, strip) > 0) ||
+    tables.some((r) => intersection(r, strip) > 0) ||
+    page.graphicsBounds.some((g) => {
+      const bounds = (g.paintedNormalizedRect ?? g.normalizedRect).map(
+        (v, n) => v * (n % 2 ? page.height : page.width)
+      )
+      return (
+        intersection(bounds, strip) > 0 &&
+        (g.kind !== 'path' || bounds[0] < strip[0] || bounds[2] > strip[2] || bounds[3] > strip[3])
+      )
+    }) ||
+    tokens.some(
+      (t) =>
+        t.text.trim() &&
+        t !== axis &&
+        intersection(t.rect, strip) > 0 &&
+        (t.height > font ||
+          t.rect[3] > tick.y + tick.height + font * 0.1 ||
+          t.rect[0] < frame[0] - font * 2 ||
+          t.rect[2] > frame[2] + font ||
+          (t.rect[3] <= frame[3] && t.text.trim().split(/\s+/u).length > 4))
+    )
+  )
+    return
+  return [strip]
+}
+
 export function nativeOwnedFigureBottomLabels(
   page,
   caption,
@@ -1937,8 +2436,20 @@ export function nativeOwnedFigureBottomLabels(
   rect,
   frames,
   tokens,
-  foreignOwns = () => false
+  foreignOwns = () => false,
+  context
 ) {
+  const vectorKeys = nativeOwnedScriptedVectorSubcaptions(
+    page,
+    caption,
+    captions,
+    tables,
+    rect,
+    tokens,
+    foreignOwns,
+    context
+  )
+  if (vectorKeys) return vectorKeys
   const cutRow = nativeCutRasterLabelRow(page, caption, captions, tables, rect, tokens, foreignOwns)
   if (cutRow.length) return cutRow
   const pairedFaces = nativeOwnedPairedFacePanelKeys(
@@ -1971,6 +2482,18 @@ export function nativeOwnedFigureBottomLabels(
       .filter((v) => v > 0)
   )
   if (!Number.isFinite(font) || !rect?.every(Number.isFinite)) return []
+  const axisLabels = nativeClippedClosedAxisLabels(
+    page,
+    caption,
+    captions,
+    tables,
+    rect,
+    frames,
+    tokens,
+    font,
+    foreignOwns
+  )
+  if (axisLabels) return axisLabels
   const axes = nativeOwnedRasterAxisPair(
     page,
     caption,
@@ -2064,6 +2587,25 @@ export function nativeOwnedFigureBottomLabels(
     )
   )
     return []
+  const wholeCaptionKey = (t) =>
+    t.sourceItem?.pageNumber === page.pageNumber &&
+    Number.isSafeInteger(t.sourceItem.index) &&
+    t.sourceItem.index >= 0 &&
+    t.sourceItem.text === t.text &&
+    !t.sourceSegment &&
+    tokens.filter(
+      (q) =>
+        q.sourceItem?.index === t.sourceItem.index || q.sourceSegment?.index === t.sourceItem.index
+    ).length === 1
+  const wrappedPair =
+    keys.length === 2 &&
+    keys.every(
+      ({ token, anchor }, n) =>
+        anchor &&
+        wholeCaptionKey(token) &&
+        token.text.trim().startsWith(`(${String.fromCharCode(97 + n)})`) &&
+        token.text.trim().length > 3
+    )
   const keySources = keys.map(({ token, anchor }) => {
     const parts =
       /^\([a-z]\)$/.test(token.text.trim()) && anchor
@@ -2086,7 +2628,38 @@ export function nativeOwnedFigureBottomLabels(
               !/^\([a-z]\)/.test(t.text.trim())
           )
         : []
-    return { token, anchor, parts: parts.length === 1 ? [token, parts[0]] : [token] }
+    const complete = parts.length === 1 ? [token, parts[0]] : [token]
+    if (wrappedPair && complete.every(wholeCaptionKey)) {
+      // Follow the same native text packet, not a guessed paragraph rectangle.
+      // A subcaption may wrap to its own first-row width outside a smaller image.
+      for (let row = 0; row < 2; row++) {
+        const last = complete.at(-1),
+          next = tokens.filter(
+            (t) => t.text.trim() && t.sourceItem?.index === last.sourceItem.index + 1
+          )
+        if (next.length !== 1) break
+        const t = next[0]
+        if (
+          !wholeCaptionKey(t) ||
+          !t.horizontal ||
+          !t.rect?.every(Number.isFinite) ||
+          t.height <= 0 ||
+          Math.abs(t.height - token.height) > token.height * 0.1 ||
+          t.rect[1] < last.rect[3] ||
+          t.rect[1] - last.rect[3] > token.height * 1.5 ||
+          t.rect[0] < token.rect[0] - token.height * 0.1 ||
+          t.rect[2] > token.rect[2] + token.height * 0.1 ||
+          /^\([a-z]\)/u.test(t.text.trim()) ||
+          t.rect[3] >= caption.rect[1] ||
+          foreignOwns(t.rect) ||
+          tables.some((r) => intersection(r, t.rect) > 0) ||
+          captions.some((c) => intersection(c.rect, t.rect) > 0)
+        )
+          break
+        complete.push(t)
+      }
+    }
+    return { token, anchor, parts: complete }
   })
   const ownedSources = keySources.flatMap((key) => key.parts)
   const completeKeys = keySources.map(({ token, anchor, parts }) => ({
@@ -2134,6 +2707,15 @@ export function nativeOwnedFigureBottomLabels(
   if (
     captions.some((c) => c !== caption && intersection(c.rect, strip) > 0) ||
     tables.some((r) => intersection(r, strip) > 0) ||
+    tokens.some(
+      (t) =>
+        t.rect?.every(Number.isFinite) &&
+        area(t.rect) > 0 &&
+        intersection(t.rect, strip) > 0 &&
+        !ownedSources.includes(t) &&
+        intersection(t.rect, rect) / area(t.rect) < 0.999 &&
+        !continuations.some((l) => intersection(t.rect, lineRect(l)) / area(t.rect) > 0.95)
+    ) ||
     page.lines.some((l) => {
       if (intersection(lineRect(l), strip) <= 0 || continuations.includes(l)) return false
       // Page-line grouping can combine two panel keys across a wide empty gap.
@@ -2159,6 +2741,221 @@ export function nativeOwnedFigureBottomLabels(
   )
     return []
   return result
+}
+
+// Two already owned, disjoint vector components can have complete explanatory
+// subcaptions with native scripts. This is preview geometry, never Source roles.
+function nativeOwnedScriptedVectorSubcaptions(
+  page,
+  caption,
+  captions,
+  tables,
+  rect,
+  tokens,
+  foreignOwns,
+  context
+) {
+  try {
+    const valid = (r) =>
+        Array.isArray(r) &&
+        r.length === 4 &&
+        r.every(Number.isFinite) &&
+        r[0] < r[2] &&
+        r[1] < r[3],
+      inside = (a, b) => b.every((x, i) => (i < 2 ? x >= a[i] - 1e-6 : x <= a[i] + 1e-6)),
+      hit = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1],
+      compact = (s) => s.normalize('NFD').replace(/\s/gu, ''),
+      retained =
+        context &&
+        retainNativeRecoveryInputs(
+          [page, caption, captions, tables, rect, tokens, context],
+          context.viewport
+        )
+    if (
+      !retained ||
+      !valid(rect) ||
+      !valid(caption.rect) ||
+      caption.page !== page.pageNumber ||
+      !captions.includes(caption) ||
+      !Array.isArray(page.lines)
+    )
+      return
+    const lines = page.lines.filter(
+      (l) =>
+        /^\([ab]\)\s+\p{L}/u.test(l.text) &&
+        valid(lineRect(l)) &&
+        l.y > rect[3] &&
+        l.y + l.height < caption.rect[1]
+    )
+    if (
+      lines.length !== 2 ||
+      lines[0].text[1] !== 'a' ||
+      lines[1].text[1] !== 'b' ||
+      Math.abs(lines[0].y - lines[1].y) > 1e-6 ||
+      lines[0].x + lines[0].width >= lines[1].x
+    )
+      return
+    const rows = lines.map((l) =>
+      tokens.filter((t) => t.text?.trim() && valid(t.rect) && inside(lineRect(l), t.rect))
+    )
+    if (
+      rows.some(
+        (row, i) =>
+          !row.length ||
+          row.length > 32 ||
+          !row[0].text.startsWith(`(${String.fromCharCode(97 + i)})`) ||
+          compact(row.map((t) => t.text).join('')) !== compact(lines[i].text)
+      )
+    )
+      return
+    const source = rows.flat(),
+      sourceItems = source.map((t) => t.sourceItem),
+      packet = nativeClosedProgramInkPacket(page, tokens, context, sourceItems)
+    if (
+      !packet ||
+      packet.evidence.images.length ||
+      packet.records.length > 4096 ||
+      packet.evidence.paths.size > 4096
+    )
+      return
+    const records = rows.map((row) =>
+        row.map((t) => packet.records.find((r) => r.index === t.sourceItem.index))
+      ),
+      captionRows = packet.records.filter((r) => inside(caption.rect, r.rect)),
+      captionText = captionRows.map((r) => r.r.str).join('')
+    if (
+      !captionRows.length ||
+      compact(captionText) !== compact(caption.lines.join('')) ||
+      [...new Set([...captionText.matchAll(/\(([a-z])\)/gu)].map((m) => m[1]))].join('') !== 'ab'
+    )
+      return
+    if (records.some((row) => row.some((r) => !r?.advanceComplete))) return
+    const bodyRecords = packet.records.filter((r) => inside(rect, r.rect))
+    if (bodyRecords.some((r) => !r.advanceComplete)) return
+    const ownRecords = [...records.flat(), ...bodyRecords],
+      ownGlyphs = new Set(ownRecords.flatMap((r) => r.part.map((z) => z.g))),
+      sourceIndices = new Set(ownRecords.map((r) => r.index)),
+      full = (r) => {
+        const style = context.content.styles[r.r.fontName],
+          font = style && nativeFigureLabelBounds(r.r, style, packet.v)
+        if (
+          !font ||
+          !valid(font) ||
+          !Number.isFinite(style.ascent) ||
+          !Number.isFinite(style.descent) ||
+          style.ascent <= 0 ||
+          style.descent > 0 ||
+          style.vertical !== false
+        )
+          return
+        return union([r.rect, font, ...r.part.map((z) => z.g.ink)])
+      },
+      labels = records.map((row) => {
+        const rs = row.map(full)
+        return rs.every(valid) ? union(rs) : undefined
+      })
+    if (
+      labels.some((r) => !valid(r)) ||
+      packet.records.some(
+        (r) => !sourceIndices.has(r.index) && r.part.some((z) => ownGlyphs.has(z.g))
+      )
+    )
+      return
+    const paths = [...packet.evidence.paths]
+      .filter(([i]) => ![OPS.endPath, OPS.clip, OPS.eoClip].includes(packet.o.argsArray[i]?.[0]))
+      .map(([i, state]) => ({
+        i,
+        state,
+        paint: nativeFigurePathPaint(packet, i, state),
+        geometry: packet.box(
+          packet.o.argsArray[i][2],
+          Util.transform(packet.v.transform, state.transform)
+        )
+      }))
+    if (
+      paths.some(
+        (p) =>
+          !valid(p.paint?.rect) ||
+          !Array.isArray(p.geometry) ||
+          p.geometry.length !== 4 ||
+          !p.geometry.every(Number.isFinite) ||
+          p.geometry[0] > p.geometry[2] ||
+          p.geometry[1] > p.geometry[3]
+      )
+    )
+      return
+    const body = paths.filter((p) => hit(p.paint.rect, rect))
+    // Admit only path geometry already inside the existing crop. Its conservative
+    // miter envelope is still used below to exclude paint from the added strip;
+    // that envelope is not permission to enlarge the diagram's original sides.
+    if (body.some((p) => !inside(rect, p.geometry))) return
+    // Connected horizontal projections establish the two existing components;
+    // a shallow diagram needs no guessed minimum height to become a panel.
+    const components = []
+    for (const p of [...body].sort((a, b) => a.paint.rect[0] - b.paint.rect[0])) {
+      const last = components.at(-1)
+      if (last && p.paint.rect[0] <= last.rect[2]) {
+        last.paths.push(p)
+        last.rect = union([last.rect, p.paint.rect])
+      } else components.push({ paths: [p], rect: p.paint.rect })
+    }
+    if (
+      components.length !== 2 ||
+      components.some((c) => c.paths.length < 3) ||
+      components[0].rect[2] >= components[1].rect[0]
+    )
+      return
+    if (
+      components[0].rect[1] >= components[1].rect[3] ||
+      components[1].rect[1] >= components[0].rect[3]
+    )
+      return
+    if (
+      labels.some(
+        (r, i) =>
+          r[0] < components[i].rect[0] ||
+          r[2] > components[i].rect[2] ||
+          r[1] <= rect[3] ||
+          r[3] >= caption.rect[1] ||
+          lines[i].y - rect[3] > lines[i].fontSize * 2
+      )
+    )
+      return
+    const expanded = union([rect, ...labels]),
+      strip = [expanded[0], rect[3], expanded[2], expanded[3]]
+    if (
+      bodyRecords.some((r) => r.part.some(({ g }) => hit(g.ink, strip) && !inside(expanded, g.ink)))
+    )
+      return
+    if (
+      !inside([0, 0, page.width, page.height], expanded) ||
+      foreignOwns(expanded) ||
+      tables.some((r) => !valid(r) || hit(r, expanded)) ||
+      captions.some((c) => c.page === page.pageNumber && hit(c.rect, expanded))
+    )
+      return
+    if (
+      paths.some((p) => hit(p.paint.rect, strip)) ||
+      packet.glyphs.some((g) => !ownGlyphs.has(g) && valid(g.ink) && hit(g.ink, strip))
+    )
+      return
+    if (
+      packet.records.some((r) => !sourceIndices.has(r.index) && hit(r.rect, strip)) ||
+      tokens.some((t) => t.text?.trim() && hit(t.rect, strip) && !source.includes(t))
+    )
+      return
+    if (page.lines.some((l) => hit(lineRect(l), strip) && !lines.includes(l))) return
+    if (
+      !ownRecords.every((r) =>
+        r.part.every(({ g }) => valid(g.ink) && inside(packet.evidence.texts.get(g.i).clip, g.ink))
+      )
+    )
+      return
+    if (!retained()) return
+    return labels
+  } catch {
+    return
+  }
 }
 
 // Two independently closed, already owned faces can have ordinary explanatory
@@ -3007,6 +3804,70 @@ function nativeCutRasterLabelRow(page, caption, captions, tables, rect, tokens, 
     )
   )
     return []
+  // A complete repeated catalog can place every label just below its whole
+  // raster, rather than cutting its font box. Require the same one-to-one
+  // native row ownership for all rasters before completing its detached tail.
+  const rasters = (page.graphicsBounds ?? [])
+    .filter((g) => g.kind === 'image' && g.imageHash)
+    .map((g) =>
+      (g.paintedNormalizedRect ?? g.normalizedRect)?.map(
+        (x, n) => x * (n % 2 ? page.height : page.width)
+      )
+    )
+    .filter((r) => valid(r) && intersection(r, rect) / area(r) > 0.999)
+  if (rasters.length >= 9) {
+    const whole = (t) =>
+      t.horizontal &&
+      t.sourceItem?.pageNumber === page.pageNumber &&
+      Number.isSafeInteger(t.sourceItem.index) &&
+      t.sourceItem.index >= 0 &&
+      t.sourceItem.text === t.text &&
+      !t.sourceSegment &&
+      tokens.filter(
+        (q) =>
+          q.sourceItem?.index === t.sourceItem.index ||
+          q.sourceSegment?.index === t.sourceItem.index
+      ).length === 1
+    const labels = rasters.map((r) =>
+      source.filter(
+        (t) =>
+          whole(t) &&
+          t.rect[0] >= r[0] &&
+          t.rect[2] <= r[2] &&
+          t.rect[1] >= r[3] &&
+          t.rect[1] - r[3] < t.height &&
+          t.text.length <= 45 &&
+          !/[.!?]$/u.test(t.text.trim()) &&
+          !foreignOwns(t.rect)
+      )
+    )
+    if (
+      labels.every((row) => row.length === 1) &&
+      new Set(labels.map((row) => row[0])).size === rasters.length
+    ) {
+      const complete = labels.flat(),
+        h = complete[0].height
+      const rows = []
+      for (const r of rasters.slice().sort((a, b) => a[1] - b[1] || a[0] - b[0])) {
+        const row = rows.at(-1)
+        if (row && Math.abs(row[0][1] - r[1]) < h) row.push(r)
+        else rows.push([r])
+      }
+      const tail = complete.filter((t) => t.rect[3] > rect[3]),
+        added = [rect[0], rect[3], rect[2], Math.max(...tail.map((t) => t.rect[3]))]
+      if (
+        rows.length >= 3 &&
+        rows[0].length >= 3 &&
+        rows.every((row) => row.length === rows[0].length) &&
+        tail.length === rows.at(-1).length &&
+        complete.every((t) => Math.abs(t.height - h) < h * 0.1) &&
+        !captions.some((c) => c.page === page.pageNumber && intersection(c.rect, added) > 0) &&
+        !tables.some((t) => intersection(t, added) > 0) &&
+        !source.some((t) => !tail.includes(t) && intersection(t.rect, added) > 0)
+      )
+        return tail.map((t) => t.rect)
+    }
+  }
   const row = source.filter(
     (t) =>
       t.horizontal &&
@@ -3342,4 +4203,275 @@ function proveRepeatedFigureHeader(page, tokens, captions, tables, context) {
   )
     return
   return { lines, tokens: owned }
+}
+
+// Only complete ordinary vector-label packets can acquire existing figure text
+// ownership. The separate pixel observer cannot be used as a Source witness.
+export function createNativeVectorFigureLabelCertificate(
+  page,
+  figure,
+  captions,
+  tables,
+  tokens,
+  context,
+  peers,
+  cropRect
+) {
+  try {
+    const ctx = nativeRecoveryOwnValues(context),
+      current =
+        ctx &&
+        retainNativeRecoveryInputs(
+          [page, figure, captions, tables, tokens, context, peers, cropRect],
+          ctx.viewport
+        )
+    if (!current) return
+    const valid = (r) =>
+        Array.isArray(r) &&
+        r.length === 4 &&
+        r.every(Number.isFinite) &&
+        r[0] < r[2] &&
+        r[1] < r[3],
+      inside = (a, b) => b.every((v, i) => (i < 2 ? v >= a[i] - 1e-8 : v <= a[i] + 1e-8)),
+      hit = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+    if (
+      figure.sourceItems?.length ||
+      !valid(cropRect) ||
+      ![captions, tables, tokens, peers].every(Array.isArray) ||
+      !valid(figure.rect) ||
+      !valid(figure.caption?.rect) ||
+      figure.caption.page !== page.pageNumber ||
+      captions.filter((c) => c === figure.caption).length !== 1 ||
+      captions.some(
+        (c) => c.page === page.pageNumber && (!valid(c.rect) || hit(c.rect, cropRect))
+      ) ||
+      tables.some((t) => !valid(t) || hit(t, cropRect)) ||
+      peers.some((f) => f !== figure && f.rect && (!valid(f.rect) || hit(f.rect, cropRect))) ||
+      !inside([0, 0, page.width, page.height], cropRect) ||
+      context.pageNumber !== page.pageNumber ||
+      !/^[a-f0-9]{64}$/u.test(context.sourceSha256 ?? '')
+    )
+      return
+    const p = nativePageTextPacketInventory(page, tokens, context, true)
+    if (!p || p.evidence.images.length || !p.evidence.paths.size) return
+    const full = (r) => {
+      const style = context.content.styles[r.r.fontName]
+      if (
+        style?.vertical !== false ||
+        !Number.isFinite(style.ascent) ||
+        !Number.isFinite(style.descent) ||
+        style.ascent <= 0 ||
+        style.descent > 0 ||
+        style.ascent <= style.descent
+      )
+        return
+      const font = nativeFigureLabelBounds(r.r, style, p.v)
+      return font && union([r.rect, font, ...r.part.map((z) => z.g.ink)])
+    }
+    const bounds = new Map(p.records.map((r) => [r, full(r)]))
+    // A complete descriptive panel caption remains translatable. Require the
+    // whole native packet, a consecutive paired family referenced by the native
+    // main caption, and a common lower band below every other body glyph.
+    // Bare panel keys and ordinary axis/legend labels do not establish this role.
+    const compact = (text) => text.normalize('NFD').replace(/\s/gu, ''),
+      panelCandidates = p.records
+        .flatMap((r) => {
+          const match = /^\(([a-l])\)\s+(.+)$/u.exec(r.r.str),
+            packetSet = [...new Set(r.part.map((z) => z.g.packet))]
+          if (
+            !match ||
+            (match[2].match(/\p{L}{2,}/gu)?.length ?? 0) < 3 ||
+            packetSet.length !== 1 ||
+            !valid(bounds.get(r)) ||
+            !inside(cropRect, bounds.get(r)) ||
+            compact(packetSet[0].text) !== compact(r.r.str) ||
+            p.records.some(
+              (other) => other !== r && other.part.some((z) => z.g.packet === packetSet[0])
+            )
+          )
+            return []
+          return [{ r, packet: packetSet[0], key: match[1] }]
+        })
+        .sort((a, b) => a.key.localeCompare(b.key)),
+      captionText = p.records
+        .filter((r) => inside(figure.caption.rect, r.rect))
+        .map((r) => r.r.str)
+        .join(' '),
+      panelPackets = new Set(panelCandidates.map((c) => c.packet)),
+      otherBody = p.glyphs.filter(
+        (g) =>
+          !g.rendererSkipped &&
+          valid(g.ink) &&
+          inside(cropRect, g.ink) &&
+          !panelPackets.has(g.packet)
+      ),
+      panelFloor = Math.min(...panelCandidates.map((c) => bounds.get(c.r)[1])),
+      panelHeight = panelCandidates[0]?.r.r.height,
+      closedPanelFamily =
+        panelCandidates.length >= 2 &&
+        panelCandidates.length <= 12 &&
+        panelCandidates.every(
+          (c, i) =>
+            c.key === String.fromCharCode(97 + i) &&
+            c.r.r.fontName === panelCandidates[0].r.r.fontName &&
+            c.r.r.height > 0 &&
+            Math.abs(c.r.r.height - panelHeight) < 1e-6 &&
+            Math.abs(c.r.rect[3] - panelCandidates[0].r.rect[3]) <= panelHeight * 0.25 &&
+            captionText.includes('(' + c.key + ')')
+        ) &&
+        otherBody.length > 0 &&
+        otherBody.every((g) => g.ink[3] < panelFloor),
+      captionPackets = closedPanelFamily ? panelPackets : new Set()
+    const packets = new Set()
+    for (const r of p.records) {
+      if (
+        r.part.some((z) => captionPackets.has(z.g.packet)) ||
+        !valid(bounds.get(r)) ||
+        !inside(cropRect, bounds.get(r)) ||
+        !/\p{L}{2}/u.test(r.r.str)
+      )
+        continue
+      for (const z of r.part) packets.add(z.g.packet)
+    }
+    const owners = p.records.filter((r) => r.part.some((z) => packets.has(z.g.packet)))
+    if (
+      !owners.length ||
+      owners.length > 64 ||
+      owners.some(
+        (r) =>
+          r.r.width <= 0 ||
+          !valid(bounds.get(r)) ||
+          !inside(cropRect, bounds.get(r)) ||
+          !r.part.every((z) => packets.has(z.g.packet))
+      )
+    )
+      return
+    // A packet remains whole, even where PDF.js splits mixed-font fragments.
+    for (const packet of packets)
+      if (
+        p.glyphs.some(
+          (g) =>
+            g.packet === packet && !g.rendererSkipped && valid(g.ink) && !inside(cropRect, g.ink)
+        )
+      )
+        return
+    const claims = owners.map((r) => r.r.sourceItem).sort((a, b) => a.index - b.index)
+    const forms = [],
+      stack = []
+    let matrix = [1, 0, 0, 1, 0, 0]
+    for (let i = 0; i < p.o.fnArray.length; i++) {
+      const op = p.o.fnArray[i],
+        a = p.o.argsArray[i]
+      if (op === OPS.save || op === OPS.paintFormXObjectBegin) {
+        const part = { begin: i, op, parent: stack.at(-1), matrix: [...matrix] }
+        stack.push(part)
+        if (op === OPS.paintFormXObjectBegin) {
+          if (a[0]) matrix = Util.transform(matrix, a[0])
+          if (valid(Array.from(a[1] ?? [])))
+            part.rect = p.box(Array.from(a[1]), Util.transform(p.v.transform, matrix))
+          forms.push(part)
+        }
+      } else if (op === OPS.restore || op === OPS.paintFormXObjectEnd) {
+        const part = stack.pop()
+        if (!part || part.op !== (op === OPS.restore ? OPS.save : OPS.paintFormXObjectBegin)) return
+        part.end = i
+        matrix = part.matrix
+      } else if (op === OPS.transform) matrix = Util.transform(matrix, a)
+    }
+    if (stack.length) return
+    const body = forms
+      .filter(
+        (s) =>
+          valid(s.rect) &&
+          inside(cropRect, s.rect) &&
+          owners.every((r) => r.part.every((z) => z.g.i > s.begin && z.g.i < s.end)) &&
+          [...p.evidence.paths.keys()].filter((i) => i > s.begin && i < s.end).length >= 3 &&
+          p.glyphs
+            .filter((g) => g.i > s.begin && g.i < s.end && !g.rendererSkipped && valid(g.ink))
+            .every((g) => inside(cropRect, g.ink))
+      )
+      .filter(
+        (s) =>
+          !forms.some(
+            (t) =>
+              t !== s &&
+              valid(t.rect) &&
+              inside(cropRect, t.rect) &&
+              t.begin < s.begin &&
+              t.end > s.end
+          )
+      )
+    if (body.length !== 1) return
+    const scoped = nativeClosedProgramInkPacket(page, tokens, context, claims)
+    if (
+      !scoped ||
+      claims.some(
+        (s) =>
+          !scoped.records.some(
+            (r) => r.index === s.index && r.advanceComplete && r.r.sourceItem === s
+          )
+      )
+    )
+      return
+    if (
+      owners.some(
+        (r) =>
+          tokens.filter(
+            (t) =>
+              t.sourceItem?.pageNumber === page.pageNumber &&
+              t.sourceItem.index === r.index &&
+              t.sourceItem.text === r.r.str &&
+              t.text === r.r.str
+          ).length !== 1
+      )
+    )
+      return
+    const details = { sourceItems: claims },
+      outputCurrent = retainNativeRecoveryInputs([details])
+    if (!outputCurrent || !current()) return
+    const handle = Object.freeze({})
+    nativeVectorFigureLabelCertificates.set(handle, {
+      page,
+      figure,
+      captions,
+      tables,
+      tokens,
+      context,
+      peers,
+      cropRect,
+      current,
+      outputCurrent,
+      details
+    })
+    return handle
+  } catch {
+    return
+  }
+}
+export function nativeVectorFigureLabelCertificateData(
+  handle,
+  page,
+  figure,
+  captions,
+  tables,
+  tokens,
+  context,
+  peers,
+  cropRect
+) {
+  try {
+    const p = nativeVectorFigureLabelCertificates.get(handle)
+    return p &&
+      [page, figure, captions, tables, tokens, context, peers, cropRect].every(
+        (v, i) =>
+          v ===
+          [p.page, p.figure, p.captions, p.tables, p.tokens, p.context, p.peers, p.cropRect][i]
+      ) &&
+      p.current() &&
+      p.outputCurrent()
+      ? p.details
+      : undefined
+  } catch {
+    return
+  }
 }

@@ -1,12 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  pbkdf2Sync,
-  randomBytes,
-  timingSafeEqual
-} from 'node:crypto'
+import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto'
 import {
   closeSync,
   fsyncSync,
@@ -20,7 +13,12 @@ import {
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { SecureStorageCipher } from './cipher-contract'
-import { CredentialIdentityError, type CredentialIdentity } from './identity-contract'
+import {
+  CREDENTIAL_AUTHORIZATION_TIMEOUT_MS,
+  CredentialIdentityError,
+  type CredentialIdentity
+} from './identity-contract'
+import { credentialSystemCode, nativeSecretDiagnosticSchema } from './diagnostic'
 
 // Electron 43.7.5's pinned OSCrypt sync format; no new ciphertext envelope is persisted.
 // https://github.com/electron/electron/blob/v43.7.5/patches/chromium/revert_oscrypt_remove_sync_backend.patch
@@ -30,27 +28,80 @@ export type NodeSecretOperations = {
   unprotect(value: Buffer): Buffer
 }
 
-const nativeSecret = (
-  operation: string,
-  args: string[],
-  input: Buffer = Buffer.alloc(0)
-): Buffer => {
+const helperFailureCodes: Partial<
+  Record<number, 'secret-dpapi-failed' | 'secret-empty-plaintext' | 'secret-write-failed'>
+> = {
+  3: 'secret-dpapi-failed',
+  4: 'secret-empty-plaintext',
+  5: 'secret-write-failed'
+}
+// DPAPI calls have no side effects, so a lost or empty response is retried once before startup
+// stops. A reported DPAPI error is deterministic and is not retried.
+const retriedCodes = new Set([
+  'secret-empty-response',
+  'secret-empty-plaintext',
+  'secret-write-failed'
+])
+
+const runNativeSecret = (operation: string, args: string[], input: Buffer): Buffer => {
   const { secretExecutablePath } = createRequire(import.meta.url)(
     '@aipoch/credential-identity-probe-native'
   ) as { secretExecutablePath: string }
   const executable = secretExecutablePath.replace(/app\.asar([/\\])/u, 'app.asar.unpacked$1')
   const result = spawnSync(executable, [operation, ...args], {
     input,
-    timeout: 30_000,
+    timeout:
+      operation === 'read-key' || operation === 'create-key'
+        ? CREDENTIAL_AUTHORIZATION_TIMEOUT_MS
+        : 30_000,
+    killSignal: 'SIGKILL',
     maxBuffer: 65536,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore']
   })
   if (result.error || result.status !== 0 || result.signal || result.stdout.length === 0) {
+    const helperCode = result.status !== null ? helperFailureCodes[result.status] : undefined
+    // The DPAPI failure exit carries only a decimal Windows error number on stdout.
+    const osText = helperCode === 'secret-dpapi-failed' ? result.stdout?.toString('ascii') : ''
+    const osStatus = osText && /^\d{1,10}$/u.test(osText) ? Number(osText) : undefined
     result.stdout?.fill(0)
-    throw new CredentialIdentityError('native-secret-operation-failed')
+    const systemCode = credentialSystemCode(result.error)
+    const signal = nativeSecretDiagnosticSchema.shape.signal.safeParse(result.signal)
+    throw new CredentialIdentityError('native-secret-operation-failed', undefined, {
+      code:
+        systemCode === 'ETIMEDOUT'
+          ? 'secret-timeout'
+          : result.error
+            ? 'secret-start-failed'
+            : result.signal
+              ? 'secret-signalled'
+              : (helperCode ??
+                (result.status !== 0 ? 'secret-exit-failed' : 'secret-empty-response')),
+      ...(systemCode ? { systemCode } : {}),
+      ...(osStatus !== undefined && osStatus <= 0xffffffff ? { osStatus } : {}),
+      ...(result.status !== null ? { exitCode: result.status } : {}),
+      ...(result.signal ? { signal: signal.success ? signal.data : ('UNKNOWN' as const) } : {})
+    })
   }
   return result.stdout
+}
+
+const nativeSecret = (
+  operation: string,
+  args: string[],
+  input: Buffer = Buffer.alloc(0)
+): Buffer => {
+  try {
+    return runNativeSecret(operation, args, input)
+  } catch (error) {
+    if (
+      (operation !== 'protect' && operation !== 'unprotect') ||
+      !(error instanceof CredentialIdentityError) ||
+      !retriedCodes.has(error.diagnostic?.code ?? '')
+    )
+      throw error
+    return runNativeSecret(operation, args, input)
+  }
 }
 
 const secretOperations: NodeSecretOperations = {
@@ -121,68 +172,6 @@ export function createNodeSecureStorageCipher(
   }
   const prefix =
     identity.backend === 'mac-keychain' || identity.backend === 'windows-dpapi' ? 'v10' : 'v11'
-  const decryptValue = <T>(value: Buffer, consume: (plaintext: Buffer) => T): T => {
-    if (disposed) throw new CredentialIdentityError('cipher-disposed')
-    if (identity.backend === 'file') throw new CredentialIdentityError('os-access-in-file-mode')
-    const consumeDecryption = (
-      decipher: ReturnType<typeof createDecipheriv>,
-      encrypted: Buffer
-    ): T => {
-      let first: Buffer | undefined, last: Buffer | undefined, plaintext: Buffer | undefined
-      try {
-        first = decipher.update(encrypted)
-        last = decipher.final()
-        plaintext = Buffer.concat([first, last])
-        return consume(plaintext)
-      } finally {
-        first?.fill(0)
-        last?.fill(0)
-        plaintext?.fill(0)
-      }
-    }
-    if (identity.backend === 'windows-dpapi') {
-      if (value.subarray(0, 3).toString() !== 'v10') {
-        const plaintext = operations.unprotect(value)
-        try {
-          return consume(plaintext)
-        } finally {
-          plaintext.fill(0)
-        }
-      }
-      if (value.length < 31) throw new CredentialIdentityError('invalid-ciphertext')
-      const decipher = createDecipheriv('aes-256-gcm', derive(false), value.subarray(3, 15))
-      decipher.setAuthTag(value.subarray(-16))
-      return consumeDecryption(decipher, value.subarray(15, -16))
-    }
-    if (!value.length) return consume(Buffer.alloc(0))
-    const version = value.subarray(0, 3).toString()
-    const linux =
-      identity.backend === 'linux-secret-service' || identity.backend === 'linux-kwallet'
-    if (version !== prefix && !(linux && version === 'v10'))
-      throw new CredentialIdentityError('unsupported-ciphertext-version')
-    const secureKey = derive(false)
-    const decrypt = (secret: Buffer): T => {
-      const decipher = createDecipheriv('aes-128-cbc', secret, iv)
-      return consumeDecryption(decipher, value.subarray(3))
-    }
-    // Read-only compatibility with Chromium's historical Linux v10 and empty-password records.
-    // The OS-vault access guard still applies, and every new Linux write uses its selected v11 key.
-    const legacyKey =
-      linux && version === 'v10' ? pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1') : undefined
-    try {
-      return decrypt(legacyKey ?? secureKey)
-    } catch (error) {
-      if (!linux) throw error
-      const emptyKey = pbkdf2Sync('', 'saltysalt', 1, 16, 'sha1')
-      try {
-        return decrypt(emptyKey)
-      } finally {
-        emptyKey.fill(0)
-      }
-    } finally {
-      legacyKey?.fill(0)
-    }
-  }
   return {
     isEncryptionAvailable() {
       if (identity.backend === 'file') return false
@@ -215,29 +204,63 @@ export function createNodeSecureStorageCipher(
       return Buffer.concat([Buffer.from(prefix), cipher.update(value, 'utf8'), cipher.final()])
     },
     decryptString(value) {
-      return decryptValue(value, (plaintext) =>
-        new TextDecoder('utf-8', { fatal: true }).decode(plaintext)
-      )
-    },
-    validateEncryptedCookie(value, { hostKey, databaseVersion }) {
-      if (
-        typeof hostKey !== 'string' ||
-        !Number.isSafeInteger(databaseVersion) ||
-        databaseVersion < 1
-      )
-        throw new CredentialIdentityError('invalid-cookie-context')
-      decryptValue(value, (plaintext) => {
-        // Chromium cookie database v24+ encrypts SHA256(host_key) || value, not a UTF-8 string.
-        // net/extras/sqlite/sqlite_persistent_cookie_store.cc: MakeCookiesFromSQLStatement.
-        if (databaseVersion >= 24) {
-          const expected = createHash('sha256').update(hostKey, 'utf8').digest()
-          if (
-            plaintext.length < expected.length ||
-            !timingSafeEqual(plaintext.subarray(0, expected.length), expected)
-          )
-            throw new CredentialIdentityError('cookie-host-digest-mismatch')
+      if (identity.backend === 'windows-dpapi') {
+        // GCM and DPAPI authenticate before decoding. Match Electron's UTF-8 replacement
+        // semantics for cookie payloads that contain a binary domain digest.
+        if (value.subarray(0, 3).toString() !== 'v10') {
+          const plaintext = operations.unprotect(value)
+          try {
+            return plaintext.toString('utf8')
+          } finally {
+            plaintext.fill(0)
+          }
         }
-      })
+        if (value.length < 31) throw new CredentialIdentityError('invalid-ciphertext')
+        const decipher = createDecipheriv('aes-256-gcm', derive(false), value.subarray(3, 15))
+        decipher.setAuthTag(value.subarray(-16))
+        const plaintext = Buffer.concat([
+          decipher.update(value.subarray(15, -16)),
+          decipher.final()
+        ])
+        try {
+          return plaintext.toString('utf8')
+        } finally {
+          plaintext.fill(0)
+        }
+      }
+      if (!value.length) return ''
+      const version = value.subarray(0, 3).toString()
+      const linux =
+        identity.backend === 'linux-secret-service' || identity.backend === 'linux-kwallet'
+      if (version !== prefix && !(linux && version === 'v10'))
+        throw new CredentialIdentityError('unsupported-ciphertext-version')
+      const secureKey = derive(false)
+      const decrypt = (secret: Buffer): string => {
+        const decipher = createDecipheriv('aes-128-cbc', secret, iv)
+        const plaintext = Buffer.concat([decipher.update(value.subarray(3)), decipher.final()])
+        try {
+          return new TextDecoder('utf-8', { fatal: true }).decode(plaintext)
+        } finally {
+          plaintext.fill(0)
+        }
+      }
+      // Read-only compatibility with Chromium's historical Linux v10 and empty-password records.
+      // The OS-vault access guard still applies, and every new Linux write uses its selected v11 key.
+      const legacyKey =
+        linux && version === 'v10' ? pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1') : undefined
+      try {
+        return decrypt(legacyKey ?? secureKey)
+      } catch (error) {
+        if (!linux) throw error
+        const emptyKey = pbkdf2Sync('', 'saltysalt', 1, 16, 'sha1')
+        try {
+          return decrypt(emptyKey)
+        } finally {
+          emptyKey.fill(0)
+        }
+      } finally {
+        legacyKey?.fill(0)
+      }
     },
     dispose() {
       disposed = true

@@ -1,5 +1,14 @@
+import {
+  registerScheduleCommands,
+  scheduleCommandGroup,
+  type ScheduleCommands
+} from './schedules/application-commands'
 import { allowedDuringServiceStop } from './service-command-admission'
 import { ApplicationCommandError } from '../shared/application-command-contract'
+import {
+  resourceRecordingCommandGroup,
+  registerResourceRecordingCommands
+} from './ipc-surfaces/resource-recording'
 import {
   ELECTRON_APPLICATION_COMMAND_CHANNELS,
   RENDERER_CONTRACT_CATALOG
@@ -28,11 +37,6 @@ import {
   registerBookmarkApplicationCommands,
   type BookmarkCommandOwner
 } from './bookmarks/application-commands'
-import type { BrowserRecordingExternalPort } from './browser-recordings/external-port'
-import {
-  browserRecordingCommandGroup,
-  registerBrowserRecordingCommands
-} from './browser-recordings/ipc'
 import {
   computeApplicationCommandGroup,
   registerComputeApplicationCommands,
@@ -86,17 +90,6 @@ import {
   permissionGrantApplicationCommandGroup,
   registerPermissionGrantApplicationCommands
 } from './permission-grants/application-commands'
-import { registerResearchDemoCommands, researchDemoCommandGroup } from './research-demos/ipc'
-import type { ResearchDemoOwner } from './research-demos/owner'
-import {
-  registerResearchExecutionProfileCommands,
-  researchExecutionProfileCommandGroup,
-  type ResearchExecutionProfileCommands
-} from './research-execution-profiles/ipc'
-import type { ResearchRunInspectionPort } from './research-runs/inspection'
-import { registerResearchRunCommands, researchRunCommandGroup } from './research-runs/ipc'
-import type { RunObservationExternalPort } from './run-observation-external-port'
-import { registerRunObservationCommands, runObservationCommandGroup } from './run-observation/ipc'
 import {
   registerSessionReplayCommands,
   sessionReplayCommandGroup,
@@ -157,11 +150,6 @@ type ApplicationCommandModuleDescriptor = Readonly<{
 }>
 
 type ApplicationCommandCompositionDependencies = Readonly<{
-  runObservation: RunObservationExternalPort
-  browserRecording: BrowserRecordingExternalPort
-  researchRuns: ResearchRunInspectionPort
-  researchDemos: ResearchDemoOwner
-  researchExecutionProfiles: ResearchExecutionProfileCommands
   pdfTranslation: PdfTranslationOwner
   sideChat: SideChatCommandOwner
   acp: AcpApplicationCommandDependencies
@@ -177,6 +165,7 @@ type ApplicationCommandCompositionDependencies = Readonly<{
   memory: MemoryCommandOwner
   specialist: SpecialistApplicationOwner
   literature: LiteratureCommandOwner
+  schedules: ScheduleCommands
   bookmarks: BookmarkCommandOwner
   sessionReplay: SessionReplayCommandOwner
   pdfAnnotations: PdfAnnotationCommandOwner
@@ -185,16 +174,30 @@ type ApplicationCommandCompositionDependencies = Readonly<{
 }>
 
 const ELECTRON_NATIVE_COMMAND_NAMES = Object.freeze([
-  ...runObservationCommandGroup.commands.map(({ name }) => name),
-  ...browserRecordingCommandGroup.commands.map(({ name }) => name),
-  ...researchRunCommandGroup.commands.map(({ name }) => name),
-  ...researchDemoCommandGroup.commands.map(({ name }) => name),
-  ...researchExecutionProfileCommandGroup.commands.map(({ name }) => name),
+  'acp:continue-notebook-execution',
+  'resource-recording:get-state',
+  'resource-recording:start',
+  'resource-recording:stop',
+  'research-video:active-sessions',
+  'research-video:start',
+  'research-video:status',
+  'research-video:remove',
+  'research-video:cancel',
   ...pdfTranslationApplicationCommandGroup.commands.map(({ name }) => name),
   'office-preview:open',
   'office-preview:attach-frame',
   'office-preview:close',
   'office-preview:report-state',
+  'pptx-edit:open',
+  'pptx-edit:apply',
+  'pptx-edit:save',
+  'pptx-edit:close',
+  'pptx-draft:get',
+  'pptx-draft:accept',
+  'pptx-draft:reject',
+  'preview-resources:export-research-video',
+  'preview-resources:cancel-research-video-export',
+  'preview-resources:research-video-progress',
 
   'sessions:open-recovery-folder',
   'specialist:get-handoff-events',
@@ -208,8 +211,6 @@ const ELECTRON_NATIVE_COMMAND_NAMES = Object.freeze([
   'file:save-project-artifacts',
   'specialist:create',
   'specialist:duplicate',
-  'specialist:delete',
-  'specialist:delete-preview',
   'specialist:export-preview',
   'specialist:export-save',
   'specialist:package-select',
@@ -219,9 +220,6 @@ const ELECTRON_NATIVE_COMMAND_NAMES = Object.freeze([
   'specialist:marketplace-source-inspect-github',
   'specialist:marketplace-source-add',
   'specialist:marketplace-source-remove',
-  'specialist:marketplace-install-prepare',
-  'specialist:marketplace-install',
-  'specialist:marketplace-candidate-cancel',
   'settings:export-skill',
   'settings:select-custom-server-template',
   'settings:export-custom-server-template',
@@ -248,12 +246,14 @@ const ELECTRON_NATIVE_COMMAND_NAMES = Object.freeze([
   'artifacts:list-reproducibility-receipts',
   'artifacts:start-reproducibility-check',
   'artifacts:cancel-reproducibility-check',
+  'artifacts:open-in-browser',
 
   'locale:initialize',
   'locale:set-preference',
   'network:get-info',
   'network:check-connectivity',
   'managed-file-versions:save-text-edit',
+  'managed-file-versions:save-binary-edit',
   'managed-file-versions:diff-text',
   'managed-file-versions:cancel-diff',
   'background-result-delivery:session-activity',
@@ -262,8 +262,11 @@ const ELECTRON_NATIVE_COMMAND_NAMES = Object.freeze([
   'remote-access:detect',
   'remote-access:disable',
   'remote-access:set-mode',
+  'remote-access:refresh-offer',
+  'remote-access:select-lan-address',
+  'remote-access:set-pinggy-token',
+  'remote-access:set-pinggy-region',
   'sessions:export-conversation',
-  'sessions:fork',
   'sessions:inspect-diagnostics',
   'sessions:export-diagnostics',
   'sessions:cancel-diagnostics',
@@ -288,6 +291,10 @@ const TASK_COMMAND_NAMES = Object.freeze([
   'settings:bootstrap',
   'cli:install',
   'settings:get-preflight',
+  'notebook-env:status',
+  'notebook-env:provision',
+  'settings:get-notebook-network-status',
+  'notebook:memory-policy-state',
   'settings:list-skills',
   'settings:list-connectors',
   'settings:get-connector-detail',
@@ -308,6 +315,7 @@ const TASK_COMMAND_NAMES = Object.freeze([
   'settings:get-settings',
   'settings:set-agent-routing',
   'sessions:load-all',
+  'sessions:load-one',
   'sessions:save-session',
   'sessions:bind-task-session',
   'sessions:admit-task-turn',
@@ -323,6 +331,7 @@ const TASK_COMMAND_NAMES = Object.freeze([
   'reviewer:run',
   'artifacts:finalize-run',
   'artifacts:resolve-version-descriptors',
+  'managed-file-versions:inspect',
   'preview-resources:acquire',
   'preview-resources:release'
 ])
@@ -353,21 +362,6 @@ const createApplicationCommandModules = (
   remoteAccess: RemoteAccessOwner
 ): readonly ApplicationCommandModuleDescriptor[] =>
   Object.freeze([
-    defineApplicationCommandModule([runObservationCommandGroup], (registrar) =>
-      registerRunObservationCommands(registrar, dependencies.runObservation)
-    ),
-    defineApplicationCommandModule([browserRecordingCommandGroup], (registrar) =>
-      registerBrowserRecordingCommands(registrar, dependencies.browserRecording)
-    ),
-    defineApplicationCommandModule([researchRunCommandGroup], (registrar) =>
-      registerResearchRunCommands(registrar, dependencies.researchRuns)
-    ),
-    defineApplicationCommandModule([researchDemoCommandGroup], (registrar) =>
-      registerResearchDemoCommands(registrar, dependencies.researchDemos)
-    ),
-    defineApplicationCommandModule([researchExecutionProfileCommandGroup], (registrar) =>
-      registerResearchExecutionProfileCommands(registrar, dependencies.researchExecutionProfiles)
-    ),
     defineApplicationCommandModule([pdfTranslationApplicationCommandGroup], (registrar) =>
       registerPdfTranslationApplicationCommands(registrar, dependencies.pdfTranslation)
     ),
@@ -423,6 +417,9 @@ const createApplicationCommandModules = (
     defineApplicationCommandModule([literatureApplicationCommandGroup], (registrar) =>
       registerLiteratureApplicationCommands(registrar, dependencies.literature)
     ),
+    defineApplicationCommandModule([scheduleCommandGroup], (registrar) =>
+      registerScheduleCommands(registrar, dependencies.schedules)
+    ),
     defineApplicationCommandModule([bookmarkApplicationCommandGroup], (registrar) =>
       registerBookmarkApplicationCommands(registrar, dependencies.bookmarks)
     ),
@@ -434,6 +431,9 @@ const createApplicationCommandModules = (
     ),
     defineApplicationCommandModule(dataContentApplicationCommandGroups, (registrar) =>
       registerDataContentApplicationCommands(registrar, dependencies.dataContent)
+    ),
+    defineApplicationCommandModule([resourceRecordingCommandGroup], (registrar) =>
+      registerResourceRecordingCommands(registrar)
     ),
     defineApplicationCommandModule(hostApplicationCommandGroups, (registrar) =>
       registerHostApplicationCommands(registrar, { ...dependencies.host, remoteAccess })
@@ -456,6 +456,10 @@ const createRemoteAccessSlot = (): Readonly<{
     snapshot: (...args) => current().snapshot(...args),
     probe: (...args) => current().probe(...args),
     detect: (...args) => current().detect(...args),
+    refreshOffer: (...args) => current().refreshOffer(...args),
+    selectLanAddress: (...args) => current().selectLanAddress(...args),
+    setPinggyToken: (...args) => current().setPinggyToken(...args),
+    setPinggyRegion: (...args) => current().setPinggyRegion(...args),
     setMode: (...args) => current().setMode(...args),
     disable: (...args) => current().disable(...args),
     approve: (...args) => current().approve(...args),
@@ -566,13 +570,27 @@ const createApplicationCommandComposition = (
   onDiagnostic?: (diagnostic: ApplicationCommandDiagnostic) => void
 ): ApplicationCommandComposition => {
   const remoteAccess = createRemoteAccessSlot()
-  const modules = createApplicationCommandModules(dependencies, remoteAccess.owner)
+  let stopping = false
+  let updateHolds = 0
+  const modules = createApplicationCommandModules(
+    {
+      ...dependencies,
+      notebook: {
+        ...dependencies.notebook,
+        resourceReleaseBlockedReason: () =>
+          stopping
+            ? 'application-stopping'
+            : updateHolds > 0
+              ? 'application-updating'
+              : dependencies.notebook.resourceReleaseBlockedReason?.()
+      }
+    },
+    remoteAccess.owner
+  )
   const certified = certifyInventory(modules.flatMap(({ groups }) => groups))
   const router = createApplicationCommandRouter(onDiagnostic)
   const installations: CommandModuleInstallation[] = []
   let disposal: Promise<void> | undefined
-  let stopping = false
-  let updateHolds = 0
 
   try {
     for (const module of modules) installations.push(module.install(router.registrar))

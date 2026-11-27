@@ -1,9 +1,27 @@
 import type { PDFDocumentProxy, PDFPageProxy, getDocument } from 'pdfjs-dist'
 import {
   nativeAlgorithmInkRegions,
+  nativeAlgorithmCaptionInk,
+  nativeIsolatedPlotCaptionInk,
+  nativeTerminalPlotCaptionInk,
+  carryNativeTerminalPlotScope,
   nativeTextFreeClipInkRegions
 } from './native-source-geometry.js'
+import { readNativeFormClippedText, isNativeFormBBoxExclusion } from './native-form-clipped-text.js'
 import { getPdfTranslationTextContent } from './text-content.js'
+import {
+  digest,
+  fontProperties,
+  nativeInkPageCurrent,
+  nativeInkPageIdentity,
+  nativeInkPageWitness,
+  normalized,
+  requireEvidence,
+  same,
+  viewportKey
+} from './native-ink-page-state.js'
+
+export { nativeInkPageCurrent, nativeInkPageIdentity }
 
 type Content = Awaited<ReturnType<PDFPageProxy['getTextContent']>>
 type Viewport = ReturnType<PDFPageProxy['getViewport']>
@@ -31,184 +49,96 @@ export type AuxiliaryNativeInkReader = Readonly<{
   dispose: () => Promise<void>
 }>
 
-const fontProperties = [
-  'ascent',
-  'bbox',
-  'black',
-  'bold',
-  'charProcOperatorList',
-  'cssFontInfo',
-  'defaultVMetrics',
-  'defaultWidth',
-  'descent',
-  'fallbackName',
-  'fontExtraProperties',
-  'fontMatrix',
-  'isInvalidPDFjsFont',
-  'isType3Font',
-  'italic',
-  'mimetype',
-  'missingFile',
-  'name',
-  'remeasure',
-  'systemFontInfo',
-  'vertical',
-  'cMap',
-  'composite',
-  'defaultEncoding',
-  'differences',
-  'isMonospace',
-  'isSerifFont',
-  'isSymbolicFont',
-  'seacMap',
-  'subtype',
-  'toFontChar',
-  'toUnicode',
-  'type',
-  'vmetrics',
-  'widths'
-] as const
-
-function normalized(value: unknown, fonts: ReadonlyMap<string, string> = new Map()): unknown {
-  if (value === undefined) return { undefined: true }
-  if (typeof value === 'string') return fonts.get(value) ?? value
-  if (ArrayBuffer.isView(value))
-    return {
-      type: value.constructor.name,
-      values: Array.from(value as unknown as ArrayLike<number>)
-    }
-  if (Array.isArray(value)) return value.map((item): unknown => normalized(item, fonts))
-  if (value && typeof value === 'object')
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((key): [string, unknown] => [
-          fonts.get(key) ?? key,
-          normalized((value as Record<string, unknown>)[key], fonts)
-        ])
-        .sort(([a], [b]): number => a.localeCompare(b))
-    )
-  return value
-}
-
-function same(a: unknown, b: unknown, fonts?: ReadonlyMap<string, string>): boolean {
-  return JSON.stringify(normalized(a)) === JSON.stringify(normalized(b, fonts))
-}
-
-function requireEvidence(value: unknown): asserts value {
-  if (!value) throw new Error('Incomplete auxiliary native evidence.')
-}
-
-async function digest(bytes: Uint8Array): Promise<string> {
-  const result = await globalThis.crypto.subtle.digest('SHA-256', bytes.slice().buffer)
-  return Array.from(new Uint8Array(result), (n): string => n.toString(16).padStart(2, '0')).join('')
-}
-
-function viewportKey(viewport: Viewport): unknown {
-  return {
-    width: viewport.width,
-    height: viewport.height,
-    scale: viewport.scale,
-    rotation: viewport.rotation,
-    transform: [...viewport.transform]
-  }
-}
-
-/** Identity only, not an ink certificate. The display caller compares this
- * before and after its asynchronous glyph/paint proofs. */
-export async function nativeInkPageIdentity(
-  page: PDFPageProxy,
-  content: Content,
-  viewport: Viewport
-): Promise<
-  | Readonly<{
-      key: string
-      content: Content
-      viewport: Viewport
-      operators: Awaited<ReturnType<PDFPageProxy['getOperatorList']>>
-    }>
-  | undefined
-> {
-  try {
-    const operators = await page.getOperatorList()
+// Only hard Form clipping is independent of image payload. Match allocator
+// names at their image use/dependency slots; this never creates ink evidence.
+async function hardFormImageComparison(
+  primary: Awaited<ReturnType<PDFPageProxy['getOperatorList']>>,
+  auxiliary: Awaited<ReturnType<PDFPageProxy['getOperatorList']>>,
+  fonts: ReadonlyMap<string, string>
+): Promise<typeof auxiliary | undefined> {
+  const { OPS } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+  if (
+    !same(primary.fnArray, auxiliary.fnArray) ||
+    primary.argsArray.length !== auxiliary.argsArray.length ||
+    primary.argsArray.length !== primary.fnArray.length
+  )
+    return
+  const unsupported = new Set([
+    OPS.paintImageXObjectRepeat,
+    OPS.paintInlineImageXObject,
+    OPS.paintInlineImageXObjectGroup,
+    OPS.paintImageMaskXObject,
+    OPS.paintImageMaskXObjectGroup,
+    OPS.paintImageMaskXObjectRepeat,
+    OPS.paintSolidColorImageMask,
+    OPS.setFillColorN,
+    OPS.setStrokeColorN,
+    OPS.shadingFill
+  ])
+  const forward = new Map<string, string>(),
+    reverse = new Map<string, string>(),
+    fontIds = new Set([...fonts.keys(), ...fonts.values()])
+  const imageId = (id: unknown): id is string =>
+    typeof id === 'string' && id.length <= 80 && /^img_p\d+_\d+$/u.test(id) && !fontIds.has(id)
+  for (const [index, op] of primary.fnArray.entries()) {
+    if (unsupported.has(op)) return
+    if (op !== OPS.paintImageXObject) continue
+    const a = primary.argsArray[index],
+      b = auxiliary.argsArray[index]
     if (
-      operators.fnArray.length > 100000 ||
-      operators.fnArray.length !== operators.argsArray.length
+      !Array.isArray(a) ||
+      !Array.isArray(b) ||
+      a.length !== 3 ||
+      b.length !== 3 ||
+      !imageId(a[0]) ||
+      !imageId(b[0]) ||
+      ![a[1], a[2], b[1], b[2]].every((n) => Number.isSafeInteger(n) && n > 0) ||
+      (forward.has(a[0]) && forward.get(a[0]) !== b[0]) ||
+      (reverse.has(b[0]) && reverse.get(b[0]) !== a[0])
     )
       return
-    let nodes = 0
-    const dataOnly = (value: unknown): boolean => {
-      if (++nodes > 1000000) return false
-      if (!value || typeof value !== 'object') return typeof value !== 'function'
-      if (ArrayBuffer.isView(value)) return !(value instanceof DataView)
-      if (![Object.prototype, Array.prototype, null].includes(Object.getPrototypeOf(value)))
-        return false
-      return Reflect.ownKeys(value).every((key): boolean => {
-        const descriptor = Object.getOwnPropertyDescriptor(value, key)!
-        return 'value' in descriptor && dataOnly(descriptor.value)
-      })
-    }
-    if (!dataOnly(content) || !dataOnly(operators)) return
-    for (const key of ['width', 'height', 'scale', 'rotation', 'transform']) {
-      const descriptor = Object.getOwnPropertyDescriptor(viewport, key)
-      if (!descriptor || !('value' in descriptor) || !dataOnly(descriptor.value)) return
-    }
-    const operatorSnapshot = structuredClone(operators),
-      contentSnapshot = structuredClone(content),
-      viewportSnapshot = structuredClone(viewportKey(viewport)) as Viewport,
-      contentKey = normalized(contentSnapshot),
-      operatorKey = normalized(operatorSnapshot),
-      view = normalized(viewportKey(viewportSnapshot)),
-      fonts: unknown[] = [],
-      ids = [
-        ...new Set(
-          content.items.flatMap((i): string[] => ('str' in i && i.str.trim() ? [i.fontName] : []))
-        )
-      ]
-    if (!ids.length || ids.length > 64) return
-    let bytes = 0
-    for (const id of ids) {
-      const font = page.commonObjs.get(id)
+    forward.set(a[0], b[0])
+    reverse.set(b[0], a[0])
+  }
+  if (!reverse.size) return
+  const aDependencies = new Set<string>(),
+    bDependencies = new Set<string>(),
+    argsArray = auxiliary.argsArray.slice()
+  for (const [index, op] of primary.fnArray.entries()) {
+    const a = primary.argsArray[index],
+      b = auxiliary.argsArray[index]
+    if (op === OPS.dependency) {
       if (
-        font?.loadedName !== id ||
-        font.missingFile !== false ||
-        !(font.data instanceof Uint8Array) ||
-        !font.data.length ||
-        (bytes += font.data.length) > 32 * 1024 * 1024
+        !Array.isArray(a) ||
+        !Array.isArray(b) ||
+        a.length !== b.length ||
+        a.some((id) => typeof id !== 'string') ||
+        b.some((id) => typeof id !== 'string')
       )
         return
-      fonts.push({
-        id,
-        program: await digest(font.data),
-        properties: fontProperties.map((key): unknown => [key, normalized(font[key])])
-      })
+      const next = b.slice()
+      for (let slot = 0; slot < b.length; slot++) {
+        if (reverse.has(b[slot])) {
+          if (reverse.get(b[slot]) !== a[slot]) return
+          next[slot] = a[slot]
+        } else if (forward.has(a[slot])) return
+        aDependencies.add(a[slot])
+        bDependencies.add(b[slot])
+      }
+      argsArray[index] = next
+    } else if (op === OPS.paintImageXObject) {
+      if (!aDependencies.has(a[0]) || !bDependencies.has(b[0])) return
+      argsArray[index] = [reverse.get(b[0]), ...b.slice(1)]
     }
-    return {
-      operators: operatorSnapshot,
-      content: contentSnapshot,
-      viewport: viewportSnapshot,
-      key: JSON.stringify({
-        content: contentKey,
-        operators: operatorKey,
-        viewport: view,
-        fonts,
-        page: normalized({
-          ref: page.ref,
-          view: page.view,
-          rotate: page.rotate,
-          userUnit: page.userUnit
-        })
-      })
-    }
-  } catch {
-    return
   }
+  return { ...auxiliary, argsArray }
 }
 
 async function sameNativePage(
   primary: Request,
   page: PDFPageProxy,
-  content: Content
+  content: Content,
+  hardFormBBox = false
 ): Promise<Awaited<ReturnType<PDFPageProxy['getOperatorList']>>> {
   requireEvidence(primary.content.items.length === content.items.length)
   const forward = new Map<string, string>(),
@@ -240,7 +170,12 @@ async function sameNativePage(
   const aOperators = structuredClone(aOriginal),
     bOperators = structuredClone(bOriginal)
   if (primary.operatorSnapshot) requireEvidence(same(aOperators, primary.operatorSnapshot))
-  requireEvidence(aOperators.fnArray.length <= 100000 && same(aOperators, bOperators, reverse))
+  requireEvidence(aOperators.fnArray.length <= 100000)
+  const imageComparison =
+    hardFormBBox && !same(aOperators, bOperators, reverse)
+      ? await hardFormImageComparison(aOperators, bOperators, reverse)
+      : undefined
+  requireEvidence(same(aOperators, imageComparison ?? bOperators, reverse))
   requireEvidence(same(viewportKey(primary.viewport), viewportKey(page.getViewport({ scale: 1 }))))
   requireEvidence(
     same(
@@ -309,16 +244,161 @@ export function createAuxiliaryNativeDisplayInkReader(options: Options): Auxilia
   return createNativeInkReader(options, nativeTextFreeClipInkRegions)
 }
 
-function createNativeInkReader(
-  { document: primary, nativeDocumentFactory, sourceIdentity, signal }: Options,
-  readInk: typeof nativeTextFreeClipInkRegions
+/** Terminal float Forms use a separate, complete exterior-caption proof. */
+export function createAuxiliaryNativeTerminalCaptionInkReader(
+  options: Options
 ): AuxiliaryNativeInkReader {
+  return createNativeInkReader(options, nativeTerminalPlotCaptionInk, carryNativeTerminalPlotScope)
+}
+
+/** Caption isolation has its own full native program proof and keeps this lifecycle unchanged. */
+export function createAuxiliaryNativeCaptionInkReader(options: Options): AuxiliaryNativeInkReader {
+  return createNativeInkReader(options, nativeIsolatedPlotCaptionInk)
+}
+
+export function createNativeInkReader(
+  options: Options,
+  readInk: typeof nativeTextFreeClipInkRegions,
+  carryInk?: (from: Ink, to: Ink) => void
+): AuxiliaryNativeInkReader {
+  return createNativeEvidenceReader(options, readInk, carryInk, false)
+}
+
+/** Selected native observations for exclusion or whole-page fallback only.
+ * Deliberately incompatible with the complete-page positive ink reader. */
+export function createAuxiliaryNativeNegativeReader(
+  options: Options,
+  readSelected: typeof nativeTextFreeClipInkRegions,
+  carrySelected?: (from: Ink, to: Ink) => void
+): Readonly<{
+  readNegativeSelection: (input: Request) => Promise<
+    | Readonly<{
+        negativeOnly: true
+        items: ReadonlyMap<
+          number,
+          { page: number; x: number; y: number; width: number; height: number }
+        >
+      }>
+    | undefined
+  >
+  dispose: () => Promise<void>
+}> {
+  const reader = createNativeEvidenceReader(options, readSelected, carrySelected, true)
+  return {
+    async readNegativeSelection(input) {
+      const items = await reader.read(input)
+      return items && Object.freeze({ negativeOnly: true as const, items })
+    },
+    dispose: reader.dispose
+  }
+}
+
+type NativeExclusion = Readonly<{ indexes: ReadonlySet<number>; current: () => boolean }>
+type Observation<T> = Readonly<{
+  read: (
+    page: PDFPageProxy,
+    content: Content,
+    viewport: Viewport,
+    pageNumber: number,
+    selected: ReadonlySet<number>,
+    operators?: Awaited<ReturnType<PDFPageProxy['getOperatorList']>>
+  ) => Promise<T | undefined>
+  valid: (value: T, input: Request) => boolean
+  copy: (value: T, current: () => boolean) => T
+  bindPrimary?: boolean
+  hardFormBBox?: boolean
+}>
+
+/** Exclusions are never ink or permission to move or translate an item. */
+export function createAuxiliaryNativeExclusionReader(
+  options: Options,
+  readExcluded: (
+    page: PDFPageProxy,
+    content: Content,
+    viewport: Viewport
+  ) => Promise<NativeExclusion | undefined>
+): Readonly<{
+  readNegativeExclusions: (
+    input: Request
+  ) => Promise<(NativeExclusion & { negativeOnly: true }) | undefined>
+  dispose: () => Promise<void>
+}> {
+  const hardFormBBox = readExcluded === readNativeFormClippedText
+  const reader = createNativeObservationReader<NativeExclusion>(options, {
+    read: hardFormBBox
+      ? async (page, content, viewport) => {
+          const proof = await readExcluded(page, content, viewport)
+          return isNativeFormBBoxExclusion(proof, { page, content, viewport }) ? proof : undefined
+        }
+      : readExcluded,
+    valid: (proof, input) =>
+      (!hardFormBBox || isNativeFormBBoxExclusion(proof)) &&
+      proof.current() &&
+      proof.indexes.size > 0 &&
+      [...proof.indexes].every((index) => input.selected.has(index)),
+    copy: (proof, current) => {
+      const indexes = new Set(proof.indexes),
+        expected = [...indexes]
+      return Object.freeze({
+        indexes,
+        current: () =>
+          proof.current() &&
+          current() &&
+          indexes.size === expected.length &&
+          proof.indexes.size === expected.length &&
+          expected.every((index) => indexes.has(index) && proof.indexes.has(index))
+      })
+    },
+    bindPrimary: true,
+    hardFormBBox
+  })
+  return {
+    async readNegativeExclusions(input) {
+      const proof = await reader.read(input)
+      return proof && Object.freeze({ ...proof, negativeOnly: true as const })
+    },
+    dispose: reader.dispose
+  }
+}
+
+function createNativeEvidenceReader(
+  options: Options,
+  readInk: typeof nativeTextFreeClipInkRegions,
+  carryInk: ((from: Ink, to: Ink) => void) | undefined,
+  negativeSelected: boolean
+): AuxiliaryNativeInkReader {
+  return createNativeObservationReader(options, {
+    read: readInk,
+    valid: (ink, input) => {
+      const expected = negativeSelected
+        ? [...input.selected]
+        : input.content.items.flatMap((item, index): number[] =>
+            'str' in item && item.str.trim() ? [index] : []
+          )
+      return ink.size === expected.length && expected.every((index) => ink.has(index))
+    },
+    copy: (ink) => {
+      const next = new Map(
+        [...ink].map(([index, rect]): [number, typeof rect] => [index, Object.freeze({ ...rect })])
+      )
+      carryInk?.(ink, next)
+      return next
+    }
+  })
+}
+
+function createNativeObservationReader<T>(
+  { document: primary, nativeDocumentFactory, sourceIdentity, signal }: Options,
+  observation: Observation<T>
+): Readonly<{ read: (input: Request) => Promise<T | undefined>; dispose: () => Promise<void> }> {
   let task: ReturnType<typeof getDocument> | undefined,
     pending: Promise<PDFDocumentProxy> | undefined,
     render: ReturnType<PDFPageProxy['render']> | undefined,
     disposed = false,
     closing: ReturnType<typeof getDocument> | undefined,
-    cleanup: Promise<void> | undefined
+    cleanup: Promise<void> | undefined,
+    cleanupCheckSource: Promise<void> | undefined,
+    checkedCleanup: Promise<void> | undefined
   const records = new Map<
     number,
     {
@@ -327,9 +407,10 @@ function createNativeInkReader(
       viewport: unknown
       selected: Set<number>
       operatorSnapshot: string | undefined
-      result: Promise<Ink | undefined>
+      result: Promise<T | undefined>
     }
   >()
+  const proofChecks: NonNullable<ReturnType<typeof nativeInkPageWitness>>[] = []
   const live = (): void => {
     signal?.throwIfAborted()
     requireEvidence(!disposed)
@@ -359,10 +440,19 @@ function createNativeInkReader(
       render?.cancel()
       records.clear()
     }
-    return closeOwnedTask()
+    const closing = closeOwnedTask()
+    if (closing !== cleanupCheckSource) {
+      cleanupCheckSource = closing
+      checkedCleanup = closing.then(() => {
+        // Destroy may release the object registry, but the exact font bytes,
+        // glyph outline owners and their slots used by a published proof stay bound.
+        requireEvidence(proofChecks.every((proof) => proof.released()))
+      })
+    }
+    return checkedCleanup!
   }
   const onAbort = (): void => {
-    void dispose()
+    void dispose().catch(() => undefined)
   }
   signal?.addEventListener('abort', onAbort, { once: true })
   const initialize = async (): Promise<PDFDocumentProxy> => {
@@ -401,7 +491,7 @@ function createNativeInkReader(
     requireEvidence(same(a.info, b.info) && a.metadata?.getRaw() === b.metadata?.getRaw())
     return auxiliary
   }
-  const prove = async (input: Request): Promise<Ink> => {
+  const prove = async (input: Request): Promise<T> => {
     live()
     requireEvidence(input.page === (await primary.getPage(input.pageNumber)))
     requireEvidence(same(input.content, await getPdfTranslationTextContent(input.page)))
@@ -409,7 +499,7 @@ function createNativeInkReader(
       same(viewportKey(input.viewport), viewportKey(input.page.getViewport({ scale: 1 })))
     )
     requireEvidence(
-      !(await readInk(
+      !(await observation.read(
         input.page,
         input.content,
         input.viewport,
@@ -418,15 +508,53 @@ function createNativeInkReader(
         input.operatorSnapshot
       ))
     )
+    if (observation.bindPrimary) {
+      const operators = await input.page.getOperatorList()
+      const primaryProof = nativeInkPageWitness(
+        input.page,
+        input.content,
+        input.viewport,
+        operators,
+        []
+      )
+      requireEvidence(primaryProof && primaryProof.current())
+      proofChecks.push(primaryProof)
+    }
     requireEvidence(await missingNativeOutline(input.page))
     const auxiliary = await (pending ??= initialize()),
       page = await auxiliary.getPage(input.pageNumber),
       content = await getPdfTranslationTextContent(page)
     live()
-    const operatorSnapshot = await sameNativePage(input, page, content)
     const viewport = page.getViewport({ scale: 1 }),
       width = Math.ceil(viewport.width),
       height = Math.ceil(viewport.height)
+    const { OPS } = await import('pdfjs-dist/legacy/build/pdf.mjs'),
+      operators = await page.getOperatorList(),
+      outlineKeys = new Set<string>(),
+      stack: string[] = []
+    let font = ''
+    for (const [index, op] of operators.fnArray.entries()) {
+      const args = operators.argsArray[index]
+      if (op === OPS.setFont) font = args[0]
+      else if ([OPS.save, OPS.paintFormXObjectBegin, OPS.beginGroup].includes(op)) stack.push(font)
+      else if ([OPS.restore, OPS.paintFormXObjectEnd, OPS.endGroup].includes(op))
+        font = stack.pop() ?? ''
+      else if (op === OPS.showText)
+        for (const glyph of args[0])
+          if (typeof glyph?.fontChar === 'string') outlineKeys.add(font + '_path_' + glyph.fontChar)
+    }
+    // disableFontFace materializes these paths with the operator list. Do not
+    // certify outlines first observed after an unbound asynchronous render.
+    requireEvidence([...outlineKeys].every((key) => page.commonObjs.has(key)))
+    const proof = nativeInkPageWitness(page, content, viewport, operators, [...outlineKeys])
+    requireEvidence(proof)
+    const operatorSnapshot = await sameNativePage(
+      input,
+      page,
+      content,
+      observation.hardFormBBox === true
+    )
+    requireEvidence(proof.current())
     requireEvidence(
       Number.isSafeInteger(width) &&
         Number.isSafeInteger(height) &&
@@ -445,33 +573,57 @@ function createNativeInkReader(
       await render.promise
       render = undefined
       live()
+      requireEvidence(proof.current())
     } finally {
       canvas.width = canvas.height = 0
     }
-    const ink = await readInk(
-        page,
-        content,
-        viewport,
-        input.pageNumber,
-        input.selected,
-        operatorSnapshot
-      ),
-      nonempty = input.content.items.flatMap((item, index): number[] =>
-        'str' in item && item.str.trim() ? [index] : []
-      )
-    requireEvidence(
-      ink && ink.size === nonempty.length && nonempty.every((index): boolean => ink.has(index))
+    const ink = await observation.read(
+      page,
+      content,
+      viewport,
+      input.pageNumber,
+      input.selected,
+      operatorSnapshot
     )
+    requireEvidence(ink && observation.valid(ink, input))
     live()
+    requireEvidence(proof.current())
+    proofChecks.push(proof)
     return ink
   }
-  const copy = (ink: Ink | undefined): Ink | undefined =>
-    ink &&
-    new Map(
-      [...ink].map(([index, rect]): [number, typeof rect] => [index, Object.freeze({ ...rect })])
-    )
+  const sourceBinding = JSON.stringify([primary.fingerprints, primary.numPages, sourceIdentity])
+  const documentApis = [primary.getPage, primary.getData, primary.getMetadata]
+  const current = (): boolean => {
+    try {
+      live()
+      requireEvidence(proofChecks.every((proof) => proof.current()))
+      requireEvidence(
+        JSON.stringify([primary.fingerprints, primary.numPages, sourceIdentity]) === sourceBinding
+      )
+      requireEvidence(
+        [primary.getPage, primary.getData, primary.getMetadata].every(
+          (api, index) => api === documentApis[index]
+        )
+      )
+      for (const record of records.values()) {
+        const input = record.request
+        requireEvidence(
+          record.content === JSON.stringify(normalized(input.content)) &&
+            same(record.viewport, viewportKey(input.viewport)) &&
+            record.operatorSnapshot ===
+              (input.operatorSnapshot && JSON.stringify(normalized(input.operatorSnapshot))) &&
+            record.selected.size === input.selected.size &&
+            [...input.selected].every((index) => record.selected.has(index))
+        )
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+  const copy = (value: T | undefined): T | undefined => value && observation.copy(value, current)
   return {
-    async read(input): Promise<Ink | undefined> {
+    async read(input): Promise<T | undefined> {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         live()
@@ -516,6 +668,7 @@ function createNativeInkReader(
           )
           const ink = await previous.result
           live()
+          requireEvidence(proofChecks.every((proof) => proof.current()))
           requireEvidence(
             previous.content === JSON.stringify(normalized(input.content)) &&
               same(previous.viewport, viewportKey(input.viewport)) &&
@@ -524,6 +677,7 @@ function createNativeInkReader(
               previous.selected.size === input.selected.size &&
               [...input.selected].every((index): boolean => previous.selected.has(index))
           )
+          if (observation.bindPrimary) requireEvidence(current())
           return copy(ink)
         }
         requireEvidence(records.size < 16)
@@ -531,7 +685,7 @@ function createNativeInkReader(
           prove(input),
           new Promise<never>((_, reject): void => {
             timer = setTimeout((): void => {
-              void dispose()
+              void dispose().catch(() => undefined)
               reject(new Error('Auxiliary evidence timed out.'))
             }, 20000)
           })
@@ -551,6 +705,7 @@ function createNativeInkReader(
         })
         const ink = await result
         live()
+        requireEvidence(proofChecks.every((proof) => proof.current()))
         requireEvidence(
           content === JSON.stringify(normalized(input.content)) &&
             same(viewport, viewportKey(input.viewport)) &&
@@ -559,6 +714,7 @@ function createNativeInkReader(
             selected.size === input.selected.size &&
             [...input.selected].every((index): boolean => selected.has(index))
         )
+        if (observation.bindPrimary) requireEvidence(current())
         return copy(ink)
       } catch {
         return undefined
@@ -568,4 +724,11 @@ function createNativeInkReader(
     },
     dispose
   }
+}
+
+/** The same bounded identity lifecycle for a complete ruled algorithm caption. */
+export function createAuxiliaryNativeAlgorithmCaptionInkReader(
+  options: Options
+): AuxiliaryNativeInkReader {
+  return createNativeInkReader(options, nativeAlgorithmCaptionInk)
 }

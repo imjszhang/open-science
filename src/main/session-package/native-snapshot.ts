@@ -1,4 +1,23 @@
+import { PENDING_RUN_DIRECTORY } from '../notebook/pending-run-files'
+import {
+  packageResearchFilmsSchema,
+  researchFilmStorageKeys,
+  packageOperationReplayFilmsSchema,
+  packageFilms
+} from './research-films-contract'
+import { imageTaskSchema } from '../../shared/image-task'
+import { writeStoredImageTask } from '../image-model/stored-tasks'
 import { Prisma, type PrismaClient } from '@prisma/client'
+import {
+  indexPortableEvidence,
+  installLaneLogs,
+  portableEvidenceSchema,
+  remapLogEvidence
+} from '../artifacts/execution-evidence-log'
+import { writeDurableJsonFile } from '@aipoch/durable-files'
+import { sessionPackageReceiptSchema } from '../../shared/session-package'
+import { allocateWebEvidenceIdentities, parsePackageWebEvidence } from './web-evidence'
+import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -31,7 +50,7 @@ import { resolveStorageKey } from '../artifacts/provenance-storage'
 import { createPackageMaterializer } from './materialize'
 import { createFrameNotebookLane } from '../notebook/lane-identity'
 import { NotebookRunRepository } from '../notebook/repository'
-import { assertPackageSourcePath, readPackageJson } from './archive'
+import { assertPackageSourcePath, readPackageJson, fileChecksum } from './archive'
 import { readExecutionEvidence } from './execution-evidence'
 import { packageHistorySchema } from './history-schema'
 const tableNames = Object.keys(COLUMNS) as NativeTable[]
@@ -282,12 +301,23 @@ export const parseNativeRecords = (value: unknown): PackageRecords => {
     typeof value.tables !== 'object'
   )
     throw new Error('Unsupported package records.')
+  if ('imageTasks' in value && value.imageTasks !== undefined)
+    z.array(imageTaskSchema).parse(value.imageTasks)
+  if ('logEvidence' in value) portableEvidenceSchema.parse(value.logEvidence)
+  if ('researchFilms' in value && value.researchFilms !== undefined)
+    packageResearchFilmsSchema.parse(value.researchFilms)
+  if ('operationReplayFilms' in value && value.operationReplayFilms !== undefined)
+    packageOperationReplayFilmsSchema.parse(value.operationReplayFilms)
   if ('literature' in value && value.literature !== undefined)
     packageLiteratureSchema.parse(value.literature)
   const tables = value.tables as Record<string, unknown>
   if ('reproducibility' in value && value.reproducibility !== undefined)
     packageReproducibilitySchema.parse(value.reproducibility)
   if ('history' in value && value.history !== undefined) packageHistorySchema.parse(value.history)
+  const webEvidence =
+    'webEvidence' in value && value.webEvidence !== undefined
+      ? parsePackageWebEvidence(value.webEvidence)
+      : undefined
   if (Object.keys(tables).length !== tableNames.length)
     throw new Error('Unsupported package record tables.')
   let count = 0
@@ -315,10 +345,11 @@ export const parseNativeRecords = (value: unknown): PackageRecords => {
   }
   validatePackageLiterature(value as PackageRecords)
   validatePackagePdfNotes(value as PackageRecords)
-  return value as PackageRecords
+  return { ...value, webEvidence } as PackageRecords
 }
 
 export const nativeStorageKeys = (records: PackageRecords): string[] => [
+  ...researchFilmStorageKeys(packageFilms(records)),
   ...new Set(
     Object.values(records.tables).flatMap((rows) =>
       rows.flatMap((row) =>
@@ -350,6 +381,12 @@ export const notebookStorageKeys = async (
         throw error
       })
     for (const entry of entries) {
+      // The package carries hydrated v1 documents, not local immutable record storage.
+      if (
+        (entry.name === '.run-records' || entry.name === PENDING_RUN_DIRECTORY) &&
+        notebookDocumentIdentity(`${key}/run.json`)
+      )
+        continue
       const child = `${key}/${entry.name}`
       if (entry.isDirectory()) await visit(child, depth + 1)
       else if (entry.isFile()) keys.push(child)
@@ -405,7 +442,11 @@ export const sessionFileVersionIds = (session: PersistedChatSession): string[] =
   for (const message of session.conversationGraph?.messages ?? session.messages) {
     for (const binding of message.pdfContext?.bindings ?? []) ids.add(binding.sourceVersionId)
     for (const annotation of message.annotations ?? []) {
-      if (annotation.kind === 'pdf' || annotation.kind === 'image-point')
+      if (
+        annotation.kind === 'pdf' ||
+        annotation.kind === 'image-point' ||
+        annotation.kind === 'pptx-slide'
+      )
         ids.add(annotation.source.versionId)
       else if (annotation.source.kind === 'project-file') {
         const identity = resolveManagedProjectFileAnnotationIdentity(annotation.source)
@@ -502,9 +543,28 @@ export const mapPackageReferences = (
   value: unknown,
   identities: Record<string, string>,
   key = '',
-  checksums: Record<string, string> = {}
+  checksums: Record<string, string> = {},
+  pooledKeys?: ReadonlySet<string>
 ): unknown => {
-  if (key === 'sourceScope' || key === 'sourceSessionCheck') return value
+  if (key === 'imageTasks' && Array.isArray(value))
+    return value.map((task) => {
+      const { edit, error, ...rest } = task
+      return {
+        ...(mapPackageReferences(rest, identities, '', checksums, pooledKeys) as object),
+        ...(error ? { error } : {}),
+        edit: mapPackageReferences(edit, identities, 'imageTaskEdit', checksums, pooledKeys)
+      }
+    })
+  if (key === 'imageTaskEdit' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const edit = value as Record<string, unknown>
+    // Model IDs, options and instructions are not package identities, even on exact collisions.
+    return {
+      ...edit,
+      source: mapPackageReferences(edit.source, identities, '', checksums, pooledKeys)
+    }
+  }
+  if (key === 'sourceScope' || key === 'sourceSessionCheck' || key === 'normalized_arguments')
+    return value
   if (['content', 'text', 'script', 'code', 'outputs', 'structuredOutputEvidence'].includes(key))
     return value
   if (typeof value === 'string') {
@@ -537,8 +597,12 @@ export const mapPackageReferences = (
         )
       return tagged && identities[tagged[2]] ? `${tagged[1]}${identities[tagged[2]]}` : value
     }
-    if (/(?:StorageKey|storageKey|storage_key)$/.test(key))
-      return remapStorageKey(value, identities)
+    if (/(?:StorageKey|storageKey|storage_key)$/.test(key)) {
+      const mapped = remapStorageKey(value, identities)
+      if (pooledKeys?.has(value))
+        return mapped.split('/').slice(0, 2).join('/') + '/blobs/' + mapped.split('/').at(-1)
+      return mapped
+    }
     if (
       [
         'path',
@@ -555,18 +619,27 @@ export const mapPackageReferences = (
     return value
   }
   if (Array.isArray(value))
-    return value.map((item) => mapPackageReferences(item, identities, key, checksums))
+    return value.map((item) => mapPackageReferences(item, identities, key, checksums, pooledKeys))
   if (value && typeof value === 'object')
     return Object.fromEntries(
       Object.entries(value).map(([name, item]) => [
-        // This message-local policy is keyed by PDF binding identity, not source prose.
-        key === 'proseRegionsByBindingId' ? (identities[name] ?? name) : name,
-        mapPackageReferences(item, identities, name, checksums)
+        name,
+        mapPackageReferences(item, identities, name, checksums, pooledKeys)
       ])
     )
   return value
 }
 
+export const logIdentityPlanSchema = z
+  .object({
+    operationId: z.uuid(),
+    manifestChecksum: z.string().regex(/^[a-f0-9]{64}$/u),
+    projectId: sessionPackageReceiptSchema.shape.projectId,
+    sessionId: sessionPackageReceiptSchema.shape.sessionId,
+    identities: sessionPackageReceiptSchema.shape.identities
+  })
+  .strict()
+export type LogIdentityPlan = z.infer<typeof logIdentityPlanSchema>
 export const prepareNativeImport = async (
   sourceDirectory: string,
   destinationRoot: string,
@@ -576,7 +649,8 @@ export const prepareNativeImport = async (
   sessionId: string,
   session?: PersistedChatSession,
   signal?: AbortSignal,
-  onProgress?: (progress: import('../../shared/session-package').PackageProgress) => void
+  onProgress?: (progress: import('../../shared/session-package').PackageProgress) => void,
+  retryPlan?: { path: string; operationId: string; previous?: LogIdentityPlan }
 ): Promise<{
   records: PackageRecords
   identities: Record<string, string>
@@ -584,13 +658,16 @@ export const prepareNativeImport = async (
 }> => {
   const identities: Record<string, string> = Object.create(null)
   const checksums: Record<string, string> = Object.create(null)
+  const pooledKeys = new Set<string>()
   const mapReferences = (value: unknown, ids = identities): unknown =>
-    mapPackageReferences(value, ids, '', checksums)
+    mapPackageReferences(value, ids, '', checksums, pooledKeys)
   identities[manifest.source.projectId] = projectId
   identities[manifest.source.sessionId] = sessionId
+  allocateWebEvidenceIdentities(records.webEvidence, identities)
   for (const item of records.literature?.items ?? []) identities[item.itemId] ??= randomUUID()
   const context = session?.runtimeContext
   const contextIds = [
+    ...(records.imageTasks?.map((task) => task.id) ?? []),
     context?.sideChat?.id,
     ...(context?.sideChat?.entries.map((entry) => entry.id) ?? []),
     ...(context?.pdfContext?.bindings.map((binding) => binding.bindingId) ?? []),
@@ -657,6 +734,63 @@ export const prepareNativeImport = async (
       identities[id] ??= randomUUID()
     sidecars.set(entry.storageKey, value)
   }
+  const projected = indexPortableEvidence(records.logEvidence ?? [])
+  for (const { bytes } of projected.values()) {
+    const sidecar = readExecutionEvidence(JSON.parse(bytes.toString()))
+    for (const g of [
+      ...sidecar.relations.flatMap((r) => (r.generation ? [r.generation] : [])),
+      ...(sidecar.predecessorGenerations ?? [])
+    ])
+      pooledKeys.add(g.contentStorageKey)
+    for (const id of [
+      sidecar.activityId,
+      sidecar.evidenceId,
+      ...sidecar.relations.flatMap((r) => (r.generation ? [r.generation.generationId] : [])),
+      ...(sidecar.predecessorGenerations ?? []).map((g) => g.generationId)
+    ])
+      identities[id] ??= randomUUID()
+  }
+  let targetLogs: PackageRecords['logEvidence']
+  if (records.logEvidence) {
+    const manifestChecksum = await fileChecksum(join(sourceDirectory, 'manifest.json'))
+    if (!retryPlan) throw new Error('Missing durable identity allocation for log import.')
+    const allocated = retryPlan.previous
+    if (allocated) {
+      if (
+        allocated.manifestChecksum !== manifestChecksum ||
+        allocated.projectId !== projectId ||
+        allocated.sessionId !== sessionId ||
+        Object.keys(allocated.identities).length !== Object.keys(identities).length ||
+        Object.keys(identities).some((k) => !Object.hasOwn(allocated.identities, k)) ||
+        allocated.identities[manifest.source.projectId] !== projectId ||
+        allocated.identities[manifest.source.sessionId] !== sessionId
+      )
+        throw new Error('Invalid persisted import identity allocation.')
+      Object.assign(identities, allocated.identities)
+    } else
+      await writeDurableJsonFile(
+        retryPlan.path,
+        JSON.stringify(
+          logIdentityPlanSchema.parse({
+            operationId: retryPlan.operationId,
+            manifestChecksum,
+            projectId,
+            sessionId,
+            identities
+          })
+        )
+      )
+    const remapped = remapLogEvidence(
+      records.logEvidence,
+      identities,
+      manifestChecksum,
+      (value) => mapPackageReferences(value, identities),
+      (key) => remapStorageKey(key, identities)
+    )
+    Object.assign(checksums, remapped.checksums)
+    targetLogs = remapped.lanes
+    await installLaneLogs(destinationRoot, targetLogs)
+  }
   const transformedSidecars = new Map<string, string>()
   for (const entry of manifest.inventory) {
     const value = entry.storageKey ? sidecars.get(entry.storageKey) : undefined
@@ -714,6 +848,8 @@ export const prepareNativeImport = async (
       document.workspaceCwd = `$DATA/${rootKey}`
       document.dataRoot = `$DATA/${rootKey}/data`
       document.kernel = { runtimeRoot: '$DATA/runtime' }
+      // Explicit interpreter selections belong to the source installation, not portable history.
+      delete document.runtimeBindings
       if (!Array.isArray(document.runs)) throw new Error('Invalid Notebook run history.')
       for (const run of document.runs) {
         if (run.status === 'running' || run.status === 'queued')
@@ -732,7 +868,10 @@ export const prepareNativeImport = async (
   // Byte totals describe copying only. Derived evidence still needs validation after the last
   // file, so discard counters before the unmeasurable work rather than leaving the UI at 100%.
   onProgress?.({ phase: 'validating', importStage: 'import-files', stageProgress: 1 })
-  const mapped = projectIncludedHeads(mapReferences(records, identities) as PackageRecords)
+  const mapped = projectIncludedHeads(
+    mapReferences({ ...records, logEvidence: undefined }, identities) as PackageRecords
+  )
+  if (targetLogs) mapped.logEvidence = targetLogs
   for (const row of mapped.tables.ArtifactMessageSnapshot) {
     if (typeof row.storageKey !== 'string') throw new Error('Invalid Message snapshot storage key.')
     const file = resolveStorageKey(destinationRoot, row.storageKey)
@@ -775,6 +914,25 @@ export const prepareNativeImport = async (
         string,
         CanonicalJson
       >
+      if (jsonKey === 'evidenceJson') {
+        const evidence =
+          value as unknown as import('../../shared/artifact-provenance').ArtifactVersionEvidence
+        if (
+          'kind' in evidence.producer &&
+          evidence.producer.kind === 'connector' &&
+          evidence.producer.connector_id === 'image-model' &&
+          evidence.connector_execution
+        ) {
+          // Image request references relocate; model IDs, parameters and arbitrary provider data do not.
+          const args = evidence.connector_execution.normalized_arguments
+          for (const key of ['imageTaskId', 'sourceVersionId']) {
+            if (typeof args[key] === 'string') args[key] = identities[args[key]] ?? args[key]
+          }
+          const checksum = sha256(canonicalJson(args as CanonicalJson))
+          evidence.connector_execution.arguments_checksum = checksum
+          evidence.producer.arguments_checksum = checksum
+        }
+      }
       if (jsonKey === 'executionSnapshotJson') {
         // The source snapshot was validated before remapping. Its derived local graph now has
         // different identities, so seal the recipe again before computing the outer checksum.
@@ -821,6 +979,7 @@ export const prepareNativeImport = async (
     for (const output of version.outputs)
       output.storageKey = remapStorageKey(output.storageKey, identities)
   }
+  for (const task of mapped.imageTasks ?? []) await writeStoredImageTask(destinationRoot, task)
   return { records: mapped, identities, checksums }
 }
 

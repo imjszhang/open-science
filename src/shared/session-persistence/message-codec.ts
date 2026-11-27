@@ -31,6 +31,7 @@ import {
   isRecord
 } from './primitives'
 import { sanitizeTurnOutcome } from './turn-outcome'
+import { harnessTurnJournalSchema } from '../harness-turn-contract'
 
 const MESSAGE_ROLES = new Set<PersistedMessageRole>(['user', 'agent'])
 
@@ -104,7 +105,30 @@ export const isAgentResultDeliveryAttribution = (
   )
 }
 
+export const isScheduledWakeAttribution = (
+  value: unknown
+): value is Extract<MessageAttribution, { feature: 'schedule' }> =>
+  isRecord(value) &&
+  hasOnlyFields(value, [
+    'kind',
+    'feature',
+    'purpose',
+    'scheduleId',
+    'occurrenceId',
+    'scheduledAt'
+  ]) &&
+  value.kind === 'application' &&
+  value.feature === 'schedule' &&
+  value.purpose === 'scheduled-wake' &&
+  typeof value.scheduleId === 'string' &&
+  !!value.scheduleId &&
+  typeof value.occurrenceId === 'string' &&
+  !!value.occurrenceId &&
+  typeof value.scheduledAt === 'number' &&
+  Number.isSafeInteger(value.scheduledAt)
+
 export const sanitizeMessageAttribution = (value: unknown): MessageAttribution | undefined => {
+  if (isScheduledWakeAttribution(value)) return { ...value }
   if (isReviewerCorrectionAttribution(value)) {
     return {
       kind: value.kind,
@@ -431,6 +455,15 @@ export const sanitizeMessage = (
   if (hasMatchingModelCallTotals) sanitized.modelCallUsage = modelCallUsage
   if (contextWindowSamples.length > 0) sanitized.contextWindowSamples = contextWindowSamples
   if (turnUsageUnavailable) sanitized.turnUsageUnavailable = true
+  if (role === 'agent') {
+    const journal = harnessTurnJournalSchema.safeParse(message.harnessTurn)
+    if (journal.success) sanitized.harnessTurn = journal.data
+    if (
+      message.harnessTurnInvalid === true ||
+      (message.harnessTurn !== undefined && !journal.success)
+    )
+      sanitized.harnessTurnInvalid = true
+  }
   if (structuredOutputEvidence) sanitized.structuredOutputEvidence = structuredOutputEvidence
   if (
     message.structuredOutputEvidenceInvalid === true ||

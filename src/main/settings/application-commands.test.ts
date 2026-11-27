@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { parseSettingsSnapshot } from '../../shared/settings'
+import { parseSettingsSnapshot } from '../../shared/settings-runtime'
 import { RENDERER_CONTRACT_GROUPS } from '../../shared/renderer-contract-catalog'
 import {
   createApplicationCommandRouter,
@@ -51,9 +51,15 @@ const expectedChannels = [
   'settings:detect-opencode',
   'settings:get-connector-detail',
   'settings:get-classification',
+  'settings:test-image-model',
+  'settings:refresh-image-model-catalog',
+  'settings:get-image-models',
+  'settings:update-image-models',
   'settings:get-github-token-status',
   'settings:get-package-mirror',
   'settings:review-notebook-private-destination',
+  'settings:get-source-link-metadata',
+  'settings:get-source-link-image',
   'settings:get-notebook-network-status',
   'settings:get-local-shell-runtime-preference',
   'settings:get-wsl2-bash-preview-status',
@@ -66,6 +72,7 @@ const expectedChannels = [
   'settings:get-skill-detail',
   'settings:install-claude',
   'settings:install-codebuddy',
+  'settings:install-pi',
   'settings:install-codex',
   'settings:install-opencode',
   'settings:install-notebook-network',
@@ -81,6 +88,7 @@ const expectedChannels = [
   'settings:stop-skill-marketplace-batch',
   'settings:get-skill-marketplace-detail',
   'settings:mark-onboarding-complete',
+  'settings:add-onboarding-kilo-provider',
   'settings:preview-agent-home-skill',
   'settings:preview-github-skill',
   'settings:preview-skill-zip',
@@ -108,6 +116,7 @@ const expectedChannels = [
   'settings:set-notebook-network',
   'settings:set-project-files-filter',
   'settings:set-reviewer-model',
+  'settings:set-prompt-optimization-model',
   'settings:select-wsl-profile',
   'settings:switch-local-shell-to-powershell',
   'settings:use-wsl2-bash',
@@ -226,7 +235,7 @@ describe('Settings core application commands', () => {
   })
 
   it('returns validated-save outcomes intact through local and remote command serialization', async () => {
-    const { dependencies } = createDependencies()
+    const { dependencies, serviceMethod } = createDependencies()
     const result = {
       validation: { ok: true, category: 'ok' as const },
       providerId: 'committed',
@@ -235,11 +244,32 @@ describe('Settings core application commands', () => {
     vi.mocked(dependencies.runtime.saveValidatedProvider).mockResolvedValue(result)
     const router = createApplicationCommandRouter()
     registerCoreSettingsApplicationCommands(router.registrar, dependencies)
+    serviceMethod('validateProvider').mockResolvedValue(result.validation)
     for (const location of ['local', 'remote'] as const) {
+      const edit = {
+        id: 'committed',
+        type: 'custom' as const,
+        allowInsecureHttp: location === 'remote'
+      }
+      const validate = { providerId: edit.id, allowInsecureHttp: edit.allowInsecureHttp }
       const returned = await router.dispatcher.invoke(
         settingsCoreApplicationCommands.saveValidatedProvider,
-        invocation([{ id: 'committed', type: 'custom' }] as const, location)
+        invocation([edit] as const, location)
       )
+      expect(dependencies.runtime.saveValidatedProvider).toHaveBeenLastCalledWith({
+        ...edit,
+        allowInsecureHttp: location === 'local'
+      })
+      await expect(
+        router.dispatcher.invoke(
+          settingsCoreApplicationCommands.validateProvider,
+          invocation([validate] as const, location)
+        )
+      ).resolves.toEqual(result.validation)
+      expect(serviceMethod('validateProvider')).toHaveBeenLastCalledWith({
+        ...validate,
+        allowInsecureHttp: location === 'local'
+      })
       expect(JSON.parse(JSON.stringify(returned))).toEqual(result)
     }
   })
@@ -551,7 +581,10 @@ describe('Settings core application commands', () => {
       reasoningEffort: 'low'
     })
     expect(serviceMethod('setSubagentModel')).toHaveBeenCalledWith({ mode: 'inherit' })
-    expect(serviceMethod('validateProvider')).toHaveBeenCalledWith({ providerId: 'provider-1' })
+    expect(serviceMethod('validateProvider')).toHaveBeenCalledWith({
+      providerId: 'provider-1',
+      allowInsecureHttp: false
+    })
   })
 
   it('rejects local-only commands before an owner can run', async () => {
@@ -567,6 +600,24 @@ describe('Settings core application commands', () => {
       [settingsCoreApplicationCommands.installClaude, [{ source: 'managed' }]],
       [settingsCoreApplicationCommands.installCodex, [{ source: 'managed' }]],
       [settingsCoreApplicationCommands.installOpencode, [{ source: 'managed' }]],
+      [
+        settingsCoreApplicationCommands.testImageModel,
+        [
+          {
+            kind: 'save',
+            id: '11111111-1111-4111-8111-111111111111',
+            name: 'Images',
+            adapter: 'openai-images',
+            models: []
+          } satisfies import('../../shared/image-model-settings').ImageModelTestRequest
+        ]
+      ],
+      [
+        settingsCoreApplicationCommands.refreshImageModelCatalog,
+        [{ id: '11111111-1111-4111-8111-111111111111', adapter: 'openai-images' }]
+      ],
+      [settingsCoreApplicationCommands.getImageModels, []],
+      [settingsCoreApplicationCommands.updateImageModels, [{ kind: 'bind' }]],
       [settingsCoreApplicationCommands.getGitHubTokenStatus, []],
       [settingsCoreApplicationCommands.saveGitHubToken, [{ token: 'github_pat_test' }]],
       [settingsCoreApplicationCommands.removeGitHubToken, []],

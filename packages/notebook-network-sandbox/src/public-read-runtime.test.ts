@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
 import type { CommandGatewayOptions } from '../runtime/src/gateway/command-gateway.js'
-import type { ExecutionConfinement } from '../runtime/src/gateway/execution-confinement.js'
 import type { NetworkRuntimeConfig } from '../runtime/src/notebook-runtime.js'
 
 // Exercise the real runtime/context lifecycle, DestinationPolicy and ViolationLog.
@@ -58,9 +57,8 @@ const commandId = 'public-read-command'
 const approval = vi.fn(async () => false)
 let gateway: CommandGatewayOptions
 
-const wrap = async (confinement?: ExecutionConfinement): Promise<void> => {
+const wrap = async (): Promise<void> => {
   await runtime.wrap({
-    confinement,
     commandId,
     command: 'fixture',
     cwd: process.cwd(),
@@ -236,7 +234,7 @@ describe('public-read runtime decision lifecycle', () => {
             complete = resolve
           })
       )
-      const decision = gateway.decide('unknown.example', 443, 'block')
+      const decision = gateway.decide('unknown.example', 443, 'block', undefined, 'http')
       expect(mocks.lookup).toHaveBeenCalledWith('unknown.example', { all: true, verbatim: true })
       if (transition === 'endExecution') runtime.setCommandExecutionActive(commandId, false)
       else if (transition === 'updateConfig') runtime.updateConfig(config)
@@ -261,7 +259,7 @@ describe('public-read runtime decision lifecycle', () => {
           complete = resolve
         })
     )
-    const old = gateway.decide('unknown.example', 443, 'block')
+    const old = gateway.decide('unknown.example', 443, 'block', undefined, 'http')
     runtime.setCommandExecutionActive(commandId, false)
     runtime.setCommandExecutionActive(commandId, true)
     complete([{ address: '8.8.8.8', family: 4 }])
@@ -276,25 +274,37 @@ describe('public-read runtime decision lifecycle', () => {
 
   it('queries unknown permission without recording a failed command until actually blocked', async () => {
     await wrap()
-    await expect(gateway.decide('unknown.example', 443, 'probe')).resolves.toEqual({
+    await expect(
+      gateway.decide('unknown.example', 443, 'probe', undefined, 'http')
+    ).resolves.toEqual({
       allowed: false,
-      source: 'unknown',
+      source: 'explicit',
       address: '8.8.8.8'
     })
     expect(approval).toHaveBeenLastCalledWith({
       host: 'unknown.example',
+      protocol: 'http',
+      addresses: ['8.8.8.8'],
+      policyAllowed: false,
+      reason: undefined,
       port: 443,
       commandId,
       canResume: expect.any(Function),
       purpose: 'probe'
     })
     expect(runtime.annotateStderr(commandId, '')).toBe('')
-    await expect(gateway.decide('unknown.example', 443, 'block')).resolves.toMatchObject({
+    await expect(
+      gateway.decide('unknown.example', 443, 'block', undefined, 'http')
+    ).resolves.toMatchObject({
       allowed: false,
       message: expect.stringContaining('OPEN_SCIENCE_NETWORK_DOMAIN_BLOCKED')
     })
     expect(approval).toHaveBeenLastCalledWith({
       host: 'unknown.example',
+      protocol: 'http',
+      addresses: ['8.8.8.8'],
+      policyAllowed: false,
+      reason: undefined,
       port: 443,
       commandId,
       canResume: expect.any(Function),
@@ -324,7 +334,7 @@ describe('public-read runtime decision lifecycle', () => {
           complete = resolve
         })
     )
-    const pending = gateway.decide('unknown.example', 443, 'block')
+    const pending = gateway.decide('unknown.example', 443, 'block', undefined, 'http')
     await vi.waitFor(() => expect(approval).toHaveBeenCalledTimes(1))
     runtime.setCommandExecutionActive(commandId, false)
     complete(true)
@@ -345,12 +355,18 @@ describe('public-read runtime decision lifecycle', () => {
       address: '8.8.8.8'
     })
     expect(approval).not.toHaveBeenCalled()
-    await expect(gateway.decide('unknown.example', 443, 'block')).resolves.toMatchObject({
+    await expect(
+      gateway.decide('unknown.example', 443, 'block', undefined, 'http')
+    ).resolves.toMatchObject({
       allowed: false,
       message: expect.stringContaining('OPEN_SCIENCE_NETWORK_DOMAIN_BLOCKED')
     })
     expect(approval).toHaveBeenCalledWith({
       host: 'unknown.example',
+      protocol: 'http',
+      addresses: ['8.8.8.8'],
+      policyAllowed: false,
+      reason: undefined,
       port: 443,
       commandId,
       canResume: expect.any(Function),
@@ -358,52 +374,46 @@ describe('public-read runtime decision lifecycle', () => {
     })
     expect(runtime.annotateStderr(commandId, '')).toContain('OPEN_SCIENCE_NETWORK_DOMAIN_BLOCKED')
     approval.mockResolvedValueOnce(true)
-    await expect(gateway.decide('unknown.example', 443, 'block')).resolves.toEqual({
+    await expect(
+      gateway.decide('unknown.example', 443, 'block', undefined, 'http')
+    ).resolves.toEqual({
       allowed: true,
       address: '8.8.8.8'
     })
   })
 })
 
-describe('per-command confinement ceiling', () => {
-  it('denies offline requests before DNS, approved policies or temporary approval', async () => {
-    approval.mockResolvedValue(true)
-    await wrap({ mode: 'offline-demo' })
-    for (const host of ['approved.example', 'unknown.example', 'explicit.example']) {
-      for (const purpose of ['probe', 'block'] as const) {
-        const result = await gateway.decide(host, 443, purpose)
-        expect(result).toMatchObject({
-          allowed: false,
-          message: expect.stringContaining('POLICY_BLOCKED')
-        })
-        expect(result).not.toHaveProperty('source')
-      }
-    }
-    expect(mocks.lookup).not.toHaveBeenCalled()
-    expect(approval).not.toHaveBeenCalled()
+it('enforces strict rules through the runtime without DNS policy checks or approval', async () => {
+  runtime.updateConfig({
+    ...config,
+    mode: 'strict',
+    strictWhitelist: [{ protocol: 'http', hostnamePattern: 'localhost', port: 8080 }]
   })
-
-  it('requires both exact host membership and normal policy authorization for research', async () => {
-    await wrap({ mode: 'research', allowedNetworkHosts: ['explicit.example', 'unknown.example'] })
-    expect(await gateway.decide('approved.example', 443, 'probe')).toMatchObject({ allowed: false })
-    expect(mocks.lookup).not.toHaveBeenCalled()
-    const publicRead = await gateway.decide('unknown.example', 443, 'probe')
-    expect(publicRead).toMatchObject({ allowed: false })
-    expect(publicRead).not.toHaveProperty('source')
-    approval.mockResolvedValue(true)
-    expect(await gateway.decide('explicit.example', 443)).toMatchObject({
-      allowed: true,
-      address: '8.8.8.8'
-    })
-    expect(await gateway.decide('other.example', 443)).toMatchObject({ allowed: false })
+  await wrap()
+  await expect(gateway.decide('localhost', 8080, 'block', undefined, 'http')).resolves.toEqual({
+    allowed: true,
+    address: 'localhost'
   })
-
-  it('snapshots the ceiling and survives broader global updates', async () => {
-    const hosts = ['approved.example']
-    await wrap({ mode: 'research', allowedNetworkHosts: hosts })
-    hosts.push('other.example')
-    await runtime.updateConfig({ ...config, allowedDomains: ['approved.example', 'other.example'] })
-    expect(await gateway.decide('approved.example', 443)).toMatchObject({ allowed: true })
-    expect(await gateway.decide('other.example', 443)).toMatchObject({ allowed: false })
+  await expect(gateway.decide('unknown.example', 443, 'block')).resolves.toMatchObject({
+    allowed: false,
+    message: expect.stringContaining('OPEN_SCIENCE_NETWORK_POLICY_BLOCKED')
   })
+  expect(approval).not.toHaveBeenCalled()
+  expect(mocks.lookup).not.toHaveBeenCalled()
+})
+it('expires a pending relaxed grant even when switching back before the answer arrives', async () => {
+  await wrap()
+  let release!: (allowed: boolean) => void
+  approval.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve
+      })
+  )
+  const pending = gateway.decide('unknown.example', 80, 'block', undefined, 'http')
+  await vi.waitFor(() => expect(approval).toHaveBeenCalledOnce())
+  runtime.updateConfig({ ...config, mode: 'strict', strictWhitelist: [] })
+  runtime.updateConfig({ ...config, mode: 'relaxed' })
+  release(true)
+  await expect(pending).resolves.toMatchObject({ allowed: false })
 })

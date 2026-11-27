@@ -15,7 +15,7 @@ import {
 } from './migration-service'
 
 const migrationId = '0051_literature_reading_status'
-const currentMigrationId = '0052_session_research_membership'
+const currentMigrationId = '0060_image_models'
 const historicalManifest = MIGRATION_MANIFEST.filter(({ id }) => id < migrationId)
 let root: string
 let client: PrismaClient
@@ -56,10 +56,21 @@ it('upgrades the 0050 schema with unread defaults while preserving items, relati
   expect(await migrateApplicationDatabase(client)).toMatchObject({
     from: '0050_literature_translation',
     to: currentMigrationId,
-    applied: [migrationId, currentMigrationId]
+    applied: [
+      migrationId,
+      '0052_literature_personal_note_search',
+      '0053_literature_doi_identity',
+      '0054_slurm_job_reliability',
+      '0055_session_discussion_parent',
+      '0056_compute_kubernetes_workspace',
+      '0057_project_optimization_prompt',
+      '0058_session_schedules',
+      '0059_session_history',
+      currentMigrationId
+    ]
   })
   expect(await client.$queryRaw`SELECT * FROM "LiteratureItem" WHERE id = 'paper'`).toEqual([
-    { ...item, readingStatus: 'unread' }
+    { ...item, readingStatus: 'unread', normalizedPersonalNote: '' }
   ])
   expect(await client.literatureCollection.findMany({ include: { items: true } })).toEqual(
     collections
@@ -134,7 +145,18 @@ it('rolls back the added column and ledger entry if migration verification fails
   )
   expect(await client.$queryRaw`PRAGMA foreign_key_check`).toEqual([])
   expect(await migrateApplicationDatabase(client)).toMatchObject({
-    applied: [migrationId, currentMigrationId]
+    applied: [
+      migrationId,
+      '0052_literature_personal_note_search',
+      '0053_literature_doi_identity',
+      '0054_slurm_job_reliability',
+      '0055_session_discussion_parent',
+      '0056_compute_kubernetes_workspace',
+      '0057_project_optimization_prompt',
+      '0058_session_schedules',
+      '0059_session_history',
+      currentMigrationId
+    ]
   })
   expect(await client.literatureItem.findUnique({ where: { id: 'paper' } })).toMatchObject({
     readingStatus: 'unread',

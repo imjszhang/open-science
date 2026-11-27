@@ -27,10 +27,13 @@
     "src/main/connectors/mcp-host-dependencies.ts",
     "src/main/connectors/molecule-artifact-adapter.test.ts",
     "src/main/connectors/molecule-artifact-adapter.ts",
+    "src/main/connectors/molecule-preview-tool.ts",
     "src/main/composition/connector-application.test.ts",
     "src/main/connectors/catalog.ts",
     "src/main/connector-reload.test.ts",
-    "src/main/connector-reload.ts"
+    "src/main/connector-reload.ts",
+    "src/main/connectors/mcp-stdio-launch.ts",
+    "src/main/connectors/mcp-stdio-launch.test.ts"
   ],
   "interfacePaths": [
     "src/main/composition/connector-application.ts",
@@ -43,6 +46,7 @@
     "src/main/connectors/read-model.ts",
     "src/main/connectors/skill-document-renderer.ts",
     "src/main/connectors/molecule-artifact-adapter.ts",
+    "src/main/connectors/molecule-preview-tool.ts",
     "src/main/connectors/catalog.ts",
     "build/node-runtime.json",
     "scripts/stage-node-runtime.mjs",
@@ -99,7 +103,8 @@
     "src/main/window-ipc.ts",
     "test/runtime-host.ts",
     "test/runtime-metadata.ts",
-    "src/main/websocket-frame-sender.ts"
+    "src/main/websocket-frame-sender.ts",
+    "src/main/connectors/mcp-stdio-launch.ts"
   ],
   "consumerModules": ["main_web_service"],
   "testFiles": {
@@ -119,7 +124,8 @@
       "src/main/connectors/mcp-host-dependencies.test.ts",
       "src/main/connectors/molecule-artifact-adapter.test.ts",
       "src/main/composition/connector-application.test.ts",
-      "src/main/connector-reload.test.ts"
+      "src/main/connector-reload.test.ts",
+      "src/main/connectors/mcp-stdio-launch.test.ts"
     ],
     "contract": [
       "src/preload/index.test.ts",
@@ -593,7 +599,6 @@
       "src/main/literature/pdf-translation/diagnostics.test.ts",
       "src/main/literature/pdf-translation/index.test.ts",
       "src/main/literature/pdf-translation/ipc.test.ts",
-      "src/main/literature/pdf-translation/local.test.ts",
       "src/main/literature/pdf-translation/pdf-cache.test.ts",
       "src/main/literature/pdf-translation/reader-ownership.test.ts",
       "src/main/literature/pdf-translation/usage.test.ts",
@@ -1037,19 +1042,10 @@
       "src/main/websocket-frame-sender.test.ts",
       "src/main/desktop-runtime-session-size.integration.test.ts",
       "src/main/notebook-payload.integration.test.ts",
-      "src/main/web-service/session-payload.integration.test.ts",
-      "src/main/composition/artifact-surfaces.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/composition/session-packages.lifecycle.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/notebook/local-rpc-server.managed-execution.test.ts",
-      "src/main/notebook/managed-nested-generation.integration.test.ts",
-      "src/main/notebook/managed-output-publication.integration.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/notebook/managed-research-acceptance.macos.integration.test.ts"
+      "src/main/web-service/session-payload.integration.test.ts"
     ]
   },
   "capabilityOverlays": ["e2e_regressions", "e2e_delegation", "windows_sensitive"],
   "fallbackCapability": "main_runtime",
-  "fullTestReason": "The main_connectors owner retains 4 explicit research consumer obligations beyond its reviewed source-derived edges, including local-rpc-server.managed-execution.test.ts, managed-nested-generation.integration.test.ts, managed-output-publication.integration.test.ts. 4 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full main_runtime validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes."
+  "fullTestReason": "Bundled npm command resolution adds host filesystem and process-launch contracts beyond the reviewed Connector source boundary; retain complete CI validation until the expanded boundary is reviewed."
 }

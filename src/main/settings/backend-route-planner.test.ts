@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { SETTINGS_FILE_VERSION } from '../../shared/settings'
+import { SETTINGS_FILE_VERSION } from '../../shared/settings-runtime'
 import type { AgentFrameworkId } from '../agent-framework'
 import { opencodeTransportProviderId } from '../agent-framework/opencode'
 import type { ProviderRuntimeTarget } from './provider-accounts'
@@ -134,6 +134,69 @@ describe('BackendRoutePlanner route matrix', () => {
     expect(plan.modelRoute).toBe(testCase.route)
   })
 
+  it('does not start Lab forwarding for a Pi session using a personal model', () => {
+    const personal = makeStoredProvider({
+      id: 'personal',
+      type: 'custom',
+      baseUrl: 'https://personal.example/v1',
+      model: 'personal-model',
+      apiEndpoints: ['chat-completions']
+    })
+    const lab = makeStoredProvider({
+      id: 'builtin-lab',
+      type: 'lab',
+      baseUrl: 'https://lab.example.com/v1',
+      model: 'lab:research-default',
+      labServerUrl: 'https://lab.example.com',
+      apiEndpoints: ['chat-completions']
+    })
+    const personalTarget = makeTarget(personal, {
+      apiEndpoints: ['chat-completions'],
+      provider: { apiEndpoints: ['chat-completions'] }
+    })
+    const labTarget = makeTarget(lab, {
+      providerId: 'builtin-lab',
+      providerType: 'lab',
+      effectiveModel: 'lab:research-default',
+      apiEndpoints: ['chat-completions'],
+      provider: {
+        type: 'lab',
+        baseUrl: 'https://lab.example.com/v1',
+        chatCompletionsBaseUrl: 'https://lab.example.com/v1',
+        labServerUrl: 'https://lab.example.com',
+        model: 'lab:research-default',
+        apiEndpoints: ['chat-completions']
+      }
+    })
+    const planner = new BackendRoutePlanner({
+      providers: {
+        resolveRuntimeTarget: vi.fn((provider) =>
+          provider.id === 'builtin-lab' ? labTarget : personalTarget
+        ),
+        resolveRuntimeModelCatalog: vi.fn(() => [])
+      }
+    })
+    const settings = {
+      ...makeSettings(personal),
+      providers: [personal, lab],
+      activeProviderId: personal.id,
+      agentFrameworkId: 'pi' as const
+    }
+
+    const plan = planner.planBackend({
+      settings,
+      frameworkId: 'pi',
+      target: personalTarget,
+      effortIntent: 'high',
+      conversationSkillImportEnabled: true
+    })
+
+    expect(plan.transport.kind).toBe('pi')
+    if (plan.transport.kind !== 'pi') throw new Error('expected Pi transport')
+    expect(plan.transport.targets).toHaveLength(1)
+    expect(plan.transport.targets[0]?.target.providerId).toBe('personal')
+  })
+
   it('rejects forced native compatibility for Codex subscription before planning resources', () => {
     const provider = makeStoredProvider({
       id: 'builtin-codex-subscription',
@@ -172,6 +235,52 @@ describe('BackendRoutePlanner route matrix', () => {
 
     expect(plan.transport.kind).toBe(kind)
   })
+
+  it.each(['codex-shared', 'codex-isolated'] as const)(
+    'keeps built-in %s routes and fixed model identities on the harness',
+    (type) => {
+      const provider = makeStoredProvider({
+        id: 'builtin-codex-subscription',
+        type,
+        model: 'gpt-5.5',
+        apiEndpoints: ['responses'],
+        keyRef: undefined
+      })
+      const settings = {
+        ...makeSettings(provider),
+        agentFrameworkId: 'open-science-agent' as const
+      }
+      const target = makeTarget(provider)
+      const planner = makePlanner()
+      const plan = planner.planBackend({
+        settings,
+        frameworkId: 'open-science-agent',
+        target,
+        effortIntent: 'high',
+        conversationSkillImportEnabled: true
+      })
+      expect(plan).toMatchObject({
+        modelRoute: 'open-science-agent',
+        backendProviderId: provider.id,
+        transport: { kind: 'direct' }
+      })
+      expect(
+        planner.projectModelChange({
+          settings,
+          frameworkId: 'open-science-agent',
+          target,
+          effortIntent: 'high'
+        })
+      ).toMatchObject({
+        frameworkId: 'open-science-agent',
+        providerId: provider.id,
+        backendId: `open-science-agent:${provider.id}`,
+        route: 'open-science-agent',
+        model: 'gpt-5.5',
+        sessionModel: 'gpt-5.5'
+      })
+    }
+  )
 
   it('keeps Codex subscription authentication on its direct transport', () => {
     const provider = makeStoredProvider({
@@ -880,7 +989,7 @@ describe('BackendRoutePlanner model-change projection', () => {
       backendId: 'codex:provider-a',
       route: 'codex-bridge',
       model: 'model-a',
-      sessionModel: 'gpt-5.4',
+      sessionModel: 'gpt-5.5',
       sessionModelRequired: false,
       supportsImageInput: false,
       reasoningEffort: 'max',

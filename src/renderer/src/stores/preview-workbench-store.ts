@@ -45,6 +45,8 @@ const activeWorkbenchGuardScope = (state: PreviewWorkbenchStoreData): string | u
   workbenchPreviewGuardScope(state.activeProjectId, state.activeItemId)
 export const PROJECT_FILES_PREVIEW_ID = 'tool:project:files'
 export const PROJECT_LIBRARY_PREVIEW_ID = 'tool:project:library'
+export const PROJECT_MARKETPLACE_PREVIEW_ID = 'tool:project:marketplace'
+export const PROJECT_SCHEDULE_PREVIEW_ID = 'tool:project:schedule'
 export const PROJECT_COMPUTE_PREVIEW_ID = 'tool:project:compute'
 export const sideChatTabId = (sessionId: string): string => `tool:side-chat:${sessionId}`
 
@@ -386,6 +388,22 @@ const createProjectLibraryPreviewItem = (
   ...(libraryScopeRequest ? { libraryScopeRequest } : {})
 })
 
+const createProjectMarketplacePreviewItem = (skillId?: string): PreviewToolItem => ({
+  id: PROJECT_MARKETPLACE_PREVIEW_ID,
+  sessionId: '__project_marketplace__',
+  type: 'tool',
+  toolKind: 'marketplace',
+  title: 'Resource center',
+  ...(skillId ? { skillDetailRequest: { skillId } } : {})
+})
+
+export const createProjectSchedulePreviewItem = (): PreviewToolItem => ({
+  id: PROJECT_SCHEDULE_PREVIEW_ID,
+  sessionId: '__project_schedule__',
+  type: 'tool',
+  toolKind: 'schedule',
+  title: 'Schedule'
+})
 const createProjectComputePreviewItem = (): PreviewToolItem => ({
   id: PROJECT_COMPUTE_PREVIEW_ID,
   sessionId: '__project_compute__',
@@ -991,6 +1009,7 @@ export {
   createNotebookPreviewItem,
   createProjectFilesPreviewItem,
   createProjectLibraryPreviewItem,
+  createProjectMarketplacePreviewItem,
   createProjectComputePreviewItem,
   createSessionPlanPreviewItem,
   createSessionSubagentsPreviewItem,

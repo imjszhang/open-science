@@ -181,6 +181,368 @@ function hasWholeFontNumberedReferences(rows, table, left, width) {
   )
 }
 
+// The detector can see only the final pair of entries and a page ordinal. The
+// complete native packet above the crop must establish the reference section.
+function hasNativeBracketedReferenceTail(table, items, rules) {
+  const [left, top, right, bottom] = table.cropRect
+  const keys = table.grid.map((row) => row[0]?.trim()).filter(Boolean)
+  if (
+    keys.length !== 2 ||
+    keys.some((key) => !/^\[[1-9]\d*\]$/u.test(key)) ||
+    table.grid.some((row) => row.length !== 2) ||
+    table.grid.at(-1)[0].trim() ||
+    !/^\d+$/.test(table.grid.at(-1)[1].trim())
+  )
+    return false
+  const headings = items.filter(
+    (item) =>
+      item.horizontal &&
+      /^(?:References|Bibliography)$/iu.test(item.text.trim()) &&
+      item.rect[0] >= left &&
+      item.rect[2] <= right &&
+      item.rect[3] < top
+  )
+  if (headings.length !== 1) return false
+  const heading = headings[0]
+  const rows = wholeNativeRows([left, heading.rect[1], right, bottom], items, rules)
+  if (
+    !rows ||
+    rows.length < 6 ||
+    rows.length > 80 ||
+    rows[0].length !== 1 ||
+    rows[0][0] !== heading ||
+    rules.some(
+      (rule) =>
+        Math.abs(rule[3] - rule[1]) < 1 &&
+        rule[1] >= heading.rect[1] &&
+        rule[1] <= bottom &&
+        Math.min(rule[2], right) - Math.max(rule[0], left) > (right - left) / 2
+    )
+  )
+    return false
+  const last = rows.at(-1),
+    folio = last[0]
+  const origin = (item) =>
+    item.sourceItem?.text === item.text &&
+    Number.isSafeInteger(item.sourceItem.index) &&
+    item.sourceItem.pageNumber === folio.sourceItem?.pageNumber
+  if (
+    last.length !== 1 ||
+    !origin(heading) ||
+    !origin(folio) ||
+    !Number.isSafeInteger(folio.sourceItem.pageNumber) ||
+    folio.sourceItem.pageNumber < 1 ||
+    folio.text.trim() !== String(folio.sourceItem.pageNumber) ||
+    folio.text.trim() !== table.grid.at(-1)[1].trim() ||
+    Math.abs(folio.rect[0] + folio.rect[2] - left - right) > folio.height
+  )
+    return false
+  const first = rows[1][0],
+    em = first.height,
+    bodyLeft = rows[1][1]?.rect[0]
+  if (!Number.isFinite(bodyLeft) || first.baseline - heading.baseline > em * 4) return false
+  const entries = []
+  for (const row of rows.slice(1, -1)) {
+    const marker = row[0]
+    if (row.some((item) => Math.abs(item.height - em) > em * 0.05)) return false
+    if (marker.text.trim() === `[${entries.length + 1}]`) {
+      if (
+        !origin(marker) ||
+        row.length < 2 ||
+        Math.abs(marker.rect[0] - first.rect[0]) > em * 0.2 ||
+        Math.abs(row[1].rect[0] - bodyLeft) > em * 0.2 ||
+        bodyLeft - marker.rect[2] < em * 0.3
+      )
+        return false
+      entries.push({ marker, lines: [row.slice(1)] })
+    } else {
+      const entry = entries.at(-1),
+        prior = entry?.lines.at(-1)[0]
+      if (
+        !prior ||
+        Math.abs(marker.rect[0] - bodyLeft) > em * 0.2 ||
+        marker.baseline - prior.baseline < em * 0.7 ||
+        marker.baseline - prior.baseline > em * 2.5
+      )
+        return false
+      entry.lines.push(row)
+    }
+  }
+  if (entries.length < 4 || folio.baseline - rows.at(-2)[0].baseline < em * 2.5) return false
+  const tail = entries.slice(-2)
+  return (
+    tail.every(({ marker }, i) => marker.rect[1] >= top && marker.text.trim() === keys[i]) &&
+    entries
+      .slice(0, -2)
+      .every(({ lines }) => lines.every((line) => line.every((item) => item.rect[3] <= top))) &&
+    entries.every(({ lines }) => {
+      const text = lines
+        .flat()
+        .map((item) => item.text)
+        .join(' ')
+      return (
+        /^\p{Lu}\.\s/u.test(text) &&
+        /\b(?:19|20)\d{2}\b/u.test(text) &&
+        (text.match(/\p{L}{2,}/gu) ?? []).length >= 6
+      )
+    })
+  )
+}
+
+// A detector crop may slice a two-column caption directory. Its complete
+// native navigation packets, rather than the detector's clipped rows, prove
+// that the repeated integers are ordinals and page targets.
+function hasCaptionDirectory(table, items) {
+  const headings = items.filter((t) => /^List of (?:Figures|Tables)$/u.test(t.text))
+  if (headings.length !== 1) return false
+  const heading = headings[0],
+    h = heading.height
+  const valid = (t) =>
+    t.horizontal &&
+    Number.isFinite(t.baseline) &&
+    Number.isFinite(t.height) &&
+    t.height > 0 &&
+    t.rect?.length === 4 &&
+    t.rect.every(Number.isFinite) &&
+    t.rect[2] > t.rect[0] &&
+    t.rect[3] > t.rect[1] &&
+    Number.isSafeInteger(t.sourceItem?.pageNumber) &&
+    t.sourceItem.pageNumber > 0 &&
+    t.sourceItem.pageNumber === heading.sourceItem?.pageNumber &&
+    Number.isSafeInteger(t.sourceItem?.index) &&
+    t.sourceItem.index >= 0 &&
+    t.sourceItem.text === t.text &&
+    !t.sourceSegment
+  if (!valid(heading)) return false
+  const source = items
+    .filter((t) => t.sourceItem?.index > heading.sourceItem.index)
+    .sort((a, b) => a.sourceItem.index - b.sourceItem.index)
+  if (
+    !source.length ||
+    source.some((t) => !valid(t) || Math.abs(t.height - h) > h * 0.05) ||
+    new Set(items.map((t) => t.sourceItem?.index)).size !== items.length
+  )
+    return false
+  const records = []
+  for (let n = 0; n < source.length;) {
+    const ordinal = source[n++],
+      title = []
+    if (!/^[1-9]\d*$/u.test(ordinal.text)) return false
+    while (source[n] && /\p{L}/u.test(source[n].text)) title.push(source[n++])
+    const target = source[n++]
+    if (
+      !title.length ||
+      !target ||
+      !/^\d+$/u.test(target.text) ||
+      Math.abs(ordinal.baseline - title[0].baseline) > h * 0.1 ||
+      Math.abs(target.baseline - title.at(-1).baseline) > h * 0.1 ||
+      target.rect[0] - ordinal.rect[2] < h * 8 ||
+      title.some((t) => t.rect[0] < ordinal.rect[2] + h * 0.5 || t.rect[2] > target.rect[0] - h)
+    )
+      return false
+    records.push({ ordinal, title, target })
+  }
+  if (
+    records.length < 6 ||
+    records.some(
+      (r, n) =>
+        Number(r.ordinal.text) !== n + 1 ||
+        (n && Number(r.target.text) < Number(records[n - 1].target.text))
+    )
+  )
+    return false
+  const lanes = []
+  for (const r of records) {
+    let lane = lanes.find((g) => Math.abs(g[0].ordinal.rect[0] - r.ordinal.rect[0]) < h * 0.2)
+    if (!lane) lanes.push((lane = []))
+    lane.push(r)
+  }
+  if (
+    lanes.length !== 2 ||
+    lanes.some(
+      (g) =>
+        g.length < 3 ||
+        g.some(
+          (r, n) =>
+            Math.abs(r.target.rect[2] - g[0].target.rect[2]) > h * 0.2 ||
+            (n &&
+              (Number(r.ordinal.text) !== Number(g[n - 1].ordinal.text) + 1 ||
+                r.ordinal.baseline <= g[n - 1].target.baseline))
+        )
+    ) ||
+    lanes[0].at(-1).target.rect[2] >= lanes[1][0].ordinal.rect[0] ||
+    heading.rect[0] < lanes[0][0].ordinal.rect[0] ||
+    heading.rect[2] > lanes[0][0].target.rect[2] ||
+    heading.baseline >= records[0].ordinal.rect[1]
+  )
+    return false
+  const [l, t, r, b] = table.cropRect
+  const selected = items.filter(
+    (i) => i.rect?.[0] < r && i.rect[2] > l && i.rect[1] < b && i.rect[3] > t
+  )
+  const owned = new Set([heading, ...source])
+  const prior = selected
+    .filter((i) => !owned.has(i))
+    .sort((a, b) => a.sourceItem?.index - b.sourceItem?.index)
+  if (
+    prior.length &&
+    (prior.length !== 3 ||
+      prior.some((i) => !valid(i) || Math.abs(i.height - h) > h * 0.05) ||
+      prior[1].rect[0] < prior[0].rect[2] + h * 0.5 ||
+      prior[1].rect[2] > prior[2].rect[0] - h ||
+      prior[2].rect[0] - prior[0].rect[2] < h * 8 ||
+      !/^[1-9]\d*$/u.test(prior[0].text) ||
+      !/\p{L}/u.test(prior[1].text) ||
+      !/^\d+$/u.test(prior[2].text) ||
+      prior.some(
+        (i) => Math.abs(i.baseline - prior[0].baseline) > h * 0.1 || i.baseline >= heading.rect[1]
+      ) ||
+      Math.abs(prior[0].rect[0] - records[0].ordinal.rect[0]) > h * 0.2 ||
+      Math.abs(prior[2].rect[2] - records[0].target.rect[2]) > h * 0.2)
+  )
+    return false
+  return true
+}
+
+// A theorem's final prose line, one complete display, and the terminal page
+// folio form a paragraph tail, even when the detector invents empty table rows.
+function hasProseDisplayFolio(table, items) {
+  const frame = table.cropRect
+  if (items.length > 8192) return false
+  const source = items.filter(
+    (i) =>
+      i.text?.trim() &&
+      i.rect?.[0] < frame[2] &&
+      i.rect[2] > frame[0] &&
+      i.rect[1] < frame[3] &&
+      i.rect[3] > frame[1]
+  )
+  const page = table.page ?? source[0]?.sourceItem?.pageNumber
+  if (
+    !Number.isSafeInteger(page) ||
+    page < 1 ||
+    source.length < 8 ||
+    source.some(
+      (i) =>
+        !i.horizontal ||
+        !(i.height > 0) ||
+        !Number.isFinite(i.baseline) ||
+        i.rect.length !== 4 ||
+        !i.rect.every(Number.isFinite) ||
+        i.rect[0] < frame[0] ||
+        i.rect[1] < frame[1] ||
+        i.rect[2] > frame[2] ||
+        i.rect[3] > frame[3] ||
+        i.sourceItem?.pageNumber !== page ||
+        !Number.isSafeInteger(i.sourceItem.index) ||
+        i.sourceItem.text !== i.text ||
+        i.sourceSegment
+    )
+  )
+    return false
+  source.sort((a, b) => a.sourceItem.index - b.sourceItem.index)
+  const folio = source.at(-1),
+    first = source[0],
+    h = first.height
+  if (
+    new Set(source.map((i) => i.sourceItem.index)).size !== source.length ||
+    folio.text !== String(page) ||
+    (first.text.match(/\p{Ll}{2,}/gu) ?? []).length < 4 ||
+    items.some(
+      (i) =>
+        i.text?.trim() &&
+        i.sourceItem?.index >= first.sourceItem.index &&
+        (!source.includes(i) || i.sourceItem.index > folio.sourceItem.index)
+    )
+  )
+    return false
+  const introduction = source.filter((i) => Math.abs(i.baseline - first.baseline) < h * 0.1),
+    display = source.filter((i) => !introduction.includes(i) && i !== folio)
+  if (
+    display.length < 5 ||
+    introduction[0] !== first ||
+    introduction.some(
+      (i, n) =>
+        Math.abs(i.height - h) > h * 0.05 ||
+        (n &&
+          (i.rect[0] < introduction[n - 1].rect[2] - h * 0.05 ||
+            i.rect[0] - introduction[n - 1].rect[2] > h * 0.8))
+    ) ||
+    display.some((i) => i.rect[1] < first.baseline + h * 0.5) ||
+    Math.max(...display.map((i) => i.rect[3])) - Math.min(...display.map((i) => i.rect[1])) >
+      h * 2 ||
+    folio.rect[1] - Math.max(...display.map((i) => i.rect[3])) < h ||
+    !display.some((i) => /^[=≃≅≈↔]$/u.test(i.text)) ||
+    display.at(-1).text !== '.'
+  )
+    return false
+  const previous = items.filter(
+    (i) =>
+      i.text?.trim() &&
+      i.sourceItem?.pageNumber === page &&
+      i.sourceItem.index < first.sourceItem.index &&
+      i.rect?.[1] > first.rect[1] - h * 8
+  )
+  return previous.some((i) => /\b(?:Corollary|Theorem|Proposition|Lemma)\s+\d/u.test(i.text))
+}
+
+// An unruled detector crop can cut into a centered two-column reference list.
+function hasCenteredAuthorDateReferences(table, items) {
+  if (
+    !table.issues?.includes('text-crosses-crop-boundary') ||
+    table.grid.some((row) => row.length !== 2)
+  )
+    return false
+  const [left, top, right, bottom] = table.cropRect
+  const headings = items.filter(
+    (item) =>
+      item.horizontal &&
+      /^(?:References|Bibliography)$/iu.test(item.text.trim()) &&
+      item.rect[3] <= top &&
+      top - item.rect[3] < item.height * 2.5 &&
+      item.rect[0] > left &&
+      item.rect[2] < right
+  )
+  if (headings.length !== 1) return false
+  const heading = headings[0]
+  const middle = (heading.rect[0] + heading.rect[2]) / 2
+  const rows = items.filter(
+    (item) =>
+      item.text.trim() &&
+      item.rect[1] >= heading.rect[3] &&
+      item.rect[1] < bottom &&
+      item.rect[0] < right
+  )
+  if (rows.some((item) => !item.horizontal || (item.rect[0] < middle && item.rect[2] > middle)))
+    return false
+  return [true, false].every((leftLane) => {
+    const lane = rows.filter((item) => item.rect[0] < middle === leftLane)
+    if (!lane.length) return false
+    const em = lane[0].height
+    const body = lane.filter((item) => Math.abs(item.height - em) < em * 0.03)
+    const margin = Math.min(...body.map((item) => item.rect[0]))
+    const starts = body.filter((item) => Math.abs(item.rect[0] - margin) < em * 0.1)
+    const last = body.at(-1)
+    return (
+      starts.length >= 4 &&
+      starts[0] === body[0] &&
+      starts[0].rect[1] - heading.rect[3] < 1.5 * em &&
+      last.rect[3] > bottom - 0.24 * (bottom - top) &&
+      starts.every((item) => /^\p{Lu}[\p{L}’'-]+ (?:[A-Z]\.)/u.test(item.text.trim())) &&
+      body.filter((item) => /\b(?:19|20)\d{2}[a-z]?,/u.test(item.text)).length >= 4 &&
+      body.some((item) => item.rect[0] - margin > em * 0.7 && item.rect[0] - margin < em * 1.2) &&
+      lane.every(
+        (item) =>
+          body.includes(item) ||
+          (leftLane &&
+            item.height < em * 0.95 &&
+            item.rect[1] > last.rect[3] + em &&
+            /^(?:\d{1,2}|https?:\/\/\S+)$/u.test(item.text.trim()))
+      )
+    )
+  })
+}
+
 export function hasNativeNonTableLayout(table, items, rules) {
   if (!table.cropRect || !Array.isArray(rules)) return false
   const [left, top, right, bottom] = table.cropRect,
@@ -204,9 +566,13 @@ export function hasNativeNonTableLayout(table, items, rules) {
   // Some directories print each section ordinal and its entire title as one
   // native font. Preserve that whole font; two complete lanes and all repeated
   // navigation roles must close before treating the page numbers as prose.
+  if (hasCaptionDirectory(table, items)) return true
+  if (hasProseDisplayFolio(table, items)) return true
   const wholeRows = wholeNativeRows(table.cropRect, items, rules)
   if (hasWholeFontContents(wholeRows, left, width)) return true
   if (hasWholeFontNumberedReferences(wholeRows, table, left, width)) return true
+  if (hasNativeBracketedReferenceTail(table, items, rules)) return true
+  if (!rules.length && hasCenteredAuthorDateReferences(table, items)) return true
   const rows = []
   for (const item of [...source].sort((a, b) => a.baseline - b.baseline || a.rect[0] - b.rect[0])) {
     const row = rows.find(

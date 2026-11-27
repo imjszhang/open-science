@@ -1,8 +1,3 @@
-export {
-  normalizeExecutionConfinement,
-  executionConfinementAllowsHost
-} from '../runtime/src/gateway/execution-confinement.js'
-export type { ExecutionConfinement } from '../runtime/src/gateway/execution-confinement.js'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -11,15 +6,17 @@ import {
   setWindowsRuntimeAccess,
   getWindowsRuntimeAccess,
   isWindowsProtectionConfigured,
+  preflightWindowsFilesystem,
   removeWindows,
   statusForPlatform,
   type SandboxDependencyCheck,
+  type WindowsAclPreflightRequest,
+  type WindowsAclPreflightResult,
   type WindowsShell,
   type WindowsRuntimeVerification
 } from '../runtime/src/index.js'
 
 import { createRuntimeConfig, normalizePolicy } from './config.js'
-import { validateLocalService } from '../runtime/src/platform/local-service.js'
 import type {
   NotebookNetworkParentProxy,
   NotebookNetworkPolicy,
@@ -57,6 +54,7 @@ class NotebookSandboxPreparationCleanupError extends Error {
 
 type ActiveCommand = {
   target: NotebookSandboxTarget
+  kernelEpochId?: string
   onNetworkAccessRequest: NotebookSandboxCommand['onNetworkAccessRequest']
   controller: AbortController
   preparation: Promise<void>
@@ -181,6 +179,14 @@ class NotebookNetworkSandbox {
         try {
           const allowed = await command.onNetworkAccessRequest({
             host: request.host,
+            ...(request.protocol ? { protocol: request.protocol } : {}),
+            ...(request.addresses
+              ? {
+                  addresses: request.addresses,
+                  reason: request.reason,
+                  policyAllowed: request.policyAllowed
+                }
+              : {}),
             purpose: request.purpose,
             ...(request.canResume ? { canResume: request.canResume } : {}),
             ...(request.port === undefined ? {} : { port: request.port }),
@@ -204,9 +210,6 @@ class NotebookNetworkSandbox {
   }
 
   async wrap(command: NotebookSandboxCommand): Promise<NotebookSandboxedProcess> {
-    const localService = command.localService
-      ? validateLocalService(command.localService, process.platform, command.target?.kind)
-      : undefined
     let target: NotebookSandboxTarget
     try {
       if (!this.#initialized) throw new Error('Notebook network sandbox is not initialized.')
@@ -226,6 +229,7 @@ class NotebookNetworkSandbox {
     let finishPreparation!: () => void
     const activeCommand: ActiveCommand = {
       target,
+      kernelEpochId: command.kernelEpochId,
       onNetworkAccessRequest: command.onNetworkAccessRequest,
       controller,
       preparation: new Promise<void>((resolve) => (finishPreparation = resolve)),
@@ -238,7 +242,6 @@ class NotebookNetworkSandbox {
     let wrapped: Awaited<ReturnType<typeof NotebookNetworkRuntime.wrap>>
     try {
       wrapped = await this.#backend.wrap({
-        ...(command.confinement ? { confinement: command.confinement } : {}),
         target,
         command: command.command,
         ...(command.executable ? { executable: command.executable, args: command.args ?? [] } : {}),
@@ -249,7 +252,6 @@ class NotebookNetworkSandbox {
         env: command.env ?? {},
         ...(command.pathEnvironment ? { pathEnvironment: command.pathEnvironment } : {}),
         ...(command.localRpcSocketPath ? { localRpcSocketPath: command.localRpcSocketPath } : {}),
-        ...(localService ? { localService } : {}),
         ...(command.inheritedFileDescriptorCount
           ? { inheritedFileDescriptorCount: command.inheritedFileDescriptorCount }
           : {}),
@@ -297,6 +299,8 @@ class NotebookNetworkSandbox {
     return {
       argv: wrapped.argv,
       env: wrapped.env,
+      ...(wrapped.memoryProbe ? { memoryProbe: wrapped.memoryProbe } : {}),
+      ...(wrapped.processTreeProof ? { processTreeProof: wrapped.processTreeProof } : {}),
       ...(wrapped.confirmProcessTreeTermination
         ? { confirmProcessTreeTermination: wrapped.confirmProcessTreeTermination }
         : {}),
@@ -393,6 +397,45 @@ class NotebookNetworkSandbox {
     return isWindowsProtectionConfigured(createRuntimeConfig(this.#options))
   }
 
+  /**
+   * Read-only protected-mode validation of a granted root. Defaults to `scope: 'tree'`, which is
+   * what the grant dialog needs before persisting; the per-command re-check passes
+   * `scope: 'target'` so it does not re-walk a large granted folder on every launch.
+   */
+  async preflightGrantedRoot(
+    path: string,
+    access: 'ro' | 'rw',
+    requestedPath = path,
+    options: {
+      signal?: AbortSignal
+      filesystem?: WindowsAclPreflightRequest['filesystem']
+      scope?: WindowsAclPreflightRequest['scope']
+    } = {}
+  ): Promise<void> {
+    options.signal?.throwIfAborted()
+    if (process.platform !== 'win32') return
+    const config = createRuntimeConfig(this.#options)
+    if (!(await isWindowsProtectionConfigured(config))) return
+    options.signal?.throwIfAborted()
+    const request: WindowsAclPreflightRequest = {
+      path,
+      access,
+      requestedPath,
+      scope: options.scope ?? 'tree',
+      filesystem: options.filesystem
+    }
+    const result: WindowsAclPreflightResult = await preflightWindowsFilesystem(
+      config,
+      request,
+      options.signal
+    )
+    if (result.ok) return
+    const failure = result.error
+    throw new Error(
+      `WINDOWS_ACL_PREFLIGHT_FAILED: code=${failure.code} path=${failure.path} access=${failure.access} stage=${failure.stage}${failure.win32Code === undefined ? '' : ` win32Code=${failure.win32Code}`}: ${failure.message}. ${failure.remediation}`
+    )
+  }
+
   async getWindowsRuntimeAccess(
     executable: string
   ): Promise<{ authorized: boolean; registered: boolean }> {
@@ -475,7 +518,14 @@ class NotebookNetworkSandbox {
     }
     if (command.cleanupTask) return command.cleanupTask
     const retry = Boolean(command.cleanupRequest)
-    command.cleanupRequest ??= { reason, processOutcome }
+    if (
+      command.cleanupRequest === undefined ||
+      (command.kernelEpochId &&
+        processStateForOutcome(command.cleanupRequest.processOutcome) === 'termination-unknown' &&
+        processStateForOutcome(processOutcome) === 'started-and-reaped')
+    ) {
+      command.cleanupRequest = { reason: command.cleanupRequest?.reason ?? reason, processOutcome }
+    }
     command.cleanupTask = (async () => {
       const retainedOutcome = command.cleanupRequest!.processOutcome
       if (
@@ -515,7 +565,14 @@ class NotebookNetworkSandbox {
   async #reconcilePendingCommands(target: NotebookSandboxTarget): Promise<void> {
     const pending = [...this.#activeCommands.entries()].filter(
       ([, command]) =>
-        Boolean(command.cleanupRequest) && sharesCleanupDomain(command.target, target)
+        command.cleanupRequest !== undefined &&
+        // The original persistent kernel owner retries its own launched process cleanup.
+        !(
+          command.kernelEpochId &&
+          command.prepared &&
+          processStateForOutcome(command.cleanupRequest.processOutcome) !== 'never-started'
+        ) &&
+        sharesCleanupDomain(command.target, target)
     )
     if (pending.length === 0) return
     const results = await Promise.all(
@@ -544,17 +601,14 @@ class NotebookNetworkSandbox {
 }
 
 export { NotebookNetworkSandbox, NotebookSandboxPreparationError }
-export {
-  validateLocalService,
-  validateLocalServiceLocation
-} from '../runtime/src/platform/local-service.js'
+export { probeLinuxIsolation } from '../runtime/src/platform/linux-isolation.js'
+export { mapWsl2Path, wslUncDistro } from '../runtime/src/platform/wsl2-isolation.js'
 // Shared transport accepts an already validated numeric destination, preserving DNS pinning.
 export {
   tunnelThroughProxy,
   resolveParentProxyUrl
 } from '../runtime/src/gateway/command-gateway.js'
 export type {
-  NotebookLocalService,
   NotebookNetworkAccessRequest,
   NotebookNetworkDecisionHandler,
   NotebookNetworkParentProxy,
@@ -573,4 +627,9 @@ export type {
   NotebookTrustBundle
 } from './types.js'
 
-export { reviewPrivateDestination } from '../runtime/src/gateway/address-policy.js'
+export {
+  formatNetworkHostname,
+  normalizeRequestedHost,
+  reviewPrivateDestination,
+  validPrivateDestination
+} from '../runtime/src/gateway/address-policy.js'

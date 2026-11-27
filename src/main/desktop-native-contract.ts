@@ -1,7 +1,8 @@
 import {
-  observationNativeRequestSchema,
-  parseObservationNativeResult
-} from './observation-desktop/contract'
+  filmVisualResultSchema,
+  researchVideoResolutionSchema,
+  researchVideoProgressSchema
+} from '@aipoch/research-film/contracts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
@@ -122,9 +123,6 @@ const reviewerDesktopResultSchema = z
 
 export const desktopNativeOperationSchema = z.discriminatedUnion('operation', [
   z
-    .object({ operation: z.literal('observation'), request: observationNativeRequestSchema })
-    .strict(),
-  z
     .object({
       operation: z.literal('renderer-flush'),
       policy: z.enum(['ordinary-shutdown', 'data-root-handoff']).optional()
@@ -193,6 +191,23 @@ export const desktopNativeOperationSchema = z.discriminatedUnion('operation', [
     })
     .strict(),
   z.object({ operation: z.literal('notification-activate'), sessionId: text.optional() }).strict(),
+  z
+    .object({
+      operation: z.literal('research-video-mp4'),
+      resolution: researchVideoResolutionSchema.optional(),
+      htmlPath: path,
+      encoderPath: path,
+      probePath: path
+    })
+    .strict(),
+  z.object({ operation: z.literal('research-video-progress'), htmlPath: path }).strict(),
+  z
+    .object({
+      operation: z.literal('research-video-check'),
+      htmlPath: path,
+      includeFrames: z.boolean()
+    })
+    .strict(),
   z.object({ operation: z.literal('open-dialog'), options: desktopOpenOptionsSchema }).strict(),
   z.object({ operation: z.literal('save-dialog'), options: desktopSaveOptionsSchema }).strict(),
   z.object({ operation: z.literal('message-box'), options: desktopMessageOptionsSchema }).strict(),
@@ -242,8 +257,6 @@ export function parseDesktopNativeResult(
   result: unknown
 ): unknown {
   switch (request.operation) {
-    case 'observation':
-      return parseObservationNativeResult(request.request, result)
     case 'runtime-relaunch':
     case 'renderer-flush':
       return z.boolean().parse(result)
@@ -311,6 +324,12 @@ export function parseDesktopNativeResult(
         })
         .strict()
         .parse(result)
+    case 'research-video-progress':
+      return researchVideoProgressSchema.nullable().parse(result)
+    case 'research-video-check':
+      return filmVisualResultSchema.parse(result)
+    case 'research-video-mp4':
+      return z.literal(`${request.htmlPath}.mp4`).parse(result)
     case 'conversation-pdf':
       return z.literal(`${request.htmlPath}.pdf`).parse(result)
   }

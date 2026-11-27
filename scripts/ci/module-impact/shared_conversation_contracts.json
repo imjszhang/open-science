@@ -59,8 +59,12 @@
     "src/shared/session-replay-commands.ts",
     "src/shared/sandbox-network-approval.ts",
     "src/shared/session-persistence/network-approvals.ts",
+    "src/shared/org-cases.ts",
     "src/shared/use-cases.ts",
-    "src/shared/use-cases.test.ts"
+    "src/shared/use-cases.test.ts",
+    "src/shared/session-history.ts",
+    "src/shared/session-persistence/metadata-commands.test.ts",
+    "src/shared/session-package-web.ts"
   ],
   "interfacePaths": [
     "src/shared/acp.ts",
@@ -126,7 +130,6 @@
     "src/shared/logs.ts",
     "src/shared/mac-installation.ts",
     "src/shared/managed-file-versions.ts",
-    "src/shared/media-overflow.ts",
     "src/shared/memory.ts",
     "src/shared/message-search.ts",
     "src/shared/mirror.ts",
@@ -160,7 +163,6 @@
     "src/shared/replay-reference.ts",
     "src/shared/replay.ts",
     "src/shared/resource-id.ts",
-    "src/shared/run-error-classification.ts",
     "src/shared/runtime-writer.ts",
     "src/shared/search-text.ts",
     "src/shared/session-plan/contract.ts",
@@ -188,7 +190,10 @@
     "src/shared/history-preamble.ts",
     "src/shared/session-replay-commands.ts",
     "src/shared/sandbox-network-approval.ts",
-    "src/shared/use-cases.ts"
+    "src/shared/org-cases.ts",
+    "src/shared/use-cases.ts",
+    "src/shared/session-history.ts",
+    "src/shared/session-package-web.ts"
   ],
   "consumerModules": ["shared_application_contracts"],
   "testFiles": {
@@ -208,7 +213,8 @@
       "src/shared/session-persistence/turn-anchor.test.ts",
       "src/shared/session-persistence/turn-outcome-codec.test.ts",
       "src/shared/session-persistence/prompt-preparation.test.ts",
-      "src/shared/use-cases.test.ts"
+      "src/shared/use-cases.test.ts",
+      "src/shared/session-persistence/metadata-commands.test.ts"
     ],
     "contract": ["src/shared/session-persistence.architecture.test.ts"],
     "consumer": [
@@ -237,7 +243,7 @@
       "src/shared/local-fs.test.ts",
       "src/shared/locale.test.ts",
       "src/shared/managed-file-versions.test.ts",
-      "src/shared/media-overflow.test.ts",
+      "src/shared/failure/input.test.ts",
       "src/shared/memory.test.ts",
       "src/shared/node-install-hint.test.ts",
       "src/shared/notebook-env.typecheck.test.ts",
@@ -263,7 +269,7 @@
       "src/shared/renderer-contracts/definition.test.ts",
       "src/shared/renderer-surface-inventory.test.ts",
       "src/shared/renderer-surface-matrix.test.ts",
-      "src/shared/run-error-classification.test.ts",
+      "src/shared/failure/legacy-recognition.test.ts",
       "src/shared/search-text.test.ts",
       "src/shared/session-plan/contract.test.ts",
       "src/shared/session-replay.test.ts",

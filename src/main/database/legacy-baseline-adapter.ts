@@ -23,6 +23,7 @@ import {
 } from './sqlite-schema-migrations'
 import { DatabaseValidationError } from './database-validation-error'
 import { migrationSqlExecutor } from './migration-sql-executor'
+import { SLURM_JOB_RELIABILITY_ADDED_COLUMNS } from './migrations/0054-slurm-job-reliability'
 
 // schema-locality: begin frozen-0001-repairs
 // Frozen legacy repair routes into the generated 0001 target. New schema changes must add a
@@ -97,7 +98,9 @@ type TargetIndex = {
   columns: readonly string[]
   unique: boolean
 }
-type AllowedSuffixCheckConstraints = Readonly<Record<string, Readonly<Record<string, string>>>>
+type AllowedSuffixCheckConstraints = Readonly<
+  Record<string, Readonly<Record<string, string | readonly string[]>>>
+>
 
 const splitSqlDefinitions = (ddl: string): string[] => {
   const open = ddl.indexOf('(')
@@ -518,13 +521,23 @@ const adaptMigrationOperationsForCurrentSchema = async (
         `PRAGMA table_info(${quoteSqliteIdentifier(table.tableName)})`
       )
       const existingColumns = new Set(columns.map(({ name }) => name))
-      if ([...current.columns.keys()].every((column) => existingColumns.has(column))) {
+      // A pre-ledger Compute table can lack nullable suffix columns. Adapt the rebuild to
+      // the current target DDL while copying every column present in the historical table.
+      const nullableAdditions = [
+        ...(SLURM_JOB_RELIABILITY_ADDED_COLUMNS[table.tableName] ?? []),
+        ...(table.tableName === 'ComputeJob' ? ['kubernetesWorkspace'] : [])
+      ]
+      if (
+        [...current.columns.keys()].every(
+          (column) => existingColumns.has(column) || nullableAdditions.includes(column)
+        )
+      ) {
         adaptedTableNames.add(table.tableName)
         currentTableNames.add(table.tableName)
         tables.push({
           ...table,
           canonicalTableDdl,
-          columns: [...current.columns.keys()]
+          columns: [...current.columns.keys()].filter((column) => existingColumns.has(column))
         })
       } else {
         tables.push(table)
@@ -540,6 +553,9 @@ const adaptMigrationOperationsForCurrentSchema = async (
     })
     adaptedOperations.push({
       ...operation,
+      // Adopting current DDL can rebuild tables for new columns or constraints. Create the
+      // replacement first so SQLite keeps inbound foreign keys pointed at the original name.
+      version: adaptedTableNames.size > 0 ? 2 : operation.version,
       tables,
       indexes: [...retainedIndexes, ...currentIndexes]
     })
@@ -860,11 +876,9 @@ const verifyRuntimeSchemaTarget = async (
       ([name, expression]) =>
         !expectedTable.checks.has(name) &&
         (!Object.hasOwn(allowedChecks, name) ||
-          !checkExpressionsMatch(
-            tableName,
-            name,
-            expression,
-            normalizeSqlFragment(allowedChecks[name]!)!
+          !(Array.isArray(allowedChecks[name]) ? allowedChecks[name] : [allowedChecks[name]]).some(
+            (allowed) =>
+              checkExpressionsMatch(tableName, name, expression, normalizeSqlFragment(allowed)!)
           ))
     )
     if (incompatibleSuffixCheck) {

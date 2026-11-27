@@ -1,26 +1,46 @@
+import type { ComposerSessionContext } from './composer-contract'
 import type { Annotation } from '../../../../shared/annotation-contract'
-import type { SessionDiscussionCapture } from './replay/session-discussion-snapshot'
-import { toSessionDiscussionSnapshot } from './replay/session-discussion-snapshot'
-import {
-  createSessionDiscussionAnnotation,
-  replayAnnotationTarget
-} from './session-discussion-annotation'
+import { replayAnnotationTarget } from '../../../../shared/replay-reference'
 
-// Older queued messages may carry a send-time capture. New messages retain the immutable
-// annotation saved by Ask; a legacy capture must never replace that explicit selection.
-export const prepareDiscussionSendAnnotations = async (
-  annotations: Annotation[],
-  focus: SessionDiscussionCapture
-): Promise<Annotation[]> => {
-  if (annotations.some(replayAnnotationTarget)) return annotations
-  const frozen = structuredClone(focus)
-  const id = crypto.randomUUID()
-  const annotation = createSessionDiscussionAnnotation(frozen, id)
-  if (!annotation) throw new Error('Replay step unavailable')
-  await window.api.sessionReplay.saveSelectionSnapshot({
-    projectId: frozen.projectId,
-    sourceSessionId: frozen.sourceSessionId,
-    context: toSessionDiscussionSnapshot(frozen, id)
-  })
-  return [...annotations, annotation]
+// Older child discussions could unlink reading while retaining the sidebar parent. Reuse
+// the saved message reference to restore that same parent on the next turn.
+export function discussionDraftAnnotations(
+  session: ComposerSessionContext | null | undefined,
+  annotations: Annotation[]
+): Annotation[] {
+  if (session?.deletedDiscussionSourceId)
+    return annotations.filter((item) => {
+      const target = replayAnnotationTarget(item)
+      return !(
+        target?.sourceSessionId === session.deletedDiscussionSourceId &&
+        target?.projectId === session.projectId
+      )
+    })
+  if (!session?.parentSessionId) return annotations
+  const belongsToParent = (item: Annotation): boolean => {
+    const target = replayAnnotationTarget(item)
+    return (
+      target?.projectId === session.projectId && target?.sourceSessionId === session.parentSessionId
+    )
+  }
+  const retained = annotations.filter(
+    (item) => !replayAnnotationTarget(item) || belongsToParent(item)
+  )
+  if (
+    retained.some(belongsToParent) ||
+    session.runtimeContext?.sessionContext?.bindings.some(
+      (binding) =>
+        binding.projectId === session.projectId && binding.sessionId === session.parentSessionId
+    )
+  )
+    return retained
+  const messages = session.messages?.length
+    ? session.messages
+    : (session.conversationGraph?.messages ?? [])
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    const saved = message.role === 'user' && message.annotations?.find(belongsToParent)
+    if (saved) return [...retained, saved]
+  }
+  return retained
 }

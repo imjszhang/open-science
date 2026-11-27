@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { expect } from '@playwright/test'
@@ -13,6 +13,7 @@ import {
   sendPrompt
 } from './certification/helpers'
 import { test } from './fixtures/electron-app'
+import { readRawOutcomeSession } from './fixtures/session-outcome-fault'
 import { retrySessionRevisionConflict } from './fixtures/session-revision-retry'
 
 const ROOT_PROMPT = 'Coordinate the release-gate delegates.'
@@ -686,21 +687,11 @@ test('resolves a bare Artifact version_id into a delegated read-only input', asy
   expect(evidence?.artifactVersions[0]).toMatch(/^[0-9a-f-]{36}$/)
 })
 
-test('projects real production-composed delegation, permission, and Stop lifecycle', async ({
-  app
-}) => {
+test('collects a bounded delegation across two Main turns', async ({ app }) => {
   test.setTimeout(180_000)
   await app.completeOnboarding()
   const page = await app.configureFakeAgent()
-  await createProject(page, 'Production delegation release gate')
-
-  await sendPrompt(
-    page,
-    TERMINAL_PROMPT,
-    'Production delegation reached a terminal result.',
-    120_000
-  )
-  await expectDurableChildStatus(page, TERMINAL_CHILD, 'completed')
+  await createProject(page, 'Bounded delegation release gate')
 
   const releaseFile = join(await app.createTestDirectory('bounded-delegation'), 'release')
   await sendPrompt(
@@ -719,7 +710,24 @@ test('projects real production-composed delegation, permission, and Stop lifecyc
     120_000
   )
   await expectDurableChildStatus(page, 'Complete the bounded fixture after a delay.', 'completed')
-  await expectRenderedChildStatus(page, TERMINAL_CHILD, 'completed')
+  await expectRenderedChildStatus(page, 'Complete the bounded fixture after a delay.', 'completed')
+})
+
+test('projects real production-composed delegation, permission, and Stop lifecycle', async ({
+  app
+}) => {
+  test.setTimeout(180_000)
+  await app.completeOnboarding()
+  const page = await app.configureFakeAgent()
+  await createProject(page, 'Production delegation release gate')
+
+  await sendPrompt(
+    page,
+    TERMINAL_PROMPT,
+    'Production delegation reached a terminal result.',
+    120_000
+  )
+  await expectDurableChildStatus(page, TERMINAL_CHILD, 'completed')
 
   const composer = page.getByRole('textbox', { name: 'Ask anything' })
   await composer.fill(PERMISSION_PROMPT)
@@ -741,6 +749,7 @@ test('projects real production-composed delegation, permission, and Stop lifecyc
   })
   await expectDurableChildStatus(page, PERMISSION_CHILD, 'completed')
   await expectRenderedChildStatus(page, PERMISSION_CHILD, 'completed')
+  await expectRenderedChildStatus(page, TERMINAL_CHILD, 'completed')
 
   await composer.fill(STOP_PROMPT)
   await page.getByRole('button', { name: 'Send message' }).click()
@@ -1316,50 +1325,54 @@ test('recovers a post-fence receipt persistence failure as uncertain after proce
   const { profile } = await app.captureBrandState()
   const storageRoot = join(dirname(profile), 'storage')
 
-  await sendPrompt(
-    page,
-    RELIABLE_FAILURE_PROMPT,
-    'Reliable post-fence source turn completed.',
-    120_000
-  )
-  // Persistence failure suppresses renderer updates. Observe the fault out of band, then
-  // inspect durable bytes without queuing a load behind the intentionally unfinished turn.
-  await expect
-    .poll(() =>
-      readFile(join(storageRoot, 'e2e-handoff-captures', 'post-fence-released'), 'utf8').catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return ''
-          throw error
-        }
-      )
-    )
-    .toBe('released')
   let sessionId: string | undefined
-  await expect
-    .poll(async () => {
-      const directory = join(storageRoot, 'sessions', projectId)
-      const files = await readdir(directory)
-      const file = files.find((name) => name.endsWith('.json'))
-      if (!file) return undefined
-      const { session } = JSON.parse(await readFile(join(directory, file), 'utf8')) as {
-        session: PersistedChatSession
+  try {
+    await sendPrompt(
+      page,
+      RELIABLE_FAILURE_PROMPT,
+      'Reliable post-fence source turn completed.',
+      120_000
+    )
+    await expect
+      .poll(async () => {
+        sessionId ??= await page.evaluate(
+          async (projectId) =>
+            (await window.api.sessions.list()).sessions.find((row) => row.projectId === projectId)
+              ?.id,
+          projectId
+        )
+        if (!sessionId) return undefined
+        const session = await readRawOutcomeSession(app, { projectId, sessionId })
+        const command = session.runtimeContext?.delegatedWork?.messageCommands?.find(
+          ({ requestId }) => requestId === 'e2e-child-post-fence'
+        )
+        return {
+          sessionStatus: session.status,
+          dispatchStarted:
+            command?.receipt.status === 'queued' &&
+            typeof command.receipt.dispatchStartedAt === 'number'
+        }
+      })
+      .toEqual({ sessionStatus: 'running', dispatchStarted: true })
+    expect(sessionId).toEqual(expect.any(String))
+    await expect
+      .poll(async () => readFile(await app.captureMainLog('post-fence-persistence.log'), 'utf8'))
+      .toContain('EACCES')
+    const log = await readFile(await app.captureMainLog('post-fence-persistence.log'), 'utf8')
+    expect(log).toContain(`${sessionId}.json`)
+  } finally {
+    // The runtime may terminate the provider on persistence failure; restoration belongs to the test.
+    const sessionsRoot = join(storageRoot, 'sessions')
+    for (const entry of await readdir(sessionsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const directory = join(sessionsRoot, entry.name)
+      await chmod(directory, 0o700)
+      for (const file of await readdir(directory, { withFileTypes: true })) {
+        if (file.isFile() && file.name.endsWith('.jsonl'))
+          await chmod(join(directory, file.name), 0o600)
       }
-      sessionId = session.id
-      const command = session.runtimeContext?.delegatedWork?.messageCommands?.find(
-        ({ requestId }) => requestId === 'e2e-child-post-fence'
-      )
-      return {
-        sessionStatus: session.status,
-        dispatchStarted:
-          command?.receipt.status === 'queued' &&
-          typeof command.receipt.dispatchStartedAt === 'number'
-      }
-    })
-    .toEqual({ sessionStatus: 'running', dispatchStarted: true })
-  expect(sessionId).toEqual(expect.any(String))
-  const log = await readFile(await app.captureMainLog('post-fence-persistence.log'), 'utf8')
-  expect(log).toContain('EACCES')
-  expect(log).toContain(`${sessionId}.json`)
+    }
+  }
   page = await app.restartAfterCrash()
   await openProjectSession(page, 'Reliable failure window release gate', RELIABLE_FAILURE_PROMPT)
   const messageId = await page.evaluate(
@@ -1493,8 +1506,12 @@ test('stops only the active branch and exposes a retryable partial failure', asy
   await expectDurableChildStatus(page, BRANCH_B_CHILD, 'cancelled')
   await expectDurableChildStatus(page, BRANCH_B_CHILD_TWO, 'running')
   await expect(
-    page.getByRole('alert', { name: /One or more Subagent Attempts could not be stopped/ })
-  ).toContainText('One or more Subagent Attempts could not be stopped.')
+    page.getByRole('status').filter({
+      has: page.getByRole('heading', {
+        name: 'Could not confirm that all subagents stopped.'
+      })
+    })
+  ).toContainText('Could not confirm that all subagents stopped.')
   await page.getByRole('textbox', { name: 'Ask anything' }).fill('Send gate restored after Stop.')
   await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled()
   await expect(page.getByRole('button', { name: 'Stop subagents' })).toBeEnabled()

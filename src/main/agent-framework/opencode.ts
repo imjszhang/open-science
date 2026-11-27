@@ -12,7 +12,7 @@ import {
   type PermissionProfileApplication
 } from '../acp/permission-profile-controller'
 import type { PermissionProfileId } from '../../shared/permission-profiles'
-import { preferredEndpoint } from '../../shared/settings'
+import { preferredEndpoint } from '../../shared/settings-runtime'
 import type { ModelReasoningEffort } from '@aipoch/providers'
 import {
   resolveMessagesBaseUrl,
@@ -20,7 +20,7 @@ import {
   resolveChatReasoningTransport
 } from '@aipoch/providers/protocol'
 import { augmentedPathEnv } from '../settings/shell-path'
-import type { ResolvedProvider } from '../settings/provider-env'
+import { resolveProviderOutputLimit, type ResolvedProvider } from '../settings/provider-env'
 
 import type {
   AgentFramework,
@@ -102,13 +102,18 @@ const OPENCODE_API_KEY_ENV = 'OPENCODE_APP_API_KEY'
 // id, so generate one inside the isolated app-owned config and scope it to Go-backed provider ids.
 const OPENCODE_GO_SESSION_PLUGIN = 'open-science-opencode-go-session.js'
 
+const OPENCODE_ENDPOINT_ORDER = ['chat-completions', 'messages'] as const
+
 // OpenCode rejects a model limit that declares context without output. Keep maxOutputTokens optional
 // in the provider model, but reserve a conservative adapter-only output budget when it is absent so
 // the generated config remains valid and OpenCode can calculate its native compaction threshold.
 const OPENCODE_DEFAULT_OUTPUT_LIMIT = 32_000
 
-const opencodeOutputLimit = (contextWindow: number, configured?: number): number =>
-  Math.min(configured ?? OPENCODE_DEFAULT_OUTPUT_LIMIT, contextWindow)
+const opencodeOutputLimit = (provider: ResolvedProvider): number =>
+  Math.min(
+    resolveProviderOutputLimit(provider) ?? OPENCODE_DEFAULT_OUTPUT_LIMIT,
+    provider.contextWindow ?? Infinity
+  )
 
 const opencodeApiKeyEnv = (provider: ResolvedProvider): string =>
   provider.agentProviderId
@@ -192,8 +197,7 @@ const resolveOpencodeEndpoint = (
   const bareModel = provider.model
   // opencode drives both endpoints; pick the one for this provider (openai wins when it offers both).
   const endpoint =
-    preferredEndpoint(provider.apiEndpoints ?? ['messages'], ['messages', 'chat-completions']) ??
-    'messages'
+    preferredEndpoint(provider.apiEndpoints ?? ['messages'], OPENCODE_ENDPOINT_ORDER) ?? 'messages'
   const { id: defaultProviderId, npm } = OPENCODE_ENDPOINT_PROVIDER[endpoint]
   const providerId = provider.agentProviderId ?? defaultProviderId
   // The @ai-sdk/openai-compatible client appends `/chat/completions` to baseURL, so hand it the
@@ -345,6 +349,14 @@ const buildOpencodeModelConfig = (
   const baseModelWithoutLimit = { ...baseModel }
   delete baseModelWithoutLimit.limit
   const modelCapabilities = buildModelCapabilities(provider, reasoningEffort)
+  const output = opencodeOutputLimit(provider)
+  // Without an input limit, OpenCode v1 uses context minus max output as its compaction
+  // threshold. Raising its process ceiling must not turn that threshold into zero.
+  const input =
+    provider.maxInputTokens ??
+    (output > OPENCODE_DEFAULT_OUTPUT_LIMIT && output === provider.contextWindow
+      ? provider.contextWindow
+      : undefined)
   return {
     ...baseModelWithoutLimit,
     ...modelCapabilities,
@@ -361,8 +373,8 @@ const buildOpencodeModelConfig = (
       : {
           limit: {
             context: provider.contextWindow,
-            ...(provider.maxInputTokens === undefined ? {} : { input: provider.maxInputTokens }),
-            output: opencodeOutputLimit(provider.contextWindow, provider.maxOutputTokens)
+            ...(input === undefined ? {} : { input }),
+            output
           }
         })
   }
@@ -559,7 +571,7 @@ export const createOpencodeFramework = ({
   // generated config's per-model options, so a change must respawn to take effect.
   supportsLiveEffortChange: false,
   // opencode speaks both Anthropic /v1/messages and OpenAI /v1/chat/completions.
-  supportedApiTypes: ['messages', 'chat-completions'],
+  supportedApiTypes: OPENCODE_ENDPOINT_ORDER,
 
   spawn(input: AgentSpawnInput): ChildProcessWithoutNullStreams {
     return spawnOpenCodeProcess(input, 'acp', { platform, sourceEnv, spawnProcess })
@@ -576,6 +588,15 @@ export const createOpencodeFramework = ({
     const v2PluginDir = ctx.nativeVersion?.startsWith('2.')
       ? join(opencodeDir, 'open-science-v2')
       : undefined
+    // OpenCode 1.x independently clamps requests to 32k, even with a higher model limit.
+    // Raise its process ceiling only as far as the configured catalog needs; each model still
+    // supplies its own limit. OpenCode 2.x handles output limits per model.
+    const runtimeOutputLimit = v2PluginDir
+      ? undefined
+      : opencodeModelCatalog(provider, ctx.reasoningEffort, ctx.providerModelCatalog).reduce(
+          (limit, entry) => Math.max(limit, opencodeOutputLimit(entry.provider)),
+          OPENCODE_DEFAULT_OUTPUT_LIMIT
+        )
     const configFiles: NonNullable<AgentModelConfig['configFiles']> = [
       { path: configPath, content: '' },
       {
@@ -642,6 +663,9 @@ export const createOpencodeFramework = ({
       env: {
         XDG_CONFIG_HOME: configHome,
         XDG_DATA_HOME: dataHome,
+        ...(runtimeOutputLimit !== undefined && runtimeOutputLimit > OPENCODE_DEFAULT_OUTPUT_LIMIT
+          ? { OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: String(runtimeOutputLimit) }
+          : {}),
         // Redirect opencode's Global.Path.home (= `OPENCODE_TEST_HOME ?? os.homedir()`) to an app-owned,
         // empty dir so the user's `~/.opencode` cannot inject config/providers/permissions — the last
         // non-repo override surface left after OPENCODE_DISABLE_PROJECT_CONFIG closes project config. This

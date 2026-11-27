@@ -90,6 +90,9 @@ export type {
   LoadSessionRequest,
   RetryRuntimeTerminalCommitRequest,
   OpenSessionRecoveryFolderRequest,
+  RenameSessionRequest,
+  SetSessionPinnedRequest,
+  SessionMetadataReceipt,
   DeleteSessionRequest,
   DeleteSessionRecoveryFileRequest,
   SessionDeletionResult,
@@ -105,6 +108,10 @@ export {
   deleteSessionRecoveryFileRequestSchema,
   SESSION_RECOVERY_COMPUTE_JOBS_ERROR,
   editSessionDetailsRequestSchema,
+  renameSessionRequestSchema,
+  setSessionPinnedRequestSchema,
+  sessionMetadataReceiptSchema,
+  sessionMetadataReceipt,
   SessionDeletionCommittedError,
   sessionDeletionResultSchema,
   updateSessionArchiveRequestSchema,
@@ -130,18 +137,22 @@ export {
   INTERRUPTED_SESSION_ERROR,
   INTERRUPTED_TURN_ERROR,
   normalizeSessionAfterRestore,
-  rearmUnacceptedElicitationContinuations
+  rearmUnacceptedElicitationContinuations,
+  resolveRestorablePermissionToolAuthority
 } from './session-persistence/restore'
 export {
   isReviewerCorrectionAttribution,
   isComputeJobCompletionAttribution,
   isAgentResultDeliveryAttribution,
+  isScheduledWakeAttribution,
   sanitizeMessageAttribution,
+  sanitizeMessage,
   sanitizeMessagePresentation,
   isComputeJobCompletionPresentation
 } from './session-persistence/message-codec'
 export { sanitizeToolActivity, sanitizeActivityGroup } from './session-persistence/tool-activity'
 export {
+  sanitizeArtifact,
   sanitizeMessageParts,
   sanitizeSessionReferences,
   sanitizeMessageImages,
@@ -168,6 +179,7 @@ export {
   isInheritedForkTurn,
   isTurnAnchor,
   latestTurnAnchor,
+  latestTurnPromptIds,
   turnAnchorInterval
 } from './session-persistence/turn-anchor'
 export type { TurnOutcome } from './session-persistence/turn-outcome'

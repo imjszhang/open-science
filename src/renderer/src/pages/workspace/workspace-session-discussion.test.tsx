@@ -1,11 +1,16 @@
-import { researchDraftKey } from './research-draft-identity'
 // @vitest-environment jsdom
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useNavigationStore } from '@/stores/navigation-store'
 import { useSessionReplayStore } from '@/stores/session-replay-store'
 import { usePreviewWorkbenchStore } from '@/stores/preview-workbench-store'
+import {
+  availableDraftAnnotations,
+  configureComposerDraftStorage,
+  revokeComposerDraftStorage
+} from './composer-draft-storage'
 import { FOCUS_COMPOSER_EVENT } from './composer-focus-events'
+import { openDiscussionDraft } from './workspace-session-actions'
 import { useWorkspaceSessionDiscussion } from './workspace-session-discussion'
 import {
   createSessionDiscussionAnnotation,
@@ -16,10 +21,7 @@ import { createInitialSessionState, useSessionStore } from '@/stores/session-sto
 import { useProjectStore } from '@/stores/project-store'
 import { createLinearConversationGraph } from '../../../../shared/conversation-graph'
 import type { ComposerDoc } from './composer/composer-doc'
-import {
-  saveSessionDiscussionSnapshotRequestSchema,
-  type SessionDiscussionSnapshot
-} from '../../../../shared/session-replay'
+import type { SessionDiscussionSnapshot } from '../../../../shared/session-replay'
 
 const context: SessionDiscussionCapture = {
   projectId: 'p',
@@ -91,6 +93,43 @@ afterEach(() => {
 })
 
 describe('durable step-scoped Ask snapshots', () => {
+  it.each(['missing', 'deleted'] as const)(
+    'checks a restored draft before sending when the source is %s',
+    async (sourceStatus) => {
+      configureComposerDraftStorage('scope')
+      try {
+        const sourceSessionId = 'import-removed'
+        const annotation = createSessionDiscussionAnnotation(
+          { ...context, sourceSessionId },
+          'snapshot'
+        )!
+        const lookup = deferred<{ sourceStatus: typeof sourceStatus }>()
+        const get = vi.fn(() => lookup.promise)
+        vi.stubGlobal('api', { sessionReplay: { get } })
+        const { result } = renderHook(() =>
+          useWorkspaceSessionDiscussion({
+            draftKey: 'new:p',
+            editable: true,
+            composer: {
+              lifecycle: { discussionDraftConflict: () => false },
+              view: { doc: doc('Keep my question'), annotations: [annotation] },
+              actions: { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
+            }
+          })
+        )
+        expect(result.current).toBe(true)
+        expect(get).toHaveBeenCalledWith({ projectId: 'p', sourceSessionId })
+        await act(async () => lookup.resolve({ sourceStatus }))
+        expect(result.current).toBe(false)
+        expect(availableDraftAnnotations([annotation])).toEqual(
+          sourceStatus === 'deleted' ? [] : [annotation]
+        )
+      } finally {
+        revokeComposerDraftStorage()
+      }
+    }
+  )
+
   it('clears an unavailable-evidence error after a successful retry without replacing the draft', async () => {
     const saveSelectionSnapshot = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
@@ -100,7 +139,11 @@ describe('durable step-scoped Ask snapshots', () => {
       useWorkspaceSessionDiscussion({
         draftKey: 'target',
         editable: true,
-        composer: { view: { doc: draft, annotations: [] }, actions }
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: draft, annotations: [] },
+          actions
+        }
       })
     )
     act(() => useSessionReplayStore.getState().ask({ ...context, evidence: [] }, destination))
@@ -114,110 +157,35 @@ describe('durable step-scoped Ask snapshots', () => {
     expect(actions.setError).toHaveBeenLastCalledWith(null)
   })
 
-  it('delivers a pending Ask only to its matching research draft while keeping ordinary drafts untouched', async () => {
-    const source = {
-      sourceProjectId: 'target-project',
-      sourceSessionId: 'source',
-      sourceImportId: 'import',
-      sourceTitle: 'Study'
-    }
-    const draftKey = researchDraftKey(source)
-    useSessionStore.getState().clearSelection()
+  it('strips renderer inspection state before the Ask snapshot crosses IPC', async () => {
     const saveSelectionSnapshot = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
     const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
-    const { rerender } = renderHook(
-      ({ key }) =>
-        useWorkspaceSessionDiscussion({
-          draftKey: key,
-          editable: true,
-          composer: { view: { doc: doc('Question'), annotations: [] }, actions }
-        }),
-      { initialProps: { key: 'new:target-project' } }
-    )
-    act(() =>
-      useSessionReplayStore
-        .getState()
-        .ask(context, { projectId: 'target-project', draftKey, navigationRevision: 1 })
-    )
-    expect(saveSelectionSnapshot).not.toHaveBeenCalled()
-    rerender({ key: draftKey })
-    await waitFor(() => expect(actions.addAnnotation).toHaveBeenCalledOnce())
-    expect(saveSelectionSnapshot).toHaveBeenCalledOnce()
-  })
-
-  it('reentering a linked research draft restores typing focus and preserves its chosen step without another snapshot', () => {
-    useSessionStore.getState().clearSelection()
-    const saveSelectionSnapshot = vi.fn()
-    vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
-    const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
-    const existing = createSessionDiscussionAnnotation(context, 'frozen-step')!
-    const draftKey = 'new-research:source'
-    const draft = doc('Explain this exact step')
-    const editor = document.createElement('input')
-    const sidebar = document.createElement('button')
-    document.body.append(editor, sidebar)
-    const focus = vi.fn(() => editor.focus())
-    window.addEventListener(FOCUS_COMPOSER_EVENT, focus)
-    try {
-      renderHook(() =>
-        useWorkspaceSessionDiscussion({
-          draftKey,
-          editable: true,
-          composer: { view: { doc: draft, annotations: [existing] }, actions }
-        })
-      )
-      sidebar.focus()
-      act(() =>
-        useSessionReplayStore
-          .getState()
-          .ask(
-            { ...context, scope: 'session' },
-            { projectId: 'target-project', draftKey, onlyIfUnlinked: true, navigationRevision: 1 }
-          )
-      )
-      expect(document.activeElement).toBe(editor)
-      expect(focus).toHaveBeenCalledOnce()
-      expect(saveSelectionSnapshot).not.toHaveBeenCalled()
-      expect(actions.addAnnotation).not.toHaveBeenCalled()
-      expect(actions.changeDoc).not.toHaveBeenCalled()
-      expect(useSessionStore.getState().selectedSessionId).toBeUndefined()
-      expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['target'])
-      expect(useSessionReplayStore.getState().pendingDiscussion).toBeUndefined()
-    } finally {
-      window.removeEventListener(FOCUS_COMPOSER_EVENT, focus)
-      editor.remove()
-      sidebar.remove()
-    }
-  })
-
-  it('does not append a delayed research reference after switching between two unsent research drafts', async () => {
-    useSessionStore.getState().clearSelection()
-    const gate = deferred<void>()
-    const saveSelectionSnapshot = vi.fn(() => gate.promise)
-    vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
-    const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
-    const { rerender } = renderHook(
-      ({ key }) =>
-        useWorkspaceSessionDiscussion({
-          draftKey: key,
-          editable: true,
-          composer: { view: { doc: doc('Question'), annotations: [] }, actions }
-        }),
-      { initialProps: { key: 'research-a' } }
-    )
-    act(() =>
-      useSessionReplayStore.getState().ask(context, {
-        projectId: 'target-project',
-        draftKey: 'research-a',
-        navigationRevision: 1
+    renderHook(() =>
+      useWorkspaceSessionDiscussion({
+        draftKey: 'target',
+        editable: true,
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Why?'), annotations: [] },
+          actions
+        }
       })
     )
-    await waitFor(() => expect(saveSelectionSnapshot).toHaveBeenCalledOnce())
-    rerender({ key: 'research-b' })
-    await act(async () => gate.resolve())
-    expect(actions.addAnnotation).not.toHaveBeenCalled()
-    expect(actions.changeDoc).not.toHaveBeenCalled()
+    act(() =>
+      useSessionReplayStore.getState().ask(
+        {
+          ...context,
+          notebookInspection: { open: true },
+          stepInspection: { tab: 'output' }
+        } as SessionDiscussionCapture & { notebookInspection: unknown; stepInspection: unknown },
+        destination
+      )
+    )
+    await waitFor(() => expect(saveSelectionSnapshot).toHaveBeenCalledTimes(1))
+    const saved = saveSelectionSnapshot.mock.calls[0][0].context
+    expect(saved).not.toHaveProperty('notebookInspection')
+    expect(saved).not.toHaveProperty('stepInspection')
   })
 
   it('saves every visible reference before adding an annotation and retains typing during storage', async () => {
@@ -225,22 +193,28 @@ describe('durable step-scoped Ask snapshots', () => {
     const saveSelectionSnapshot = vi.fn().mockReturnValue(gate.promise)
     vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
     const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
-    const { rerender } = renderHook(
+    const { rerender, result } = renderHook(
       ({ text }) =>
         useWorkspaceSessionDiscussion({
           draftKey: 'target',
           editable: true,
-          composer: { view: { doc: doc(text), annotations: [] }, actions }
+          composer: {
+            lifecycle: { discussionDraftConflict: () => false },
+            view: { doc: doc(text), annotations: [] },
+            actions
+          }
         }),
       { initialProps: { text: 'Why?' } }
     )
     act(() => useSessionReplayStore.getState().ask(context, destination))
     await waitFor(() => expect(saveSelectionSnapshot).toHaveBeenCalledTimes(1))
+    expect(result.current).toBe(true)
     expect(saveSelectionSnapshot.mock.calls[0][0].context.evidence).toHaveLength(108)
     expect(actions.addAnnotation).not.toHaveBeenCalled()
     rerender({ text: 'Why? Preserve my newer explanation.' })
     await act(async () => gate.resolve())
     await waitFor(() => expect(actions.addAnnotation).toHaveBeenCalledTimes(1))
+    expect(result.current).toBe(false)
     const annotation = actions.addAnnotation.mock.calls[0][0]
     expect(replayAnnotationTarget(annotation)?.contextId).toBe(
       saveSelectionSnapshot.mock.calls[0][0].context.id
@@ -267,7 +241,11 @@ describe('durable step-scoped Ask snapshots', () => {
         useWorkspaceSessionDiscussion({
           draftKey: 'target',
           editable: true,
-          composer: { view: { doc: doc('Explain this'), annotations: [] }, actions }
+          composer: {
+            lifecycle: { discussionDraftConflict: () => false },
+            view: { doc: doc('Explain this'), annotations: [] },
+            actions
+          }
         })
       )
       act(() => useSessionReplayStore.getState().ask(context, destination))
@@ -284,6 +262,50 @@ describe('durable step-scoped Ask snapshots', () => {
     }
   })
 
+  it('opens a project draft when Ask is clicked while the selected child is still pending', () => {
+    useSessionStore.setState((state) => ({
+      sessions: state.sessions.map((row) => ({
+        ...row,
+        parentSessionId: context.sourceSessionId,
+        isPending: true
+      }))
+    }))
+    const secondStep = { ...context, projectId: destination.projectId, stepId: 'second' }
+    expect(openDiscussionDraft(secondStep, true)).toBe(true)
+    expect(useSessionStore.getState().selectedSessionId).toBeUndefined()
+    expect(useSessionReplayStore.getState().discussionDestination?.sessionId).toBeUndefined()
+    expect(useSessionReplayStore.getState().pendingDiscussion?.stepId).toBe('second')
+  })
+
+  it('does not attach a delayed snapshot when its destination is pending at completion', async () => {
+    const gate = deferred<void>()
+    const saveSelectionSnapshot = vi.fn(() => gate.promise)
+    vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
+    const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
+    renderHook(() =>
+      useWorkspaceSessionDiscussion({
+        draftKey: 'target',
+        editable: true,
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Keep my question'), annotations: [] },
+          actions
+        }
+      })
+    )
+    act(() => useSessionReplayStore.getState().ask(context, destination))
+    await waitFor(() => expect(saveSelectionSnapshot).toHaveBeenCalledOnce())
+    act(() =>
+      useSessionStore.setState((state) => ({
+        sessions: state.sessions.map((row) => ({ ...row, isPending: true }))
+      }))
+    )
+    await act(async () => gate.resolve())
+    expect(actions.addAnnotation).not.toHaveBeenCalled()
+    expect(actions.changeDoc).not.toHaveBeenCalled()
+    expect(useSessionReplayStore.getState().pendingDiscussion).toBeUndefined()
+  })
+
   it('discards a stale insertion without writing into a different draft after navigation', async () => {
     const gate = deferred<void>()
     vi.stubGlobal('api', {
@@ -294,7 +316,11 @@ describe('durable step-scoped Ask snapshots', () => {
       useWorkspaceSessionDiscussion({
         draftKey: 'target',
         editable: true,
-        composer: { view: { doc: doc('Why?'), annotations: [] }, actions }
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Why?'), annotations: [] },
+          actions
+        }
       })
     )
     act(() => useSessionReplayStore.getState().ask(context, destination))
@@ -317,7 +343,11 @@ describe('durable step-scoped Ask snapshots', () => {
       useWorkspaceSessionDiscussion({
         draftKey: 'target',
         editable: true,
-        composer: { view: { doc: doc('Why?'), annotations: [] }, actions }
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Why?'), annotations: [] },
+          actions
+        }
       })
     )
     const annotation = createSessionDiscussionAnnotation(context, 'context-id')!
@@ -341,7 +371,11 @@ describe('durable step-scoped Ask snapshots', () => {
       useWorkspaceSessionDiscussion({
         draftKey: 'target',
         editable: true,
-        composer: { view: { doc: doc('Why?'), annotations: [] }, actions }
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Why?'), annotations: [] },
+          actions
+        }
       })
     )
     const annotation = createSessionDiscussionAnnotation(context, 'context-id')!
@@ -353,7 +387,8 @@ describe('durable step-scoped Ask snapshots', () => {
       expect.objectContaining({
         projectId: 'target-project',
         replaySourceProjectId: 'p',
-        replaySourceSessionId: 'source'
+        replaySourceSessionId: 'source',
+        title: context.sourceTitle
       })
     )
     expect(consumeReplaySeek('p', 'source')).toMatchObject({
@@ -389,7 +424,11 @@ describe('durable step-scoped Ask snapshots', () => {
       useWorkspaceSessionDiscussion({
         draftKey: 'target',
         editable: true,
-        composer: { view: { doc: doc('Keep my draft'), annotations: [] }, actions }
+        composer: {
+          lifecycle: { discussionDraftConflict: () => false },
+          view: { doc: doc('Keep my draft'), annotations: [] },
+          actions
+        }
       })
     )
     act(() => useSessionReplayStore.getState().ask(context, destination))
@@ -421,6 +460,7 @@ describe('durable step-scoped Ask snapshots', () => {
         draftKey: 'new:target-project',
         editable: true,
         composer: {
+          lifecycle: { discussionDraftConflict: () => false },
           view: { doc: { nodes: [{ type: 'text', text: 'Already typing' }] }, annotations: [] },
           actions
         }
@@ -461,54 +501,4 @@ describe('durable step-scoped Ask snapshots', () => {
     expect(useSessionStore.getState().selectedSessionId).toBeUndefined()
     expect(useSessionStore.getState().sessions).toHaveLength(1)
   })
-})
-
-it('saves inspected evidence through the unchanged strict native snapshot contract', async () => {
-  const saveSelectionSnapshot = vi.fn(async (request: unknown) => {
-    saveSessionDiscussionSnapshotRequestSchema.parse(request)
-  })
-  vi.stubGlobal('api', { sessionReplay: { saveSelectionSnapshot } })
-  const actions = { changeDoc: vi.fn(), addAnnotation: vi.fn(), setError: vi.fn() }
-  renderHook(() =>
-    useWorkspaceSessionDiscussion({
-      draftKey: 'target',
-      editable: true,
-      composer: { view: { doc: doc('Explain this run'), annotations: [] }, actions }
-    })
-  )
-  const inspected: SessionDiscussionCapture = {
-    ...context,
-    stepOffsetMs: 50000,
-    recordedAt: 55000,
-    phase: 'result',
-    notebookInspection: { runId: 'saved-run', timeMs: 50000 },
-    records: [
-      {
-        id: 'notebook-run:saved-run',
-        scope: 'step',
-        title: 'Saved run',
-        text: 'EXACT SAVED OUTPUT',
-        status: 'recorded',
-        truncated: false
-      }
-    ],
-    evidence: [
-      { kind: 'notebook-run', id: 'saved-run', projectId: 'p', sessionId: 'source', part: 'record' }
-    ]
-  }
-  act(() => useSessionReplayStore.getState().ask(inspected, destination))
-  await waitFor(() => expect(actions.addAnnotation).toHaveBeenCalledOnce())
-  expect(saveSelectionSnapshot.mock.calls[0][0]).toMatchObject({
-    context: {
-      stepOffsetMs: 50000,
-      recordedAt: 55000,
-      phase: 'result',
-      records: inspected.records,
-      evidence: inspected.evidence
-    }
-  })
-  expect(
-    (saveSelectionSnapshot.mock.calls[0][0] as { context: unknown }).context
-  ).not.toHaveProperty('notebookInspection')
-  expect(actions.setError).toHaveBeenLastCalledWith(null)
 })

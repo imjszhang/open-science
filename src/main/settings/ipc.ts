@@ -1,5 +1,6 @@
+import { readSourceLinkImage, readSourceLinkMetadata } from './source-link-metadata'
 import type { AddSkillSourceRequest, RemoveSkillSourceRequest } from '../../shared/skill-sources'
-import type { SetSemanticScholarCredentialRequest } from '../../shared/settings'
+import type { LabCheckRequest, SetLabServerRequest } from '../../shared/lab'
 import type { SettingsFileCommands } from './file-commands'
 import { callerContextForEvent } from '../caller-context'
 import { callerLeaseForEvent } from '../caller-lifecycle'
@@ -24,6 +25,7 @@ import {
   type ScanRepoRequest,
   type InstallClaudeRequest,
   type InstallCodeBuddyRequest,
+  type InstallPiRequest,
   type InstallCodexRequest,
   type InstallOpencodeRequest,
   type ClaudeInstallEvent,
@@ -58,6 +60,7 @@ import {
   type SetShowNotificationContentRequest,
   type SetProjectFilesFilterRequest,
   type SetReasoningEffortRequest,
+  type SetPromptOptimizationModelRequest,
   type SetReviewerModelRequest,
   type SetSessionDetailsModelRequest,
   type SetSubagentModelRequest,
@@ -158,6 +161,9 @@ const registerSettingsIpcHandlers = ({
   ipcMainHandle('settings:install-codebuddy', (_event, request: InstallCodeBuddyRequest) =>
     snapshotCommits.projectAfter(service.installCodeBuddy(request, broadcastInstallEvent))
   )
+  ipcMainHandle('settings:install-pi', (_event, request: InstallPiRequest) =>
+    snapshotCommits.projectAfter(service.installPi(request, broadcastInstallEvent))
+  )
   ipcMainHandle('settings:install-codex', (_event, request: InstallCodexRequest) =>
     snapshotCommits.projectAfter(service.installCodex(request, broadcastInstallEvent))
   )
@@ -182,6 +188,9 @@ const registerSettingsIpcHandlers = ({
     snapshotCommits.currentSnapshotAfter(
       workflows.runtime.uninstallRuntime('uninstallCodeBuddy', 'codebuddy')
     )
+  )
+  ipcMainHandle('settings:uninstall-pi', () =>
+    snapshotCommits.currentSnapshotAfter(workflows.runtime.uninstallRuntime('uninstallPi', 'pi'))
   )
 
   ipcMainHandle('settings:uninstall-codex', () =>
@@ -226,6 +235,13 @@ const registerSettingsIpcHandlers = ({
     const configuration = readReviewerModel(request)
     return snapshotCommits.currentSnapshotAfter(service.setReviewerModel(configuration))
   })
+  ipcMainHandle(
+    'settings:set-prompt-optimization-model',
+    async (_event, request: SetPromptOptimizationModelRequest) =>
+      snapshotCommits.currentSnapshotAfter(
+        service.setPromptOptimizationModel(readSubagentModel(request))
+      )
+  )
   ipcMainHandle(
     'settings:set-session-details-model',
     async (_event, request: SetSessionDetailsModelRequest) => {
@@ -304,13 +320,19 @@ const registerSettingsIpcHandlers = ({
     }
   )
   ipcMainHandle('settings:save-validated-provider', (_event, request: UpsertProviderRequest) =>
-    snapshotCommits.projectAfter(workflows.runtime.saveValidatedProvider(request))
+    snapshotCommits.projectAfter(
+      workflows.runtime.saveValidatedProvider({ ...request, allowInsecureHttp: true })
+    )
   )
   ipcMainHandle('settings:validate-provider', (_event, request: ValidateProviderRequest) =>
-    snapshotCommits.projectAfter(service.validateProvider(request))
+    snapshotCommits.projectAfter(service.validateProvider({ ...request, allowInsecureHttp: true }))
   )
-  ipcMainHandle('settings:cancel-codex-login', () => service.cancelCodexLogin())
-  ipcMainHandle('settings:cancel-claude-login', () => service.cancelClaudeLogin())
+  ipcMainHandle('settings:cancel-codex-login', (_event, signInInstallId?: string) =>
+    service.cancelCodexLogin(signInInstallId)
+  )
+  ipcMainHandle('settings:cancel-claude-login', (_event, signInInstallId?: string) =>
+    service.cancelClaudeLogin(signInInstallId)
+  )
   ipcMainHandle('settings:login-shared-claude', () =>
     snapshotCommits.projectAfter(workflows.runtime.loginClaudeShared())
   )
@@ -331,6 +353,14 @@ const registerSettingsIpcHandlers = ({
   ipcMainHandle('settings:logout-isolated-claude', () =>
     snapshotCommits.projectAfter(workflows.runtime.logoutIsolatedClaude())
   )
+  ipcMainHandle('settings:codebuddy-account', (_event, request) => {
+    const result = workflows.runtime.codeBuddyAccount(request)
+    return request?.action === 'login' ||
+      request?.action === 'logout' ||
+      request?.action === 'refresh'
+      ? snapshotCommits.projectAfter(result)
+      : result
+  })
   ipcMainHandle('settings:login-isolated-codex', () =>
     snapshotCommits.projectAfter(workflows.runtime.loginIsolatedCodex())
   )
@@ -345,10 +375,30 @@ const registerSettingsIpcHandlers = ({
   ipcMainHandle('settings:logout-xai-oauth', () =>
     snapshotCommits.currentSnapshotAfter(workflows.runtime.logoutXaiOAuth())
   )
+  ipcMainHandle('settings:lab-set-server', (_event, request: SetLabServerRequest) =>
+    snapshotCommits.projectAfter(service.setLabServer(request))
+  )
+  ipcMainHandle('settings:lab-check', (_event, request?: LabCheckRequest) =>
+    snapshotCommits.projectAfter(service.checkLab(request))
+  )
+  ipcMainHandle('settings:lab-begin-login', () =>
+    snapshotCommits.projectAfter(service.beginLabLogin())
+  )
+  ipcMainHandle('settings:lab-wait-login', () =>
+    snapshotCommits.projectAfter(service.waitLabLogin())
+  )
+  ipcMainHandle('settings:lab-cancel-login', () =>
+    snapshotCommits.projectAfter(service.cancelLabLogin())
+  )
+  ipcMainHandle('settings:lab-refresh', () => snapshotCommits.projectAfter(service.refreshLab()))
+  ipcMainHandle('settings:lab-logout', () => snapshotCommits.projectAfter(service.logoutLab()))
   ipcMainHandle(
     'settings:refresh-provider-models',
     (_event, request: RefreshProviderModelsRequest) =>
       snapshotCommits.projectAfter(workflows.runtime.refreshProviderModels(request))
+  )
+  ipcMainHandle('settings:add-onboarding-kilo-provider', () =>
+    snapshotCommits.currentSnapshotAfter(service.addOnboardingKiloProvider())
   )
   ipcMainHandle('settings:mark-onboarding-complete', () =>
     snapshotCommits.currentSnapshotAfter(service.markOnboardingComplete())
@@ -360,6 +410,10 @@ const registerSettingsIpcHandlers = ({
     (_event, request: PrivateDestinationRequest) =>
       service.reviewNotebookPrivateDestination(request)
   )
+  ipcMainHandle('settings:get-source-link-metadata', (_event, url: string) =>
+    readSourceLinkMetadata(url)
+  )
+  ipcMainHandle('settings:get-source-link-image', (_event, url: string) => readSourceLinkImage(url))
   ipcMainHandle('settings:get-notebook-network-status', () => service.getNotebookNetworkStatus())
   ipcMainHandle('settings:get-wsl2-bash-preview-status', () => service.getWsl2BashPreviewStatus())
   ipcMainHandle('settings:get-wsl-setup-status', () => service.getWslSetupStatus())
@@ -540,6 +594,14 @@ const registerSettingsIpcHandlers = ({
   ipcMainHandle('settings:set-ncbi-credentials', (_event, request: SetNcbiCredentialsRequest) =>
     workflows.connectors.setNcbiCredentials(request)
   )
+  ipcMainHandle('settings:test-image-model', (_event, request) => service.imageModels.test(request))
+  ipcMainHandle('settings:refresh-image-model-catalog', (_event, request) =>
+    service.imageModels.refreshCatalog(request)
+  )
+  ipcMainHandle('settings:get-image-models', () => service.imageModels.snapshot())
+  ipcMainHandle('settings:update-image-models', (_event, request) =>
+    service.imageModels.mutate(request)
+  )
   ipcMainHandle('settings:get-classification', () => service.classification.snapshot())
   ipcMainHandle('settings:update-classification', (_event, request) =>
     service.classification.mutate(request)
@@ -579,11 +641,6 @@ const registerSettingsIpcHandlers = ({
     'settings:disconnect-device-credential',
     (_event, request: DeviceCredentialAuthenticationRequest) =>
       workflows.connectors.disconnectDeviceCredential(request)
-  )
-  ipcMainHandle(
-    'settings:set-semantic-scholar-credential',
-    (_event, request: SetSemanticScholarCredentialRequest) =>
-      workflows.connectors.setSemanticScholarCredential(request)
   )
   ipcMainHandle(
     'settings:set-openalex-credential',

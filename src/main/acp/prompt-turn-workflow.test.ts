@@ -1,5 +1,5 @@
 import { AuthorizedDirectoryNotices } from '../local-fs/authorized-directories'
-import type { ActiveSession, PromptResponse } from '@agentclientprotocol/sdk'
+import type { ActiveSession, ClientConnection, PromptResponse } from '@agentclientprotocol/sdk'
 import { rmSync } from 'node:fs'
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,8 +8,9 @@ import { pathToFileURL } from 'node:url'
 import { describe, expect, it, vi, type Mock } from 'vitest'
 
 import type { AcpPromptRequest } from '../../shared/acp'
+import { NotebookExecutionIntent, withNotebookExecutionIntent } from '../notebook/execution-intent'
 import type { ActivePlanProjection } from '../../shared/session-plan/contract'
-import { opencodeFramework } from '../agent-framework'
+import { getAgentFramework, opencodeFramework } from '../agent-framework'
 import type { ArtifactTurnHandle } from './artifact-turn-owner'
 import type { AcpBackendGenerationView } from './backend-generation-owner'
 import type { ContextWindowTurnHandle } from './context-usage-tracker'
@@ -22,6 +23,8 @@ import { AcpSessionAggregate } from './session-aggregate'
 import { AcpSessionInteractionOwner } from './session-interaction-owner'
 import type { TurnSkillHandle } from './turn-skill-owner'
 
+import { taskRunTracing } from './task-run-tracing'
+
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void }
 type Harness = {
   admitPlan: Mock<AcpPromptTurnWorkflowOptions['plan']['admit']>
@@ -30,7 +33,7 @@ type Harness = {
     promptMessageIdFor: Mock<AcpPromptTurnWorkflowOptions['artifacts']['promptMessageIdFor']>
     publish: Mock<AcpPromptTurnWorkflowOptions['artifacts']['publish']>
     dispose: Mock<AcpPromptTurnWorkflowOptions['artifacts']['dispose']>
-    publicationCount: Mock<AcpPromptTurnWorkflowOptions['artifacts']['publicationCount']>
+    sealForPublication: Mock<AcpPromptTurnWorkflowOptions['artifacts']['sealForPublication']>
   }
   authorize: Mock<AcpPromptTurnWorkflowOptions['skills']['authorize']>
   context: ContextWindowTurnHandle
@@ -51,6 +54,7 @@ type Harness = {
   }
   finalizer: Mock<AcpPromptOutcomeFinalizer['finalize']>
   interactions: {
+    isCancellationAccepted: Mock<AcpSessionInteractionOwner['isCancellationAccepted']>
     current: Mock<AcpSessionInteractionOwner['current']>
     reservePrompt: Mock<AcpSessionInteractionOwner['reservePrompt']>
     activatePrompt: Mock<AcpSessionInteractionOwner['activatePrompt']>
@@ -99,9 +103,10 @@ const skillHandle = (kind: 'continue' | 'reload' = 'continue'): TurnSkillHandle 
 
 const backend: AcpBackendGenerationView = {
   framework: opencodeFramework,
-  session: { model: 'test-model', modelRequired: false },
+  providerName: 'Example Provider',
+  session: { model: 'transport/test-model', modelRequired: false },
   prompt: { systemPromptAppends: [] },
-  context: { supportsImageInput: false },
+  context: { model: 'test-model', supportsImageInput: false },
   adapter: { nativeMcpEnabled: true, bridgeMcpAliasesEnabled: false }
 }
 
@@ -136,6 +141,8 @@ const planProjection = (): ActivePlanProjection => ({
 
 const createHarness = (
   input: {
+    connection?: () => ClientConnection
+    resolveProjectTracing?: (projectId: string) => Promise<boolean>
     authorizedDirectories?: AcpPromptTurnWorkflowOptions['environment']['authorizedDirectories']
     serialization?: AcpPromptTurnWorkflowOptions['serialization']
     planPause?: Partial<AcpPromptTurnWorkflowOptions['plan']>
@@ -192,6 +199,7 @@ const createHarness = (
     }
   }))
   const interactions: Harness['interactions'] = {
+    isCancellationAccepted: vi.fn(owner.isCancellationAccepted.bind(owner)),
     current: vi.fn((sessionId: string) => owner.current(sessionId)),
     reservePrompt: vi.fn((request: Parameters<typeof owner.reservePrompt>[0]) => {
       journal.push('reserve')
@@ -269,7 +277,7 @@ const createHarness = (
     if (input.execute) return input.execute(request)
     request.onAccepted()
     const response: PromptResponse = { stopReason: 'end_turn' }
-    request.captureStop()
+    request.captureStop({ stopReason: 'end_turn' })
     return { kind: 'stopped' as const, response, facts: {} }
   })
   const finalizer: Harness['finalizer'] = vi.fn(async (handles, outcome) => {
@@ -293,7 +301,7 @@ const createHarness = (
     dispose: vi.fn(async () => {
       journal.push('artifact:dispose')
     }),
-    publicationCount: vi.fn(() => 1)
+    sealForPublication: vi.fn(async () => 'ready' as const)
   }
   const permission = { clearCorrelationsForSession: vi.fn() }
   const contextUsage = { reconcileUsed: vi.fn(() => true) }
@@ -335,6 +343,7 @@ const createHarness = (
     contextUsage,
     providerReconnectPending: input.providerReconnectPending ?? (() => false),
     environment: {
+      connection: input.connection,
       authorizedDirectories: input.authorizedDirectories,
       backend: () => runtimeBackend,
       tooling: () => ({ artifacts: true, notebook: true, skillImport: true }),
@@ -359,6 +368,7 @@ const createHarness = (
     permission,
     finalization,
     currentCwd: () => '/default',
+    resolveProjectTracing: input.resolveProjectTracing,
     resolveProjectId: () => 'project-1',
     prepareContinuationReplay: vi.fn<AcpPromptTurnWorkflowOptions['prepareContinuationReplay']>(
       async () => ({ historyPreamble: 'durable history' })
@@ -409,6 +419,75 @@ const request = (sessionId = 's1'): AcpPromptRequest => ({
   text: 'analyze',
   forcedSkillIds: ['research'],
   provenanceContext: { promptMessageId: 'message-1' }
+})
+
+describe('Task Run tracing authority', () => {
+  it('uses only the Task-owned turn marker and consults Project settings on the next turn', async () => {
+    const query = vi.fn(async () => ({ ready: true }))
+    const resolveProjectTracing = vi.fn(async () => false)
+    const harness = createHarness({
+      backend: { ...backend, framework: getAgentFramework('open-science-agent') },
+      connection: () => ({ agent: { request: query } }) as unknown as ClientConnection,
+      resolveProjectTracing,
+      finalize: (handles, outcome) => new AcpPromptOutcomeFinalizer().finalize(handles, outcome)
+    })
+    const traced = { ...request(), [taskRunTracing]: true }
+    const task = { kind: 'user', runtimeReviewOwner: 'task' } as const
+    await harness.workflow.run(traced, task)
+    expect(harness.executor.mock.calls[0][0].authorizeHarnessTracing).toBe(true)
+    await harness.workflow.run({ ...request(), ...{ otelTraces: true } }, task)
+    await harness.workflow.run(traced, { kind: 'user', runtimeReviewOwner: 'renderer' })
+    for (const [input] of harness.executor.mock.calls.slice(1)) {
+      const authorize = input.authorizeHarnessTracing
+      expect(typeof authorize === 'function' && (await authorize())).toBe(false)
+    }
+    expect(query).toHaveBeenCalledOnce()
+    expect(resolveProjectTracing).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['superseded', 'cancelled'])(
+    'rejects admission when tracing readiness is pending and the turn is %s',
+    async (ending) => {
+      const ready = deferred<{ ready: boolean }>()
+      const query = vi.fn(() => ready.promise)
+      const harness = createHarness({
+        backend: { ...backend, framework: getAgentFramework('open-science-agent') },
+        connection: () => ({ agent: { request: query } }) as unknown as ClientConnection,
+        cancellationCheckpoint: async () => (ending === 'cancelled' ? 'cancelled' : 'active')
+      })
+      const admit = vi.fn()
+      const traced = { ...request(), [taskRunTracing]: true }
+      const running = harness.workflow.run(
+        traced,
+        { kind: 'user', runtimeReviewOwner: 'task' },
+        admit
+      )
+      await vi.waitFor(() => expect(query).toHaveBeenCalledOnce())
+      if (ending === 'superseded') harness.setSession({ sessionId: 'replacement' } as ActiveSession)
+      ready.resolve({ ready: true })
+      if (ending === 'superseded') await expect(running).rejects.toThrow('no longer active')
+      else await expect(running).resolves.toEqual({ stopReason: 'cancelled' })
+      expect(admit).not.toHaveBeenCalled()
+      expect(harness.interactions.current(traced.sessionId)).toBeUndefined()
+    }
+  )
+
+  it('rejects a replaced helper with no exporter before admitting its prompt', async () => {
+    const harness = createHarness({
+      backend: { ...backend, framework: getAgentFramework('open-science-agent') },
+      connection: () =>
+        ({ agent: { request: async () => ({ ready: false }) } }) as unknown as ClientConnection,
+      authorize: () => skillHandle('reload')
+    })
+    const admit = vi.fn()
+    const traced = { ...request(), [taskRunTracing]: true }
+    await expect(
+      harness.workflow.run(traced, { kind: 'user', runtimeReviewOwner: 'task' }, admit)
+    ).rejects.toThrow('OTLP_TRACES_ENDPOINT')
+    expect(harness.resumeAfterReload).toHaveBeenCalledOnce()
+    expect(admit).not.toHaveBeenCalled()
+    expect(harness.executor).not.toHaveBeenCalled()
+  })
 })
 
 describe('Skill scope preparation', () => {
@@ -489,7 +568,7 @@ describe('Provider suspension for Session Plan review', () => {
             }
           })
         }
-        expect(input.captureStop()).toBe(true)
+        expect(input.captureStop({ stopReason: 'end_turn' })).toBe(true)
         return {
           kind: 'stopped',
           response: { stopReason: calls === 1 ? 'cancelled' : 'end_turn' },
@@ -554,7 +633,7 @@ describe('AcpPromptTurnWorkflow', () => {
         expect(await input.beforeDispatch()).toBe('active')
         await input.session.prompt(input.content)
         await input.onAccepted()
-        input.captureStop()
+        input.captureStop({ stopReason: 'end_turn' })
         return {
           kind: 'stopped',
           response: { stopReason: 'end_turn' },
@@ -665,7 +744,8 @@ describe('AcpPromptTurnWorkflow', () => {
       context: harness.context,
       prepared: harness.prepared,
       skill: harness.skill,
-      model: 'test-model'
+      model: 'test-model',
+      providerName: 'Example Provider'
     })
     expect(outcome).toMatchObject({
       kind: 'stopped',
@@ -810,7 +890,7 @@ describe('AcpPromptTurnWorkflow', () => {
         await expect(input.beforeDispatch()).resolves.toBe('active')
         const response: PromptResponse = { stopReason: 'end_turn' }
         input.onAccepted()
-        input.captureStop()
+        input.captureStop({ stopReason: 'end_turn' })
         return { kind: 'stopped', response, facts: {} }
       }
     })
@@ -822,7 +902,10 @@ describe('AcpPromptTurnWorkflow', () => {
       framework,
       providerSessionId: 'provider-1',
       cwd: '/session',
-      skillRuntimeAllowlist: ['mcp-pubmed']
+      skillRuntimeAllowlist: ['mcp-pubmed'],
+      request: expect.objectContaining({ sessionId: 's1' }),
+      signal: expect.any(AbortSignal),
+      assertCurrent: expect.any(Function)
     })
     expect(frameworkBeforePromptDispatch).toHaveBeenCalledWith({
       connection: {},
@@ -847,7 +930,7 @@ describe('AcpPromptTurnWorkflow', () => {
         if (dispatchIndex === 1) await firstDispatch.promise
         const response: PromptResponse = { stopReason: 'end_turn' }
         input.onAccepted()
-        input.captureStop()
+        input.captureStop({ stopReason: 'end_turn' })
         return { kind: 'stopped', response, facts: {} }
       }
     })
@@ -903,7 +986,8 @@ describe('AcpPromptTurnWorkflow', () => {
       undefined,
       undefined,
       { text: request().text, attribution },
-      false
+      false,
+      undefined
     )
     expect(begin.mock.invocationCallOrder[0]).toBeLessThan(
       harness.executor.mock.invocationCallOrder[0]
@@ -928,7 +1012,8 @@ describe('AcpPromptTurnWorkflow', () => {
       undefined,
       'message-1',
       undefined,
-      true
+      true,
+      { signal: expect.any(AbortSignal), assertCurrent: expect.any(Function) }
     )
     expect(harness.executor).not.toHaveBeenCalled()
     expect(harness.owner.current('s1')).toBeUndefined()
@@ -974,7 +1059,7 @@ describe('AcpPromptTurnWorkflow', () => {
           }
         })
         const response: PromptResponse = { stopReason: 'end_turn' }
-        input.captureStop()
+        input.captureStop({ stopReason: 'end_turn' })
         return { kind: 'stopped', response, facts: {} }
       }
     })
@@ -1044,14 +1129,17 @@ describe('AcpPromptTurnWorkflow', () => {
     await harness.workflow.run(turn, { kind: 'user' })
 
     expect(harness.interactions.reservePrompt).toHaveBeenCalledTimes(2)
-    expect(harness.resumeAfterReload).toHaveBeenCalledWith({
-      sessionId: 's1',
-      providerSessionId: 'provider-1',
-      cwd: '/session',
-      projectId: 'project-1',
-      permissionProfile: 'ask',
-      memoryEnabled: false
-    })
+    expect(harness.resumeAfterReload).toHaveBeenCalledWith(
+      {
+        sessionId: 's1',
+        providerSessionId: 'provider-1',
+        cwd: '/session',
+        projectId: 'project-1',
+        permissionProfile: 'ask',
+        memoryEnabled: false
+      },
+      expect.any(Function)
+    )
     expect(turn).toMatchObject({ contextReset: true, historyPreamble: 'restored transcript' })
     expect(harness.executor.mock.calls[0][0].session).toBe(reloaded)
   })
@@ -1186,6 +1274,36 @@ describe('AcpPromptTurnWorkflow', () => {
     await handles.disposeArtifact()
     expect(harness.artifacts.dispose).toHaveBeenCalledWith(expect.any(Object))
   })
+
+  it.each(
+    (['admission-error', 'preparation-cancelled'] as const).flatMap((phase) =>
+      [true, false].map((freshUserIntent) => ({ phase, freshUserIntent }))
+    )
+  )(
+    'retains authority only for an inherited context after $phase (fresh: $freshUserIntent)',
+    async ({ phase, freshUserIntent }) => {
+      const intent = new NotebookExecutionIntent({ projectId: 'project-1', sessionId: 's1' })
+      if (freshUserIntent) intent.prepareUserExecution()
+      const harness = createHarness(
+        phase === 'admission-error'
+          ? {
+              beginRuntimeSessionTurn: async () => {
+                throw new Error('durable admission failed')
+              }
+            }
+          : { cancellationCheckpoint: async () => 'cancelled' }
+      )
+      const run = harness.workflow.run(withNotebookExecutionIntent(request(), intent), {
+        kind: 'user'
+      })
+      if (phase === 'admission-error') await expect(run).rejects.toThrow('durable admission failed')
+      else await expect(run).resolves.toEqual({ stopReason: 'cancelled' })
+      expect(harness.executor).not.toHaveBeenCalled()
+      if (freshUserIntent)
+        expect(() => intent.assertExecutable()).toThrow('Execution was not started')
+      else expect(() => intent.assertExecutable()).not.toThrow()
+    }
+  )
 
   it('turns execution failure into one finalization outcome with pending Skill state', async () => {
     const failure = new Error('provider failed')
@@ -1571,7 +1689,7 @@ describe('authorization change notices at user prompt admission', () => {
         if (failure) throw new Error('send failed')
         if (changeDuringSend) revision = 'd'
         await input.onAccepted()
-        input.captureStop()
+        input.captureStop({ stopReason: 'end_turn' })
         return { kind: 'stopped', response: { stopReason: 'end_turn' }, facts: {} }
       }
     })

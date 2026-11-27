@@ -12,6 +12,9 @@
     "src/renderer/src/pages/settings/ModelPanel.tsx",
     "src/renderer/src/pages/settings/ProviderForm.render.test.tsx",
     "src/renderer/src/pages/settings/ProviderForm.tsx",
+    "src/renderer/src/pages/settings/ProviderKindPicker.render.test.tsx",
+    "src/renderer/src/pages/settings/ProviderKindPicker.tsx",
+    "src/renderer/src/pages/settings/ProviderModelsEditor.tsx",
     "src/renderer/src/pages/settings/ProviderList.render.test.tsx",
     "src/renderer/src/pages/settings/ProviderList.tsx",
     "src/renderer/src/pages/settings/ProvidersPanel.race.test.tsx",
@@ -27,8 +30,15 @@
     "src/renderer/src/pages/settings/agent-panel-i18n.render.test.tsx",
     "src/renderer/src/pages/settings/model-panel-i18n.render.test.tsx",
     "src/renderer/src/pages/settings/provider-key-security.ts",
+    "src/renderer/src/pages/settings/provider-picker-catalog.test.ts",
+    "src/renderer/src/pages/settings/provider-picker-catalog.ts",
     "src/renderer/src/pages/settings/ClassificationPanel.tsx",
-    "src/renderer/src/pages/settings/ClassificationPanel.render.test.tsx"
+    "src/renderer/src/pages/settings/ClassificationPanel.render.test.tsx",
+    "src/renderer/src/pages/settings/CodeBuddySubscriptionRow.tsx",
+    "src/renderer/src/pages/settings/ImageModelSettings.render.test.tsx",
+    "src/renderer/src/pages/settings/ImageModelSettings.tsx",
+    "src/renderer/src/pages/settings/use-image-model-settings.ts",
+    "src/renderer/src/pages/settings/ImageServiceTest.tsx"
   ],
   "interfacePaths": [
     "src/renderer/src/pages/settings/AgentHomeImportView.tsx",
@@ -36,11 +46,14 @@
     "src/renderer/src/pages/settings/AgentPanel.tsx",
     "src/renderer/src/pages/settings/ModelPanel.tsx",
     "src/renderer/src/pages/settings/ProviderForm.tsx",
+    "src/renderer/src/pages/settings/ProviderKindPicker.tsx",
     "src/renderer/src/pages/settings/ProvidersPanel.tsx",
     "src/renderer/src/pages/settings/SkillUsageAgents.tsx",
     "src/renderer/src/pages/settings/provider-form-value.ts",
     "src/renderer/src/pages/settings/provider-icons.tsx",
-    "src/renderer/src/pages/settings/skill-marketplace-model.ts"
+    "src/renderer/src/pages/settings/skill-marketplace-model.ts",
+    "src/renderer/src/pages/settings/ImageModelSettings.tsx",
+    "src/renderer/src/pages/settings/use-image-model-settings.ts"
   ],
   "consumerModules": [],
   "testFiles": {
@@ -50,6 +63,7 @@
       "src/renderer/src/pages/settings/ModelFrameworkCompatibilityAlert.render.test.tsx",
       "src/renderer/src/pages/settings/ModelPanel.render.test.tsx",
       "src/renderer/src/pages/settings/ProviderForm.render.test.tsx",
+      "src/renderer/src/pages/settings/ProviderKindPicker.render.test.tsx",
       "src/renderer/src/pages/settings/ProviderList.render.test.tsx",
       "src/renderer/src/pages/settings/ProvidersPanel.race.test.tsx",
       "src/renderer/src/pages/settings/ReasoningEffortSelect.render.test.tsx",
@@ -59,7 +73,9 @@
       "src/renderer/src/pages/settings/agent-home-import-i18n.render.test.tsx",
       "src/renderer/src/pages/settings/agent-panel-i18n.render.test.tsx",
       "src/renderer/src/pages/settings/model-panel-i18n.render.test.tsx",
-      "src/renderer/src/pages/settings/ClassificationPanel.render.test.tsx"
+      "src/renderer/src/pages/settings/provider-picker-catalog.test.ts",
+      "src/renderer/src/pages/settings/ClassificationPanel.render.test.tsx",
+      "src/renderer/src/pages/settings/ImageModelSettings.render.test.tsx"
     ],
     "contract": ["src/main/host-layer-dependencies.architecture.test.ts"],
     "consumer": [
@@ -151,34 +167,10 @@
       "src/renderer/src/pages/workspace/replay/ReplayToolRecord.test.tsx",
       "src/renderer/src/pages/workspace/workspace-message-queue-controller.test.ts",
       "src/renderer/web/bootstrap.test.ts",
-      "src/renderer/web/renderer-argument-shape-characterization.test.ts",
-      "src/renderer/src/pages/workspace/use-research-run-launcher.test.tsx",
-      "src/renderer/src/pages/workspace/replay/ReplayPanel.layout.test.tsx",
-      "src/renderer/src/pages/workspace/RecordedRunObservationPreview.test.tsx",
-      "src/renderer/replay-viewer/ViewerApp.test.tsx",
-      "src/renderer/replay-viewer/browser-recording-viewer.test.tsx",
-      "src/renderer/replay-viewer/recorded-viewer.test.tsx",
-      "src/renderer/src/pages/workspace/replay/LiveReplayView.test.tsx",
-      "src/renderer/src/pages/workspace/replay/use-recorded-materials.test.tsx",
-      "src/renderer/replay-viewer/research-client.test.ts",
-      "src/renderer/replay-viewer/research-viewer.test.tsx",
-      "src/renderer/src/pages/workspace/use-run-observation-question.test.tsx",
-      "src/main/replay-viewer/desktop-embed.integration.test.ts",
-      "src/main/replay-viewer/assets.test.ts",
-      "src/renderer/replay-viewer/browser-recording-transport.integration.test.ts",
-      "src/renderer/replay-viewer/browser-recording.integration.test.ts",
-      "src/renderer/replay-viewer/browser.integration.test.ts",
-      "src/renderer/replay-viewer/research-browser.integration.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/index-startup-failure.test.ts",
-      "src/main/runtime-electron-wiring.test.ts",
-      "src/main/index-fatal-errors.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/runtime-view/tuanzi.macos.integration.test.ts"
+      "src/renderer/web/renderer-argument-shape-characterization.test.ts"
     ]
   },
   "capabilityOverlays": [],
   "fallbackCapability": "renderer_view",
-  "fullTestReason": "The settings_model_presentation owner retains 24 explicit research consumer obligations beyond its reviewed source-derived edges, including use-research-run-launcher.test.tsx, ReplayPanel.layout.test.tsx, RecordedRunObservationPreview.test.tsx. 24 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full renderer_view validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes."
+  "fullTestReason": "Image service settings add renderer forms and a scenario selector beyond the reviewed source boundary; retain full CI until the expanded boundary is reviewed."
 }

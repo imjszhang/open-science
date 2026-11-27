@@ -55,8 +55,10 @@ class FakeWebSocket {
 }
 
 type WebApi = {
+  artifacts: Pick<Window['api']['artifacts'], 'openInBrowser'>
   getRuntimeVersions: Window['api']['getRuntimeVersions']
   storage: Window['api']['storage']
+  literature: Window['api']['literature']
   sessions: Window['api']['sessions']
   uploads: Record<'appendTransfer' | 'getTransferStatus', (request: unknown) => Promise<unknown>>
   specialist: Record<
@@ -68,7 +70,7 @@ type WebApi = {
     (request: unknown) => Promise<unknown>
   >
   settings: Record<
-    'installClaude' | 'installCodeBuddy' | 'installCodex' | 'installOpencode',
+    'installClaude' | 'installCodeBuddy' | 'installCodex' | 'installOpencode' | 'testImageModel',
     (request: unknown) => Promise<unknown>
   >
   notebook: {
@@ -99,6 +101,41 @@ const chunkOperations = [
 
 // Exercise the installed public API: only HTTP completion and event liveness are controlled.
 const longRunningOperations = [
+  {
+    channel: 'settings:test-image-model',
+    result: { ok: true },
+    invoke: (api: WebApi) =>
+      api.settings.testImageModel({
+        kind: 'save',
+        id: 'draft',
+        name: 'Images',
+        adapter: 'openai-images',
+        models: [{ id: 'image', wireModelId: 'image', presetId: 'openai-images/generic' }]
+      })
+  },
+  {
+    channel: 'literature:overview-batch',
+    result: {
+      id: '00000000-0000-4000-8000-000000000000',
+      paused: false,
+      rows: [
+        {
+          request: { itemId: 'paper-1', language: 'en', expectedSourceKey: 'source-1' },
+          status: 'succeeded'
+        }
+      ]
+    },
+    invoke: (api: WebApi) =>
+      api.literature.overviewBatch({
+        action: 'advance',
+        jobId: '00000000-0000-4000-8000-000000000000'
+      })
+  },
+  {
+    channel: 'literature:collect',
+    result: { entries: [], savedItemIds: [], failures: [], pdfCount: 0 },
+    invoke: (api: WebApi) => api.literature.collect({ kind: 'zotero-preview' })
+  },
   {
     channel: 'storage:migrate',
     result: { ok: true, cleanupPending: false },
@@ -232,7 +269,89 @@ afterEach(() => {
   delete (window as unknown as { api?: unknown }).api
 })
 
+describe('Web HTML browser opening', () => {
+  it.each([
+    ['local', undefined],
+    ['local', 2],
+    ['remote', undefined],
+    ['remote', 2]
+  ] as const)(
+    'opens %s HTML version %s on the current authenticated origin',
+    async (location, versionNumber) => {
+      const replace = vi.fn()
+      const tab = { opener: window, location: { replace }, close: vi.fn() }
+      const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
+      const request = vi.mocked(fetch).mockImplementation(async (input, options) => {
+        if (String(input) === '/api/bootstrap') {
+          return Response.json({ ...bootstrapPayload, webCallerLocation: location })
+        }
+        expect(open).toHaveBeenCalledOnce()
+        expect(tab.opener).toBeNull()
+        expect(options).toMatchObject({ method: 'HEAD', credentials: 'same-origin' })
+        return new Response(null, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' }
+        })
+      })
+      const api = await loadBootstrap()
+      await api.artifacts.openInBrowser({
+        projectId: 'project-1',
+        artifactId: 'artifact-html-1',
+        versionNumber
+      })
+      const expectedUrl = `${window.location.origin}/api/v1/artifacts/artifact-html-1/content?disposition=inline${versionNumber === undefined ? '' : '&version=2'}`
+      expect(open).toHaveBeenCalledWith('about:blank', '_blank')
+      expect(String(request.mock.calls.at(-1)?.[0])).toBe(expectedUrl)
+      expect(replace).toHaveBeenCalledExactlyOnceWith(expectedUrl)
+      expect(tab.close).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rejects a blocked tab so the preview can offer retry', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null)
+    const api = await loadBootstrap()
+    await expect(
+      api.artifacts.openInBrowser({ projectId: 'project-1', artifactId: 'artifact-html-1' })
+    ).rejects.toThrow()
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes a failed preview tab and allows retry', async () => {
+    const replace = vi.fn()
+    const close = vi.fn()
+    vi.spyOn(window, 'open').mockImplementation(
+      () => ({ opener: window, location: { replace }, close }) as unknown as Window
+    )
+    const api = await loadBootstrap()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }))
+    await expect(
+      api.artifacts.openInBrowser({ projectId: 'project-1', artifactId: 'missing-file' })
+    ).rejects.toThrow('HTTP 404')
+    expect(close).toHaveBeenCalledOnce()
+    expect(replace).not.toHaveBeenCalled()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 200 }))
+    await api.artifacts.openInBrowser({ projectId: 'project-1', artifactId: 'artifact-html-1' })
+    expect(replace).toHaveBeenCalledOnce()
+  })
+})
+
 describe('Web bootstrap event connection', () => {
+  it('starts on an insecure LAN origin without crypto.randomUUID', async () => {
+    sessionStorage.removeItem('open-science-web-client')
+    const getRandomValues = vi.fn((bytes: Uint8Array) => {
+      bytes.set(Array.from({ length: bytes.length }, (_, index) => index))
+      return bytes
+    })
+    vi.stubGlobal('crypto', { getRandomValues })
+
+    await loadBootstrap()
+
+    expect(getRandomValues).toHaveBeenCalledOnce()
+    expect(sessionStorage.getItem('open-science-web-client')).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/
+    )
+  })
+
   it('uses the desktop particle loader before React startup and releases it when replaced', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
       arc: vi.fn(),
@@ -348,6 +467,25 @@ describe('Web bootstrap event connection', () => {
     await vi.waitFor(() => expect((window as unknown as { api?: WebApi }).api).toBeDefined())
     window.dispatchEvent(new Event(WEB_EVENT_CONSUMERS_READY_EVENT))
     await bootstrapImport
+  })
+
+  it('names the rejected bootstrap fields when the host speaks a newer contract', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...bootstrapPayload,
+          rpcChannels: ['future:a', 'future:b', 'future:c', 'future:d', 'future:e']
+        })
+      )
+    )
+
+    await import('./bootstrap')
+    await vi.waitFor(() =>
+      expect(document.getElementById('open-science-connection-message')?.textContent).toContain(
+        'rpcChannels: Unknown Web RPC channel: future:a; rpcChannels: Unknown Web RPC channel: future:b; rpcChannels: Unknown Web RPC channel: future:c (+2 more)'
+      )
+    )
   })
 
   it('localizes bootstrap failure and retry controls with the initialized locale', async () => {
@@ -727,7 +865,8 @@ describe('Web bootstrap event connection', () => {
           source: 'artifact',
           projectId: 'project-1',
           fileId: 'artifact-1',
-          versionId: 'version-3'
+          versionId: 'version-3',
+          purpose: 'download'
         }
       ]
     })

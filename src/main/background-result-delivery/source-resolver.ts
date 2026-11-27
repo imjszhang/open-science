@@ -5,6 +5,12 @@ import type {
 } from '../../shared/background-result-delivery'
 import type { JobSummary } from '../../shared/compute'
 import type { NotebookRunRecord } from '../../shared/notebook'
+import { notebookDiagnosticPreview } from '../notebook/content-limits'
+import {
+  isComputeJobCancelled,
+  isComputeJobTrackingStopped,
+  projectComputeJobConclusion
+} from '@aipoch/compute'
 
 const SUMMARY_LIMIT = 8_000
 const WORKING_FILE_LIMIT = 100
@@ -32,8 +38,8 @@ type BackgroundResultSourceResolverDeps = Readonly<{
   ): Promise<ReadonlyMap<string, JobSummary>>
 }>
 
-const truncate = (value: string): string =>
-  value.length <= SUMMARY_LIMIT ? value : `${value.slice(0, SUMMARY_LIMIT - 1)}…`
+const truncate = (value: string, limit = SUMMARY_LIMIT): string =>
+  value.length <= limit ? value : `${value.slice(0, limit - 1)}…`
 
 const activityBase = (delivery: BackgroundResultDelivery): BackgroundResultActivityItem => ({
   id: delivery.id,
@@ -47,8 +53,26 @@ const activityBase = (delivery: BackgroundResultDelivery): BackgroundResultActiv
   updatedAt: delivery.updatedAt
 })
 
-const notebookSummary = (run: NotebookRunRecord): string =>
-  truncate(
+const notebookSummary = (run: NotebookRunRecord): string => {
+  const diagnostics = [
+    ['traceback', run.text.traceback.trim()],
+    ['stderr', run.text.stderr.trim()]
+  ].filter(([, text]) => text)
+  if (run.status !== 'completed' && diagnostics.length) {
+    const exit = run.exitCode === undefined ? '' : `exitCode: ${String(run.exitCode)}\n\n`
+    const perStream = Math.floor((SUMMARY_LIMIT - exit.length - 2) / diagnostics.length)
+    const summary =
+      exit +
+      diagnostics
+        .map(([label, text]) => notebookDiagnosticPreview(`${label}:\n${text}`, perStream))
+        .join('\n\n')
+    const remaining = SUMMARY_LIMIT - summary.length
+    const stdout = run.text.stdout.trim()
+    return stdout && remaining > 10
+      ? summary + '\n\n' + truncate(`stdout:\n${stdout}`, remaining - 2)
+      : summary
+  }
+  return truncate(
     [
       run.exitCode === undefined ? undefined : `exitCode: ${String(run.exitCode)}`,
       run.text.stdout.trim() ? `stdout:\n${run.text.stdout.trim()}` : undefined,
@@ -58,6 +82,7 @@ const notebookSummary = (run: NotebookRunRecord): string =>
       .filter((part): part is string => part !== undefined)
       .join('\n\n') || `Run ended with status ${run.status}.`
   )
+}
 
 const notebookErrorGuidance = (run: NotebookRunRecord): string | undefined => {
   if (run.status === 'completed') return undefined
@@ -141,8 +166,7 @@ const mapNotebookSource = (
   }
 }
 
-const computeTerminalStatus = (job: JobSummary): string =>
-  job.cancellation_status === 'cancelled' ? 'cancelled' : job.status
+const computeTerminalStatus = (job: JobSummary): string => projectComputeJobConclusion(job).status
 
 const computeSummary = (job: JobSummary): string =>
   truncate(
@@ -164,13 +188,15 @@ const computeSummary = (job: JobSummary): string =>
   )
 
 const computeErrorGuidance = (job: JobSummary): string | undefined => {
-  if (job.cancellation_status === 'cancelled')
+  if (isComputeJobCancelled(job))
     return 'The remote Compute Job was cancelled. Decide whether any follow-up is needed.'
   if (job.status === 'success' && !job.harvest_error) return undefined
   if (job.harvest_error)
     return 'Result harvesting was incomplete. Inspect featured files, files left on the remote Host, and the harvest error before continuing.'
   if (job.status === 'timeout')
     return 'The remote Compute Job timed out. Inspect its durable output before deciding whether to submit new work.'
+  if (job.status === 'error')
+    return 'Automatic job handling ended with an error. The remote process may still be running. Inspect the scheduler and available output before deciding the next step.'
   return 'The remote Compute Job failed. Inspect its durable output and remote work directory; do not assume it should be resubmitted.'
 }
 
@@ -180,7 +206,9 @@ const mapComputeSource = (
 ): ResolvedBackgroundResultSource => {
   const base = activityBase(delivery)
   if (!job) return { delivery, availability: 'missing', activity: base }
-  const active = job.status === 'queued' || job.status === 'submitted' || job.status === 'running'
+  const active =
+    !isComputeJobCancelled(job) &&
+    (job.status === 'queued' || job.status === 'submitted' || job.status === 'running')
   const terminalStatus = computeTerminalStatus(job)
   const activity: BackgroundResultActivityItem = {
     ...base,
@@ -201,7 +229,10 @@ const mapComputeSource = (
   }
   if (
     active ||
-    (job.status !== 'error' && job.harvested_at === undefined && job.notified_at === undefined)
+    (!isComputeJobCancelled(job) &&
+      job.status !== 'error' &&
+      job.harvested_at === undefined &&
+      job.notified_at === undefined)
   ) {
     return { delivery, availability: 'not-ready', activity }
   }
@@ -212,6 +243,10 @@ const mapComputeSource = (
     outcome: {
       sourceKind: 'compute-job',
       jobId: job.job_id,
+      job_id: job.job_id,
+      ...(job.scheduler_job_id ? { scheduler_job_id: job.scheduler_job_id } : {}),
+      ...projectComputeJobConclusion(job),
+      result_final: true,
       executionType: 'compute-job',
       terminalStatus,
       resultSummary: computeSummary(job),
@@ -231,6 +266,57 @@ const unavailable = (delivery: BackgroundResultDelivery): ResolvedBackgroundResu
   availability: 'unavailable',
   activity: activityBase(delivery)
 })
+
+const mapComputeCancellationSource = (
+  delivery: BackgroundResultDelivery,
+  job: JobSummary | undefined
+): ResolvedBackgroundResultSource => {
+  const failure = delivery.sourceSnapshot
+  if (
+    !job ||
+    !failure ||
+    failure.jobId !== job.job_id ||
+    delivery.sourceId !== `${failure.operationId}:${failure.revision}` ||
+    job.project_id !== delivery.projectId ||
+    job.session_id !== delivery.sessionId
+  ) {
+    return { delivery, availability: 'missing', activity: activityBase(delivery) }
+  }
+  return {
+    delivery,
+    availability: 'terminal',
+    activity: {
+      ...activityBase(delivery),
+      executionType: 'compute-job',
+      title: job.intent,
+      lane: job.display_name,
+      active: false,
+      status: delivery.state === 'needs-attention' ? 'needs-attention' : 'pending-delivery'
+    },
+    outcome: {
+      sourceKind: 'compute-cancellation',
+      event: 'cancellation_failed',
+      job_id: job.job_id,
+      ...(job.scheduler_job_id ? { scheduler_job_id: job.scheduler_job_id } : {}),
+      status: failure.jobStatus,
+      result_final: false,
+      cancellation: { status: 'failed', error: failure.error },
+      operation_id: failure.operationId,
+      revision: failure.revision,
+      remote_workdir: job.remote_workdir,
+      sessionId: delivery.sessionId,
+      computeHost: { providerId: job.provider_id, displayName: job.display_name },
+      errorGuidance: isComputeJobTrackingStopped({
+        execution_mode: job.execution_mode,
+        status: failure.jobStatus,
+        cancellation_status: 'failed',
+        cancellation_error: failure.error
+      })
+        ? 'The remote process may still be running. Automatic checks stopped for this attempt. Report the failure and wait for the user to request another cancellation.'
+        : 'The cancellation operation failed. The computation may still be running; this event does not consume its final result. Inspect the current scheduler state and output before deciding whether to cancel again.'
+    }
+  }
+}
 
 const resolveBackgroundResultSources = async (
   deliveries: readonly BackgroundResultDelivery[],
@@ -270,12 +356,19 @@ const resolveBackgroundResultSources = async (
       }
     })
   )
-  const compute = deliveries.filter(({ sourceKind }) => sourceKind === 'compute-job')
+  const compute = deliveries.filter(
+    ({ sourceKind }) => sourceKind === 'compute-job' || sourceKind === 'compute-cancellation'
+  )
   if (compute.length > 0) {
     try {
       const jobs = await deps.loadComputeJobs(compute)
       for (const source of compute)
-        resolved.set(source.id, mapComputeSource(source, jobs.get(source.sourceId)))
+        resolved.set(
+          source.id,
+          source.sourceKind === 'compute-cancellation'
+            ? mapComputeCancellationSource(source, jobs.get(source.sourceId))
+            : mapComputeSource(source, jobs.get(source.sourceId))
+        )
     } catch {
       for (const source of compute) resolved.set(source.id, unavailable(source))
     }

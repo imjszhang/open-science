@@ -22,9 +22,15 @@
     "src/shared/network-proxy.ts",
     "src/main/settings/compute-grant-port.ts",
     "src/main/settings/document-store.ts",
-    "src/main/settings/local-shell-runtime-contract.ts"
+    "src/main/settings/local-shell-runtime-contract.ts",
+    "src/main/settings/record-codec.ts"
   ],
-  "consumerModules": ["settings_provider_accounts", "settings_service_facade", "compute_service"],
+  "consumerModules": [
+    "settings_provider_accounts",
+    "settings_service_facade",
+    "compute_service",
+    "desktop_composition"
+  ],
   "testFiles": {
     "owner": [
       "src/main/settings/settings-backend.architecture.test.ts",
@@ -266,18 +272,10 @@
       "src/main/desktop-runtime-session-size.integration.test.ts",
       "src/main/notebook-payload.integration.test.ts",
       "src/main/web-service/session-payload.integration.test.ts",
-      "src/main/composition/session-packages.lifecycle.test.ts",
-      "src/main/composition/artifact-surfaces.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/notebook/local-rpc-server.managed-execution.test.ts",
-      "src/main/notebook/managed-nested-generation.integration.test.ts",
-      "src/main/notebook/managed-output-publication.integration.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/notebook/managed-research-acceptance.macos.integration.test.ts"
+      "src/main/settings/image-model-owner.test.ts"
     ]
   },
   "capabilityOverlays": ["windows_sensitive", "e2e_regressions", "e2e_delegation"],
   "fallbackCapability": "main_runtime",
-  "fullTestReason": "The settings_repository owner retains 4 explicit research consumer obligations beyond its reviewed source-derived edges, including local-rpc-server.managed-execution.test.ts, managed-nested-generation.integration.test.ts, managed-output-publication.integration.test.ts. 4 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full main_runtime validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes."
+  "fullTestReason": "Image service persistence adds schema and account-reference validation beyond the reviewed source boundary; retain full CI until the expanded boundary is reviewed."
 }

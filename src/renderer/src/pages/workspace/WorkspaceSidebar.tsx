@@ -1,35 +1,37 @@
-import { useNavigationStore } from '@/stores/navigation-store'
-import { showSessionReplay, loadSessionDiscussionContext } from './workspace-session-actions'
-import { openResearchDiscussion, openResearchWorkspace } from './workspace-discussion-navigation'
-import { useResearchWorkspaceStore } from '@/stores/research-workspace-store'
+import { isDesktopRenderer } from '@/lib/interface-scale'
+import { ResearchVideoDialog } from '@/components/research-video-button'
+import type { ResearchVideoPresentationRequest } from '../../../../shared/research-video-presentation'
+import type { ScheduleSummary } from '../../../../shared/session-schedules'
+import { OverlayLayerProvider } from '@/components/ui/overlay-layer'
+import { SchedulePage } from './schedules/SchedulePage'
 import { useSessionStore } from '@/stores/session-store'
-import { sameResearch } from './research-draft-identity'
-import { requestComposerFocus } from './composer-focus-events'
+import { usePreviewWorkbenchStore } from '@/stores/preview-workbench-store'
+import { useNavigationStore } from '@/stores/navigation-store'
 import {
-  buildResearchNavigation,
-  importedResearchSource,
-  visibleResearchNavigationRows,
-  type ResearchNavigationRow,
-  type ResearchNavigationGroup
-} from './research-navigation-model'
-import { ResearchMembershipDialog } from './ResearchMembershipDialog'
-import type { ResearchMembership } from '../../../../shared/session-persistence'
+  createSessionReplayItem,
+  loadSessionDiscussionContext,
+  openDiscussionDraft
+} from './workspace-session-actions'
 import { SessionPackageImportMenu } from '@/components/SessionPackageImportMenu'
 import {
   BookOpen,
   ChevronDown,
-  ChevronRight,
   ChevronLeft,
+  ChevronRight,
   Download,
   Files,
+  Clock,
   Cpu,
   Lock,
+  FolderOpen,
   MoreVertical,
   PanelLeft,
   Plus,
   Search,
   Settings,
+  Store,
   Toolbox,
+  Video,
   X
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -44,7 +46,6 @@ import {
 import { packageOperationActive, usePackageOperationStore } from '@/stores/package-operation-store'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { ErrorNotice } from '@/components/error-notice'
 
 import { cn } from '@/lib/utils'
 import { GitHubStarBadge } from '@/components/GitHubStarBadge'
@@ -76,6 +77,7 @@ import {
   SESSION_ACTION_CATALOG,
   SESSION_ACTION_RECIPE,
   createSessionActionBindings,
+  isImportedSession,
   type SessionActionId,
   type SessionActionInvocation
 } from './session-action-menu'
@@ -91,6 +93,7 @@ type WorkspaceSidebarProps = {
   onOpenProject?: (projectId: string) => void
   sessions: ChatSession[]
   credentialPendingSessionIds?: ReadonlySet<string>
+  activeFilmSessionIds?: ReadonlySet<string>
   activeSessionId: string | undefined
   canCreateConversation: boolean
   canMutateConversations: boolean
@@ -101,6 +104,13 @@ type WorkspaceSidebarProps = {
   onOpenFiles: () => void
   isLibraryOpen?: boolean
   onOpenLiterature?: () => void
+  isMarketplaceOpen?: boolean
+  onOpenMarketplace?: () => void
+  isScheduleOpen?: boolean
+  scheduleSessionId?: string
+  onScheduleDetail?: (task?: ScheduleSummary) => void
+  scheduleDetailId?: string
+  onOpenSchedule?: () => void
   isComputeOpen?: boolean
   onOpenCompute?: () => void
   onOpenSession: (sessionId: string) => void
@@ -144,27 +154,13 @@ type WorkspaceSidebarProps = {
   sidebarToggleButtonRef?: React.Ref<HTMLButtonElement>
   mobileMode?: boolean
   isMobileOpen?: boolean
-  onMobileClose?: () => void
-  projectEntryFailed?: boolean
-  onDismissProjectEntryError?: () => void
+  onMobileClose?: () => HTMLElement | null | void
 }
 
 type WorkspaceSidebarViewProps = WorkspaceSidebarProps & {
   pendingInteractionFactsBySession?: ReadonlyMap<string, SessionPendingInteractionFacts>
   onViewReplay?: (session: ChatSession) => void
   onDiscussSession?: (session: ChatSession) => Promise<void>
-  onViewOriginalRecord?: (session: ChatSession) => void
-  onAssignResearch?: (session: ChatSession) => void
-  onRemoveResearch?: (session: ChatSession) => Promise<void>
-  researchGroups?: ResearchNavigationGroup[]
-  ordinarySections?: SidebarSessionSection[]
-  visibleRows?: ResearchNavigationRow[]
-  collapsedResearch?: ReadonlySet<string>
-  onToggleResearch?: (key: string) => void
-  onOpenResearch?: (source: ResearchMembership, newDiscussion?: boolean) => void
-  activeDraftResearch?: ResearchMembership
-  researchNavigationFailed?: boolean
-  onDismissResearchError?: () => void
   rowActions?: SessionRowCallbacks
   now: number
   packageBusy?: boolean
@@ -189,9 +185,6 @@ type SessionRowCallbacks = Pick<
   | 'onViewNotebook'
   | 'onViewReplay'
   | 'onDiscussSession'
-  | 'onViewOriginalRecord'
-  | 'onAssignResearch'
-  | 'onRemoveResearch'
   | 'onExportSession'
   | 'onForkSession'
   | 'onExportPackage'
@@ -201,17 +194,13 @@ type SessionRowCallbacks = Pick<
   | 'onDeleteSession'
   | 'onSessionActionsOpenChange'
 > & {
-  onOpenSession: (
-    sessionId: string,
-    clickDetail?: number,
-    researchSource?: ResearchMembership
-  ) => void
+  onOpenSession: (sessionId: string, clickDetail?: number) => void
+  onOpenResearchFilm?: (session: ChatSession) => Promise<void>
   onSessionContextMenu?: () => void
 }
 
 const sessionRowCallbacks = ({
   onOpenSession,
-  onOpenResearch,
   onPreviewSession,
   onRenameSession,
   onRenameSessionTitle,
@@ -220,9 +209,6 @@ const sessionRowCallbacks = ({
   onViewNotebook,
   onViewReplay,
   onDiscussSession,
-  onViewOriginalRecord,
-  onAssignResearch,
-  onRemoveResearch,
   onExportSession,
   onForkSession,
   onExportPackage,
@@ -232,8 +218,7 @@ const sessionRowCallbacks = ({
   onDeleteSession,
   onSessionActionsOpenChange
 }: WorkspaceSidebarViewProps): SessionRowCallbacks => ({
-  onOpenSession: (sessionId, _clickDetail, researchSource) =>
-    researchSource ? onOpenResearch?.(researchSource) : onOpenSession(sessionId),
+  onOpenSession,
   onPreviewSession,
   onRenameSession,
   onRenameSessionTitle,
@@ -242,9 +227,6 @@ const sessionRowCallbacks = ({
   onViewNotebook,
   onViewReplay,
   onDiscussSession,
-  onViewOriginalRecord,
-  onAssignResearch,
-  onRemoveResearch,
   onExportSession,
   onForkSession,
   onExportPackage,
@@ -276,6 +258,7 @@ const sessionStatusLabelKeys = {
 
 const ACTIVE_SESSION_GRACE_MS = 15 * 60_000
 const EMPTY_CREDENTIAL_SESSION_IDS = new Set<string>()
+const EMPTY_ACTIVE_FILM_SESSION_IDS: ReadonlySet<string> = new Set()
 const EMPTY_PENDING_INTERACTION_FACTS = new Map<string, SessionPendingInteractionFacts>()
 const INITIAL_PROJECT_MENU_LIMIT = 5
 const FIRST_PROJECT_MENU_DESTINATION_SELECTOR = '[data-project-id], [data-project-new]'
@@ -316,76 +299,65 @@ const isLiveSession = (
 // is read rather than here. Keeping the union closed means a section added upstream fails typecheck
 // until its text is added, instead of silently rendering untranslated.
 type SidebarSessionSection = {
-  label: 'Pinned' | 'Active' | 'Today' | 'Yesterday' | 'This week' | 'Older'
+  label: 'Pinned' | 'Imported research' | 'Active' | 'Recents'
   items: ChatSession[]
-}
-
-const startOfLocalDay = (timestamp: number): number => {
-  const date = new Date(timestamp)
-  date.setHours(0, 0, 0, 0)
-  return date.getTime()
 }
 
 const getSessionSections = (
   sessions: ChatSession[],
   now: number,
   credentialPendingSessionIds: ReadonlySet<string>,
-  pendingInteractionFactsBySession: ReadonlyMap<string, SessionPendingInteractionFacts>
+  pendingInteractionFactsBySession: ReadonlyMap<string, SessionPendingInteractionFacts>,
+  activeFilmSessionIds: ReadonlySet<string>
 ): SidebarSessionSection[] => {
-  const todayStartedAt = startOfLocalDay(now)
-  const yesterday = new Date(todayStartedAt)
-  yesterday.setDate(yesterday.getDate() - 1)
-  const yesterdayStartedAt = yesterday.getTime()
-  const week = new Date(todayStartedAt)
-  week.setDate(week.getDate() - ((week.getDay() + 6) % 7))
-  const weekStartedAt = week.getTime()
-
+  const imports = sessions.filter(isImportedSession)
+  const children = new Map(imports.map((source) => [source.id, [] as ChatSession[]]))
   const pinned: ChatSession[] = []
   const active: ChatSession[] = []
-  const today: ChatSession[] = []
-  const yesterdaySessions: ChatSession[] = []
-  const thisWeek: ChatSession[] = []
-  const older: ChatSession[] = []
+  const recents: ChatSession[] = []
 
   sessions.forEach((session) => {
+    if (isImportedSession(session)) return
+    const siblings = session.parentSessionId && children.get(session.parentSessionId)
+    if (siblings) {
+      siblings.push(session)
+      return
+    }
     if (session.pinned) {
       pinned.push(session)
     } else if (
+      activeFilmSessionIds.has(session.id) ||
       isLiveSession(session, credentialPendingSessionIds, pendingInteractionFactsBySession) ||
       (session.status === 'idle' && now - session.updatedAt < ACTIVE_SESSION_GRACE_MS)
     ) {
       active.push(session)
-    } else if (session.updatedAt >= todayStartedAt) {
-      today.push(session)
-    } else if (session.updatedAt >= yesterdayStartedAt) {
-      yesterdaySessions.push(session)
-    } else if (session.updatedAt >= weekStartedAt) {
-      thisWeek.push(session)
     } else {
-      older.push(session)
+      recents.push(session)
     }
   })
 
   const sections: SidebarSessionSection[] = [
     { label: 'Pinned', items: pinned },
+    {
+      label: 'Imported research',
+      items: imports.flatMap((source) => [source, ...children.get(source.id)!])
+    },
     { label: 'Active', items: active },
-    { label: 'Today', items: today },
-    { label: 'Yesterday', items: yesterdaySessions },
-    { label: 'This week', items: thisWeek },
-    { label: 'Older', items: older }
+    { label: 'Recents', items: recents }
   ]
   return sections.filter((section) => section.items.length > 0)
 }
 
-const getNextSessionSectionRefreshAt = (sessions: ChatSession[], now: number): number => {
-  const tomorrow = new Date(now)
-  tomorrow.setHours(24, 0, 0, 0)
-
-  return sessions.reduce((nextRefreshAt, session) => {
+const getNextSessionSectionRefreshAt = (
+  sessions: ChatSession[],
+  now: number
+): number | undefined => {
+  return sessions.reduce<number | undefined>((nextRefreshAt, session) => {
     if (session.pinned || session.status !== 'idle') return nextRefreshAt
     const activeUntil = session.updatedAt + ACTIVE_SESSION_GRACE_MS
-    return activeUntil > now ? Math.min(nextRefreshAt, activeUntil) : nextRefreshAt
-  }, tomorrow.getTime())
+    if (activeUntil <= now) return nextRefreshAt
+    return nextRefreshAt === undefined ? activeUntil : Math.min(nextRefreshAt, activeUntil)
+  }, undefined)
 }
 
 const sidebarInteractiveTransitionClassName = 'transition-none'
@@ -396,9 +368,33 @@ const sessionRowClassName = cn(
 )
 
 const sessionRowActionClassName =
-  'absolute right-1.5 top-1/2 z-10 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded text-text-100 opacity-0 transition-opacity duration-200 ease-out hover:!opacity-100 hover:bg-bg-400 hover:text-text-000 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 data-[state=open]:opacity-100'
+  'absolute right-1.5 top-1/2 z-10 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded text-text-100 opacity-0 transition-opacity duration-200 ease-out hover:!opacity-100 hover:bg-bg-400 hover:text-text-000 focus-visible:opacity-100 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100 data-[state=open]:opacity-100'
+
+// A generating film mark rests in the actions slot, so the actions fade in and accept pointer
+// hits only after the mark has slid clear of it, and drop pointer hits immediately on leave.
+// Reduced motion drops the transition altogether: an instant swap cannot overlap.
+const filmRowActionClassName = cn(
+  'pointer-events-none transition-[opacity,pointer-events] [transition-behavior:allow-discrete] [transition-duration:200ms,0ms]',
+  'group-hover:delay-100 group-hover:duration-200 group-hover:pointer-events-auto',
+  'group-has-[:focus-visible]:delay-100 group-has-[:focus-visible]:duration-200 group-has-[:focus-visible]:pointer-events-auto',
+  'focus-visible:duration-200 focus-visible:pointer-events-auto',
+  'data-[state=open]:duration-200 data-[state=open]:pointer-events-auto',
+  'motion-reduce:transition-none'
+)
+
+// `mr-7` keeps the mark's flow slot reserved so the title truncates the same in every state; the
+// resting position is a translate into the actions slot. The mark yields that slot whenever the
+// actions are shown (hover, keyboard focus, or open menu) and returns only once they have faded.
+const filmSlotSwapClassName = cn(
+  'translate-x-7 transition-transform duration-150 ease-out delay-200 motion-reduce:transition-none',
+  'group-hover:translate-x-0 group-hover:delay-0',
+  'group-has-[:focus-visible]:translate-x-0 group-has-[:focus-visible]:delay-0',
+  'group-has-[[data-state=open]]:translate-x-0 group-has-[[data-state=open]]:delay-0'
+)
 
 const SESSION_ACTION_TARGET_PREFIX = 'session:'
+const sessionButtonId = (sessionId: string, mobile?: boolean): string =>
+  `sidebar-session-${mobile ? 'mobile' : 'desktop'}-${sessionId}`
 const sessionActionDangerClassName =
   'text-danger-000 data-[highlighted]:bg-danger-900 data-[highlighted]:text-danger-000'
 // Shared icon wrapper inside each project menu item row.
@@ -407,21 +403,36 @@ const sessionMenuIconClassName = 'flex size-4 shrink-0 items-center justify-cent
 const SessionActionDropdown = ({
   session,
   mobileMode,
+  showShortcut,
+  filmMarkSharesSlot,
   onOpenChange
 }: {
   session: ChatSession
   mobileMode: boolean
+  showShortcut: boolean
+  filmMarkSharesSlot: boolean
   onOpenChange?: (open: boolean) => void
 }): React.JSX.Element => {
   const { t } = useTranslation()
   const { entries, execute, renderLabel } = useActionMenuTarget<SessionActionId>()
+  const suppressCloseFocusRef = useRef(false)
 
   return (
-    <DropdownMenu onOpenChange={onOpenChange}>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (open) suppressCloseFocusRef.current = false
+        onOpenChange?.(open)
+      }}
+    >
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          className={cn(sessionRowActionClassName, mobileMode && 'opacity-100')}
+          className={cn(
+            sessionRowActionClassName,
+            filmMarkSharesSlot && filmRowActionClassName,
+            mobileMode && 'opacity-100',
+            showShortcut && 'invisible'
+          )}
           aria-label={t('Open actions for {{title}}', { title: session.title })}
         >
           <span className="flex size-3.5 items-center justify-center" aria-hidden="true">
@@ -435,6 +446,20 @@ const SessionActionDropdown = ({
         side="right"
         align="start"
         sideOffset={6}
+        onPointerDownOutside={() => {
+          // Clicking outside the menu must not bounce Chromium's `:focus-visible` back onto the
+          // row trigger, which would keep the action button visible and the film mark shifted.
+          suppressCloseFocusRef.current = true
+        }}
+        onEscapeKeyDown={() => {
+          suppressCloseFocusRef.current = false
+        }}
+        onCloseAutoFocus={(event) => {
+          if (suppressCloseFocusRef.current) {
+            suppressCloseFocusRef.current = false
+            event.preventDefault()
+          }
+        }}
       >
         <ActionMenuItems
           entries={entries}
@@ -513,6 +538,7 @@ type SessionRowProps = {
   imported: boolean
   shortcutNumber?: number
   presentedStatus: SessionStatus
+  filmInProgress: boolean
   archiveAvailable: boolean
   mobileMode: boolean
   isMac: boolean
@@ -530,19 +556,33 @@ type SessionRowProps = {
   canExportPackage: boolean
   canExportDiagnostics: boolean
   canArchiveAction: boolean
-  canAssignResearch?: boolean
   actions: SessionRowCallbacks
-  researchToggle?: {
-    expanded: boolean
-    onToggle?: () => void
-    activityStatus?: SessionStatus
-  }
-  researchSource?: ResearchMembership
 }
 
 // Keep the costly action-menu and hover-preview subtree stable when the page rerenders for a
 // draft edit, or when selection moves between two otherwise unchanged Sessions. The full Session
 // object is a prop so a stream, status, title, permission, or preview update still refreshes it.
+const ArchivedDiscussionParent = ({
+  projectId,
+  parentId
+}: {
+  projectId: string
+  parentId: string
+}): React.JSX.Element | null => {
+  const { t } = useTranslation()
+  const title = useSessionStore(
+    (state) =>
+      state.sessions.find(
+        (row) => row.id === parentId && row.projectId === projectId && row.archivedAt !== undefined
+      )?.title
+  )
+  return title ? (
+    <span className="block truncate text-[11px] text-muted-foreground" title={title}>
+      {t('Archived source: {{title}}', { title })}
+    </span>
+  ) : null
+}
+
 const SessionRow = memo(function SessionRow({
   t,
   session,
@@ -551,6 +591,7 @@ const SessionRow = memo(function SessionRow({
   imported,
   shortcutNumber,
   presentedStatus,
+  filmInProgress,
   archiveAvailable,
   mobileMode,
   isMac,
@@ -568,18 +609,15 @@ const SessionRow = memo(function SessionRow({
   canExportPackage,
   canExportDiagnostics,
   canArchiveAction,
-  canAssignResearch = false,
-  actions,
-  researchToggle,
-  researchSource
+  actions
 }: SessionRowProps): React.JSX.Element {
-  const indicatorStatus = researchToggle?.activityStatus ?? presentedStatus
   const sessionActionInvocation: SessionActionInvocation = { session, presentedStatus }
   const sessionActionBindings = createSessionActionBindings({
     canMutateConversations,
     canDeleteConversations,
     canDownloadArtifacts,
     canArchiveSession: () => archiveAvailable,
+    canTogglePin: !imported,
     onTogglePin: (target) => actions.onTogglePin(target),
     onRenameSession: (target) => actions.onRenameSession(target),
     onDownloadArtifacts: (target) => actions.onDownloadArtifacts(target),
@@ -588,10 +626,8 @@ const SessionRow = memo(function SessionRow({
       : undefined,
     onViewNotebook: (target) => actions.onViewNotebook(target),
     onViewReplay: actions.onViewReplay,
-    onDiscussSession: actions.onDiscussSession,
-    onViewOriginalRecord: actions.onViewOriginalRecord,
-    onAssignResearch: canAssignResearch ? actions.onAssignResearch : undefined,
-    onRemoveResearch: actions.onRemoveResearch,
+    onOpenResearchFilm: actions.onOpenResearchFilm,
+    onDiscussSession: imported ? actions.onDiscussSession : undefined,
     onExportSession: canExportSession ? (target) => actions.onExportSession?.(target) : undefined,
     onForkSession: canForkSession
       ? async (target) => {
@@ -612,11 +648,11 @@ const SessionRow = memo(function SessionRow({
   })
   const sessionActionIdentityKey = JSON.stringify([
     session.id,
-    session.revision,
+    session.isPending,
+    session.firstPromptDraft,
+    imported,
     session.updatedAt,
     session.pinned ?? false,
-    session.researchMembership,
-    session.importedResearch,
     presentedStatus,
     session.status,
     session.runtimeContext?.permission?.state,
@@ -629,20 +665,22 @@ const SessionRow = memo(function SessionRow({
     canForkSession,
     canExportPackage,
     canExportDiagnostics,
-    canAssignResearch,
     packageBusy,
     archiveAvailable
   ])
+  const showShortcut = showSessionShortcuts && shortcutNumber !== undefined
+  const filmActivityLabel = filmInProgress ? t('Research film in progress') : undefined
+  // Only a row whose end is free shares the actions slot: mobile keeps the actions visible, and an
+  // imported row keeps its read-only lock there.
+  const filmMarkSharesSlot = Boolean(filmActivityLabel) && !mobileMode && !imported
   const openSessionButton = (
     <button
       type="button"
+      id={sessionButtonId(session.id, mobileMode)}
       data-slot="session-open-button"
-      title={
-        researchToggle ? t('Original record · Read-only') : imported ? t('Read-only') : undefined
-      }
+      title={imported ? t('Read-only') : undefined}
       className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left after:absolute after:inset-0 after:rounded-[inherit]"
       aria-current={isActive ? 'page' : undefined}
-      aria-label={researchSource ? session.title : undefined}
       aria-keyshortcuts={
         [
           shortcutNumber ? `${isMac ? 'Meta' : 'Control'}+${shortcutNumber}` : undefined,
@@ -651,38 +689,21 @@ const SessionRow = memo(function SessionRow({
           .filter(Boolean)
           .join(' ') || undefined
       }
-      onClick={(event) => actions.onOpenSession(session.id, event.detail, researchSource)}
+      onClick={(event) => actions.onOpenSession(session.id, event.detail)}
       onDoubleClick={() => {
         if (canMutateConversations) actions.onRenameSession(session)
       }}
     >
-      <span
-        className="relative inline-flex size-3 shrink-0 items-center justify-center"
-        aria-hidden="true"
-      >
-        {researchToggle ? (
-          <>
-            <BookOpen className="size-3.5" />
-            {indicatorStatus !== 'idle' ? (
-              <span
-                className={cn(
-                  'absolute -bottom-1 -right-1 size-[6px] rounded-full',
-                  sessionStatusDotClassName[indicatorStatus]
-                )}
-              />
-            ) : null}
-          </>
-        ) : (
-          <span
-            className={cn(
-              'size-[7px] shrink-0 rounded-full',
-              sessionStatusDotClassName[presentedStatus]
-            )}
-          />
-        )}
+      <span className="inline-flex size-3 shrink-0 items-center justify-center" aria-hidden="true">
+        <span
+          className={cn(
+            'size-[7px] shrink-0 rounded-full',
+            sessionStatusDotClassName[presentedStatus]
+          )}
+        />
       </span>
       <span className="sr-only">
-        {t('Session status: {{status}}', { status: t(sessionStatusLabelKeys[indicatorStatus]) })}
+        {t('Session status: {{status}}', { status: t(sessionStatusLabelKeys[presentedStatus]) })}
       </span>
       <span
         className={cn(
@@ -691,23 +712,51 @@ const SessionRow = memo(function SessionRow({
         )}
       >
         {session.title}
+        {session.parentSessionId && sectionLabel !== 'Imported research' && (
+          <ArchivedDiscussionParent
+            projectId={session.projectId}
+            parentId={session.parentSessionId}
+          />
+        )}
       </span>
-      {showSessionShortcuts && shortcutNumber ? (
+      {filmActivityLabel && (
+        <span
+          role="img"
+          aria-label={filmActivityLabel}
+          title={filmActivityLabel}
+          className={cn(
+            'relative z-[2] inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-session-running/10 text-session-running',
+            // Keep the flow slot reserved while the actions share it; drop `mr-7` when the
+            // shortcut pill takes its own flex slot at the row end so wider hints (`Ctrl+1`) never
+            // overlap the mark.
+            !(filmMarkSharesSlot && showShortcut) && 'mr-7',
+            filmMarkSharesSlot && !showShortcut && filmSlotSwapClassName
+          )}
+        >
+          <Video className="size-3.5" aria-hidden="true" />
+        </span>
+      )}
+      {showShortcut ? (
         <kbd
           aria-hidden="true"
-          className="relative z-[2] mr-5 shrink-0 rounded-full bg-bg-300 px-1.5 py-0.5 font-sans text-[11px] font-medium leading-none tabular-nums text-text-100"
+          className={cn(
+            'pointer-events-none z-[3] rounded-full bg-bg-300 px-1.5 py-0.5 font-sans text-[11px] font-medium leading-none tabular-nums text-text-100',
+            filmMarkSharesSlot
+              ? 'relative -mr-1 shrink-0'
+              : 'absolute right-1.5 top-1/2 -translate-y-1/2'
+          )}
         >
           {isMac ? `⌘${shortcutNumber}` : `Ctrl+${shortcutNumber}`}
         </kbd>
       ) : null}
-      {imported && !researchToggle ? (
+      {imported ? (
         <span
           role="img"
           aria-label={t('Read-only')}
           className={cn(
             'relative z-[2] inline-flex size-4 shrink-0 items-center justify-center text-text-200 transition-opacity motion-reduce:transition-none',
-            mobileMode ? 'mr-5' : 'group-hover:opacity-0 group-focus-within:opacity-0',
-            !mobileMode && previewSuppressed && 'opacity-0'
+            mobileMode ? 'mr-5' : 'group-hover:opacity-0 group-has-[:focus-visible]:opacity-0',
+            ((!mobileMode && previewSuppressed) || showShortcut) && 'opacity-0'
           )}
         >
           <Lock className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -733,25 +782,19 @@ const SessionRow = memo(function SessionRow({
     >
       <div
         data-session-id={session.id}
-        className={cn(sessionRowClassName, isActive && 'bg-bg-300 text-text-000')}
+        data-parent-session-id={
+          sectionLabel === 'Imported research' ? session.parentSessionId : undefined
+        }
+        className={cn(
+          sessionRowClassName,
+          sectionLabel === 'Imported research' &&
+            session.parentSessionId &&
+            'ms-5 ps-3 before:absolute before:-start-2 before:inset-y-0 before:border-s before:border-border-200/70 after:absolute after:start-[-8px] after:top-1/2 after:w-2 after:border-t after:border-border-200/70',
+          isActive && 'bg-bg-300 text-text-000'
+        )}
         title={mobileMode ? session.title : undefined}
       >
         <div className="flex w-full min-w-0 items-center">
-          {researchToggle?.onToggle ? (
-            <button
-              type="button"
-              className="relative z-[2] -ml-1 mr-1 grid size-5 shrink-0 place-items-center rounded hover:bg-bg-400"
-              aria-label={researchToggle.expanded ? t('Collapse research') : t('Expand research')}
-              aria-expanded={researchToggle.expanded}
-              onClick={researchToggle.onToggle}
-            >
-              {researchToggle.expanded ? (
-                <ChevronDown className="size-3.5" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="size-3.5" aria-hidden="true" />
-              )}
-            </button>
-          ) : null}
           {openSessionButton}
           <span
             aria-hidden="true"
@@ -763,6 +806,8 @@ const SessionRow = memo(function SessionRow({
           <SessionActionDropdown
             session={session}
             mobileMode={mobileMode}
+            showShortcut={showShortcut}
+            filmMarkSharesSlot={filmMarkSharesSlot}
             onOpenChange={(open) => actions.onSessionActionsOpenChange?.(session.id, open)}
           />
         </div>
@@ -793,10 +838,12 @@ const SessionRow = memo(function SessionRow({
 
 const SessionList = ({
   activeSessionId,
+  activeSectionLabel,
   visible,
   children
 }: {
   activeSessionId: string | undefined
+  activeSectionLabel: SidebarSessionSection['label'] | undefined
   visible: boolean
   children: React.ReactNode
 }): React.JSX.Element => {
@@ -807,6 +854,13 @@ const SessionList = ({
       ?.querySelector<HTMLElement>('[aria-current="page"]')
       ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [activeSessionId, visible])
+  useLayoutEffect(() => {
+    if (!activeSectionLabel) return
+    const section = Array.from(
+      listRef.current?.querySelectorAll<HTMLDetailsElement>('details[data-section]') ?? []
+    ).find((details) => details.dataset.section === activeSectionLabel)
+    if (section && !section.open) section.open = true
+  }, [activeSectionLabel, activeSessionId])
   return (
     <div ref={listRef} className="scrollbar-auto-hide min-h-0 flex-1 overflow-y-auto py-1">
       {children}
@@ -823,6 +877,7 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
     onOpenProject,
     sessions,
     credentialPendingSessionIds = EMPTY_CREDENTIAL_SESSION_IDS,
+    activeFilmSessionIds = EMPTY_ACTIVE_FILM_SESSION_IDS,
     pendingInteractionFactsBySession = EMPTY_PENDING_INTERACTION_FACTS,
     activeSessionId,
     canCreateConversation,
@@ -834,6 +889,10 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
     onOpenFiles,
     isLibraryOpen = false,
     onOpenLiterature,
+    isMarketplaceOpen = false,
+    onOpenMarketplace,
+    isScheduleOpen = false,
+    onOpenSchedule,
     isComputeOpen = false,
     onOpenCompute,
     onPreviewSession,
@@ -870,103 +929,63 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
   } = props
   const { t } = useTranslation()
   const rowActions = props.rowActions ?? sessionRowCallbacks(props)
-  const fallbackNavigation = buildResearchNavigation(sessions)
-  const researchGroups = props.researchGroups ?? fallbackNavigation.research
-  const sections =
-    props.ordinarySections ??
-    getSessionSections(
-      fallbackNavigation.ordinary,
-      now,
-      credentialPendingSessionIds,
-      pendingInteractionFactsBySession
-    )
-  const collapsedResearch = props.collapsedResearch ?? new Set<string>()
-  const visibleRows =
-    props.visibleRows ??
-    visibleResearchNavigationRows(
-      researchGroups,
-      sections.flatMap((section) => section.items),
-      collapsedResearch
-    )
-  const shortcutNumberByRow = new Map(
-    visibleRows.slice(0, 9).map((row, index) => [`${row.kind}:${row.session.id}`, index + 1])
+  const sections = getSessionSections(
+    sessions,
+    now,
+    credentialPendingSessionIds,
+    pendingInteractionFactsBySession,
+    activeFilmSessionIds
+  )
+  const activeSectionLabel = sections.find((section) =>
+    section.items.some((session) => session.id === activeSessionId)
+  )?.label
+  const shortcutNumberBySessionId = new Map(
+    sections
+      .flatMap((section) => section.items)
+      .slice(0, 9)
+      .map((session, index) => [session.id, index + 1])
   )
   const isMac = window.api?.platform === 'darwin'
+  const scheduleProjectId = isScheduleOpen ? importProjectId : undefined
+  const sidebarControls = (
+    <>
+      {!mobileMode && sidebarToggle && sidebarToggle.state !== 'collapsed' ? (
+        <button
+          ref={sidebarToggleButtonRef}
+          type="button"
+          data-testid="workspace-sidebar-toggle"
+          className={cn(
+            'grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-action-panel-toggle hover:bg-bg-300',
+            sidebarInteractiveTransitionClassName
+          )}
+          aria-label={t('Collapse sidebar panel')}
+          aria-expanded={true}
+          aria-controls="left-panel"
+          aria-keyshortcuts={isMac ? 'Meta+B' : 'Control+B'}
+          title={t('Collapse sidebar panel')}
+          onClick={sidebarToggle.onToggle}
+        >
+          <PanelLeft className="size-4" strokeWidth={2} fill="none" aria-hidden="true" />
+        </button>
+      ) : null}
+      {mobileMode ? (
+        <button
+          type="button"
+          onClick={onMobileClose}
+          className="grid size-8 shrink-0 place-items-center rounded-lg text-text-300 hover:bg-bg-300 hover:text-text-000"
+          aria-label={t('Close navigation')}
+        >
+          <X className="size-4" aria-hidden="true" />
+        </button>
+      ) : null}
+    </>
+  )
   const projectMatches = providedProjectMatches ?? matchProjects(otherProjects, projectQuery)
   const visibleProjectMatches = showAllProjects
     ? projectMatches
     : projectMatches.slice(0, INITIAL_PROJECT_MENU_LIMIT)
   const remainingProjectCount = Math.max(0, projectMatches.length - INITIAL_PROJECT_MENU_LIMIT)
 
-  const renderSession = (
-    session: ChatSession,
-    sectionLabel: string,
-    group?: ResearchNavigationGroup
-  ): React.JSX.Element => {
-    const presentedStatus = getPresentedSessionStatus(
-      session,
-      credentialPendingSessionIds,
-      pendingInteractionFactsBySession
-    )
-    const discussionStatuses = group?.discussions.map((discussion) =>
-      getPresentedSessionStatus(
-        discussion,
-        credentialPendingSessionIds,
-        pendingInteractionFactsBySession
-      )
-    )
-    const researchActivity =
-      discussionStatuses?.find((status) => status.startsWith('waiting-')) ??
-      discussionStatuses?.find((status) => status === 'running') ??
-      discussionStatuses?.find((status) => status === 'error') ??
-      'idle'
-    const sourceActive = Boolean(
-      group &&
-      (activeSessionId === group.session.id ||
-        (!activeSessionId && sameResearch(props.activeDraftResearch, group.source)))
-    )
-    return (
-      <SessionRow
-        key={session.id}
-        t={t}
-        session={session}
-        sectionLabel={sectionLabel}
-        isActive={group ? sourceActive : session.id === activeSessionId}
-        imported={Boolean(importedResearchSource(session))}
-        shortcutNumber={shortcutNumberByRow.get(`${group ? 'research' : 'session'}:${session.id}`)}
-        presentedStatus={presentedStatus}
-        archiveAvailable={canArchiveSession?.(session) ?? false}
-        mobileMode={mobileMode}
-        isMac={isMac}
-        showSessionShortcuts={showSessionShortcuts}
-        previewSuppressed={openSessionActionsId === session.id}
-        canMutateConversations={canMutateConversations}
-        canDeleteConversations={canDeleteConversations}
-        canDownloadArtifacts={canDownloadArtifacts}
-        packageBusy={packageBusy}
-        canPreviewSession={onPreviewSession !== undefined}
-        canRenameTitle={onRenameSessionTitle !== undefined}
-        canCheckArtifacts={onCheckArtifacts !== undefined}
-        canExportSession={onExportSession !== undefined}
-        canForkSession={onForkSession !== undefined}
-        canExportPackage={onExportPackage !== undefined}
-        canExportDiagnostics={onExportDiagnostics !== undefined}
-        canArchiveAction={onArchiveSession !== undefined}
-        canAssignResearch={researchGroups.length > 0}
-        actions={rowActions}
-        researchToggle={
-          group
-            ? {
-                expanded: !collapsedResearch.has(group.key),
-                onToggle: () => props.onToggleResearch?.(group.key),
-                activityStatus: researchActivity
-              }
-            : undefined
-        }
-        researchSource={group?.source}
-      />
-    )
-  }
   return (
     <aside
       aria-label={t('Workspace navigation')}
@@ -981,7 +1000,23 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
       )}
     >
       <div className="m-[0.7px] flex min-h-0 flex-1 flex-col rounded-lg bg-rail-card-bg shadow-card">
-        <div className="px-3 pt-3">
+        {scheduleProjectId && (
+          <OverlayLayerProvider value={mobileMode ? 70 : 40}>
+            <SchedulePage
+              key={scheduleProjectId}
+              projectId={scheduleProjectId}
+              sessionId={props.scheduleSessionId}
+              onBack={onOpenSchedule}
+              onScheduleDetail={props.onScheduleDetail}
+              scheduleDetailId={props.scheduleDetailId}
+              headerActions={sidebarControls}
+              onNavigate={mobileMode ? onMobileClose : undefined}
+            />
+          </OverlayLayerProvider>
+        )}
+        <div
+          className={scheduleProjectId ? 'shrink-0 border-t border-border px-3 py-2' : 'px-3 pt-3'}
+        >
           <div className="flex items-center">
             <button
               type="button"
@@ -993,7 +1028,11 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
                 sidebarInteractiveTransitionClassName
               )}
             >
-              <ChevronLeft className="size-4" strokeWidth={2} aria-hidden="true" />
+              {scheduleProjectId ? (
+                <FolderOpen className="size-4" aria-hidden="true" />
+              ) : (
+                <ChevronLeft className="size-4" strokeWidth={2} aria-hidden="true" />
+              )}
             </button>
             <DropdownMenu onOpenChange={onProjectMenuOpenChange}>
               <DropdownMenuTrigger asChild>
@@ -1001,7 +1040,10 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
                   type="button"
                   title={projectName}
                   className={cn(
-                    'flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-lg py-1 pl-1 pr-2 text-left font-serif text-[15px] font-bold tracking-[-0.02em] text-text-000 hover:bg-bg-300 data-[state=open]:bg-bg-300',
+                    'flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-lg py-1 pl-1 pr-2 text-left hover:bg-bg-300 data-[state=open]:bg-bg-300',
+                    scheduleProjectId
+                      ? 'text-sm font-medium text-muted-foreground'
+                      : 'font-serif text-[15px] font-bold tracking-[-0.02em] text-text-000',
                     sidebarInteractiveTransitionClassName
                   )}
                 >
@@ -1017,7 +1059,7 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
               <DropdownMenuContent
                 aria-label={t('Project actions')}
                 className={cn(
-                  'max-h-[var(--radix-dropdown-menu-content-available-height)] w-72 max-w-[calc(100vw-1rem)] overflow-y-auto',
+                  'flex max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height))] w-56 flex-col overflow-hidden',
                   mobileMode && 'z-[80]'
                 )}
                 side="bottom"
@@ -1025,11 +1067,15 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
                 sideOffset={6}
                 collisionPadding={8}
                 onFocus={(event) => {
-                  if (event.target !== event.currentTarget) return
+                  if (
+                    event.target !== event.currentTarget ||
+                    (event.relatedTarget instanceof Node &&
+                      event.currentTarget.contains(event.relatedTarget))
+                  )
+                    return
                   const search =
                     event.currentTarget.querySelector<HTMLInputElement>('[data-project-search]')
-                  if (!search) return
-                  search.focus()
+                  search?.focus({ preventScroll: true })
                 }}
               >
                 <DropdownMenuItem
@@ -1161,91 +1207,98 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
                     ) : null}
                   </div>
                 ) : null}
-                {projectQuery.trim() && projectMatches.length === 0 ? (
-                  <p role="status" className="px-2 py-3 text-center text-sm text-muted-foreground">
-                    {t('No matching projects')}
-                  </p>
-                ) : null}
-                {visibleProjectMatches.map(
-                  ({ project, description, titlePositions, descriptionPositions }, index) => (
-                    <DropdownMenuItem
-                      key={project.id}
-                      data-project-id={project.id}
-                      className="items-start py-2"
-                      disabled={!onOpenProject}
-                      onSelect={() => onOpenProject?.(project.id)}
-                      onKeyDown={(event) => {
-                        if (index !== 0 || event.key !== 'ArrowUp') return
-                        const search = event.currentTarget
-                          .closest<HTMLElement>('[role="menu"]')
-                          ?.querySelector<HTMLInputElement>('[data-project-search]')
-                        if (!search) return
-                        event.preventDefault()
-                        event.stopPropagation()
-                        search.focus()
-                      }}
+                <div data-project-list className="min-h-0 overflow-y-auto overscroll-contain">
+                  {projectQuery.trim() && projectMatches.length === 0 ? (
+                    <p
+                      role="status"
+                      className="px-2 py-3 text-center text-sm text-muted-foreground"
                     >
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span
-                          data-project-title
-                          className="truncate font-medium"
-                          title={project.name}
-                        >
-                          <HighlightedText
-                            text={project.name}
-                            positions={titlePositions}
-                            highlightClassName="bg-transparent text-primary"
-                          />
-                        </span>
-                        {description ? (
+                      {t('No matching projects')}
+                    </p>
+                  ) : null}
+                  {visibleProjectMatches.map(
+                    ({ project, description, titlePositions, descriptionPositions }, index) => (
+                      <DropdownMenuItem
+                        key={project.id}
+                        data-project-id={project.id}
+                        className="items-start py-2"
+                        disabled={!onOpenProject}
+                        onSelect={() => onOpenProject?.(project.id)}
+                        onKeyDown={(event) => {
+                          if (index !== 0 || event.key !== 'ArrowUp') return
+                          const search = event.currentTarget
+                            .closest<HTMLElement>('[role="menu"]')
+                            ?.querySelector<HTMLInputElement>('[data-project-search]')
+                          if (!search) return
+                          event.preventDefault()
+                          event.stopPropagation()
+                          search.focus()
+                        }}
+                      >
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <span
-                            data-project-description
-                            className="line-clamp-2 break-words text-xs leading-4 text-muted-foreground"
+                            data-project-title
+                            className="truncate font-medium"
+                            title={project.name}
                           >
                             <HighlightedText
-                              text={description}
-                              positions={descriptionPositions}
+                              text={project.name}
+                              positions={titlePositions}
                               highlightClassName="bg-transparent text-primary"
                             />
                           </span>
-                        ) : null}
-                      </span>
-                    </DropdownMenuItem>
-                  )
-                )}
-                {!showAllProjects && remainingProjectCount > 0 ? (
-                  <DropdownMenuItem
-                    asChild
-                    onSelect={(event) => {
-                      event.preventDefault()
-                      const menu = (event.currentTarget as HTMLElement).closest<HTMLElement>(
-                        '[role="menu"]'
-                      )
-                      onShowAllProjectsChange?.(true)
-                      // The selected control unmounts after expansion; restore focus after that commit.
-                      window.setTimeout(() => {
-                        menu?.querySelector<HTMLElement>('[data-project-id]')?.focus()
-                      }, 0)
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="min-h-0! w-fit! gap-1 rounded-sm! bg-transparent! px-2 py-1 text-[11px]! text-muted-foreground! hover:bg-transparent! focus:bg-transparent! focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[highlighted]:bg-transparent! data-[highlighted]:text-foreground!"
+                          {description ? (
+                            <span
+                              data-project-description
+                              className="line-clamp-2 break-words text-xs leading-4 text-muted-foreground"
+                            >
+                              <HighlightedText
+                                text={description}
+                                positions={descriptionPositions}
+                                highlightClassName="bg-transparent text-primary"
+                              />
+                            </span>
+                          ) : null}
+                        </span>
+                      </DropdownMenuItem>
+                    )
+                  )}
+                  {!showAllProjects && remainingProjectCount > 0 ? (
+                    <DropdownMenuItem
+                      asChild
+                      onSelect={(event) => {
+                        event.preventDefault()
+                        const menu = (event.currentTarget as HTMLElement).closest<HTMLElement>(
+                          '[role="menu"]'
+                        )
+                        onShowAllProjectsChange?.(true)
+                        // Continue at the first newly revealed project when the expand control unmounts.
+                        window.setTimeout(() => {
+                          menu
+                            ?.querySelectorAll<HTMLElement>('[data-project-id]')
+                            [visibleProjectMatches.length]?.focus()
+                        }, 0)
+                      }}
                     >
-                      <ChevronDown
-                        className="size-3.5 shrink-0"
-                        strokeWidth={2}
-                        aria-hidden="true"
-                      />
-                      <span>
-                        {t('Show remaining {{count}} projects', {
-                          count: remainingProjectCount,
-                          defaultValue_one: 'Show remaining {{count}} project'
-                        })}
-                      </span>
-                    </button>
-                  </DropdownMenuItem>
-                ) : null}
+                      <button
+                        type="button"
+                        className="min-h-0! w-fit! gap-1 rounded-sm! bg-transparent! px-2 py-1 text-[11px]! text-muted-foreground! hover:bg-transparent! focus:bg-transparent! focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[highlighted]:bg-transparent! data-[highlighted]:text-foreground!"
+                      >
+                        <ChevronDown
+                          className="size-3.5 shrink-0"
+                          strokeWidth={2}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {t('Show remaining {{count}} projects', {
+                            count: remainingProjectCount,
+                            defaultValue_one: 'Show remaining {{count}} project'
+                          })}
+                        </span>
+                      </button>
+                    </DropdownMenuItem>
+                  ) : null}
+                </div>
                 {otherProjects.length > 0 ? <DropdownMenuSeparator /> : null}
                 <DropdownMenuItem
                   data-project-new
@@ -1269,39 +1322,14 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            {!mobileMode && sidebarToggle && sidebarToggle.state !== 'collapsed' ? (
-              <button
-                ref={sidebarToggleButtonRef}
-                type="button"
-                data-testid="workspace-sidebar-toggle"
-                className={cn(
-                  'grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-action-panel-toggle hover:bg-bg-300',
-                  sidebarInteractiveTransitionClassName
-                )}
-                aria-label={t('Collapse sidebar panel')}
-                aria-expanded={true}
-                aria-controls="left-panel"
-                aria-keyshortcuts={isMac ? 'Meta+B' : 'Control+B'}
-                title={t('Collapse sidebar panel')}
-                onClick={sidebarToggle.onToggle}
-              >
-                <PanelLeft className="size-4" strokeWidth={2} fill="none" aria-hidden="true" />
-              </button>
-            ) : null}
-            {mobileMode ? (
-              <button
-                type="button"
-                onClick={onMobileClose}
-                className="grid size-8 shrink-0 place-items-center rounded-lg text-text-300 hover:bg-bg-300 hover:text-text-000"
-                aria-label={t('Close navigation')}
-              >
-                <X className="size-4" aria-hidden="true" />
-              </button>
-            ) : null}
+            {!scheduleProjectId && sidebarControls}
           </div>
         </div>
 
-        <nav aria-label={t('Sessions')} className="flex min-h-0 flex-1 flex-col">
+        <nav
+          aria-label={t('Sessions')}
+          className={scheduleProjectId ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+        >
           {/* New stays disabled until persistence hydration has reconciled restored sessions. */}
           <div className="flex h-9 items-center gap-1 px-1.5">
             <button
@@ -1389,6 +1417,27 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
               type="button"
               className={cn(
                 'flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-sm text-text-000 hover:bg-bg-300 disabled:cursor-not-allowed disabled:opacity-50',
+                isScheduleOpen && 'bg-bg-300',
+                sidebarInteractiveTransitionClassName
+              )}
+              aria-expanded={isScheduleOpen}
+              disabled={!onOpenSchedule}
+              onClick={onOpenSchedule}
+            >
+              <span
+                className="flex size-3.5 shrink-0 items-center justify-center"
+                aria-hidden="true"
+              >
+                <Clock className="size-3.5" strokeWidth={2} />
+              </span>
+              <span>{t('Schedule')}</span>
+            </button>
+          </div>
+          <div className="flex h-9 items-center gap-1 px-1.5">
+            <button
+              type="button"
+              className={cn(
+                'flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-sm text-text-000 hover:bg-bg-300 disabled:cursor-not-allowed disabled:opacity-50',
                 isLibraryOpen && 'bg-bg-300',
                 sidebarInteractiveTransitionClassName
               )}
@@ -1407,29 +1456,26 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
             </button>
           </div>
 
+          <div className="flex h-9 items-center gap-1 px-1.5">
+            <button
+              type="button"
+              title={t('Resource center')}
+              className={cn(
+                'flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-sm text-text-000 hover:bg-bg-300 disabled:cursor-not-allowed disabled:opacity-50',
+                isMarketplaceOpen && 'bg-bg-300',
+                sidebarInteractiveTransitionClassName
+              )}
+              aria-controls="right-panel"
+              aria-pressed={isMarketplaceOpen}
+              disabled={!onOpenMarketplace}
+              onClick={onOpenMarketplace}
+            >
+              <Store className="size-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+              <span className="min-w-0 truncate">{t('Resource center')}</span>
+            </button>
+          </div>
+
           <div className="mx-2 my-1 h-px bg-border-300/15" />
-
-          {props.projectEntryFailed ? (
-            <ErrorNotice
-              className="mx-2 mb-2"
-              title={t('Could not open this project. Please retry.')}
-              secondaryButton={{
-                label: t('Dismiss'),
-                onClick: () => props.onDismissProjectEntryError?.()
-              }}
-            />
-          ) : null}
-
-          {props.researchNavigationFailed ? (
-            <ErrorNotice
-              className="mx-2 mb-2"
-              title={t('Could not open the research discussion. Please retry.')}
-              secondaryButton={{
-                label: t('Dismiss'),
-                onClick: () => props.onDismissResearchError?.()
-              }}
-            />
-          ) : null}
 
           <SessionHoverPreviewProvider>
             <ActionMenuProvider
@@ -1445,52 +1491,69 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
             >
               <SessionList
                 activeSessionId={activeSessionId}
+                activeSectionLabel={activeSectionLabel}
                 visible={
                   (!mobileMode || isMobileOpen) &&
                   sessions.some((session) => session.id === activeSessionId)
                 }
               >
-                {researchGroups.length > 0 ? (
-                  <section aria-label={t('Imported research')}>
-                    <div className="px-2 pb-[5px] pt-3.5 text-[11px] font-medium text-muted-foreground">
-                      {t('Imported research')}
-                    </div>
-                    {researchGroups.map((group) => (
-                      <div key={group.key} data-research-id={group.session.id} className="mb-1">
-                        {renderSession(group.session, 'Research', group)}
-                        {!collapsedResearch.has(group.key) ? (
-                          <div
-                            className="ml-5 border-l border-border-300/30 pl-1"
-                            data-research-discussions={group.session.id}
-                          >
-                            {group.discussions.map((session) => renderSession(session, 'Research'))}
-                            <button
-                              type="button"
-                              className="mx-1.5 flex w-[calc(100%-0.75rem)] items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs text-muted-foreground hover:bg-bg-300 hover:text-text-000 disabled:opacity-50"
-                              disabled={!canCreateConversation}
-                              onClick={() => props.onOpenResearch?.(group.source, true)}
-                            >
-                              <Plus className="size-3.5" aria-hidden="true" />
-                              {t('New discussion')}
-                            </button>
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
-                  </section>
-                ) : null}
-                {sections.length > 0 && researchGroups.length > 0 ? (
-                  <div className="mx-2 mb-1 mt-4 border-t border-border-300/15 pt-3 text-[11px] font-semibold text-text-100">
-                    {t('Conversations')}
-                  </div>
-                ) : null}
                 {sections.map((section) => (
-                  <div key={section.label}>
-                    <div className="px-2 pb-[5px] pt-3.5 text-[11px] font-medium text-muted-foreground">
-                      {t(section.label)}
-                    </div>
-                    {section.items.map((session) => renderSession(session, section.label))}
-                  </div>
+                  <details
+                    key={section.label}
+                    open
+                    data-section={section.label}
+                    className="group/section"
+                  >
+                    <summary className="flex cursor-pointer list-none items-center gap-1 px-2 pb-[5px] pt-3.5 text-[11px] font-medium text-muted-foreground outline-none [&::-webkit-details-marker]:hidden focus-visible:text-text-000">
+                      <ChevronRight
+                        className="size-3 shrink-0 transition-transform group-open/section:rotate-90 motion-reduce:transition-none"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {section.label === 'Imported research'
+                          ? t('Imported research')
+                          : t(section.label)}
+                      </span>
+                    </summary>
+                    {section.items.map((session) => {
+                      const presentedStatus = getPresentedSessionStatus(
+                        session,
+                        credentialPendingSessionIds,
+                        pendingInteractionFactsBySession
+                      )
+                      return (
+                        <SessionRow
+                          key={session.id}
+                          t={t}
+                          session={session}
+                          sectionLabel={section.label}
+                          isActive={session.id === activeSessionId}
+                          imported={isImportedSession(session)}
+                          shortcutNumber={shortcutNumberBySessionId.get(session.id)}
+                          presentedStatus={presentedStatus}
+                          filmInProgress={activeFilmSessionIds.has(session.id)}
+                          archiveAvailable={canArchiveSession?.(session) ?? false}
+                          mobileMode={mobileMode}
+                          isMac={isMac}
+                          showSessionShortcuts={showSessionShortcuts}
+                          previewSuppressed={openSessionActionsId === session.id}
+                          canMutateConversations={canMutateConversations}
+                          canDeleteConversations={canDeleteConversations}
+                          canDownloadArtifacts={canDownloadArtifacts}
+                          packageBusy={packageBusy}
+                          canPreviewSession={onPreviewSession !== undefined}
+                          canRenameTitle={onRenameSessionTitle !== undefined}
+                          canCheckArtifacts={onCheckArtifacts !== undefined}
+                          canExportSession={onExportSession !== undefined}
+                          canForkSession={onForkSession !== undefined}
+                          canExportPackage={onExportPackage !== undefined}
+                          canExportDiagnostics={onExportDiagnostics !== undefined}
+                          canArchiveAction={onArchiveSession !== undefined}
+                          actions={rowActions}
+                        />
+                      )
+                    })}
+                  </details>
                 ))}
               </SessionList>
             </ActionMenuProvider>
@@ -1532,10 +1595,9 @@ const WorkspaceSidebarView = (props: WorkspaceSidebarViewProps): React.JSX.Eleme
 
 const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.JSX.Element => {
   const { t } = useTranslation()
-  const [assigningSession, setAssigningSession] = useState<ChatSession>()
-  if (assigningSession && assigningSession.projectId !== props.importProjectId) {
-    setAssigningSession(undefined)
-  }
+  const [film, setFilm] = useState<ResearchVideoPresentationRequest>()
+  const filmInvocation = useRef(0)
+  const filmReturnFocus = useRef<HTMLElement | null>(null)
   const mounted = useRef(true)
   const pendingOpen = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const cancelPendingOpen = useCallback(() => {
@@ -1554,25 +1616,17 @@ const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.
   }, [])
   const callbacks: SessionRowCallbacks = {
     ...sessionRowCallbacks(props),
-    onViewOriginalRecord: (session) => props.onOpenSession(session.id),
-    onAssignResearch: setAssigningSession,
-    onRemoveResearch: async (session) => {
-      const persisted = await window.api.sessionReplay.setResearchMembership({
-        projectId: session.projectId,
-        sessionId: session.id,
-        expectedRevision: session.revision ?? 0
-      })
-      if (useSessionStore.getState().sessions.some((row) => row.id === session.id)) {
-        useSessionStore.getState().upsertPersistedSession(persisted)
-      }
-    },
     onViewReplay: (session) => {
-      showSessionReplay(
-        session.projectId,
-        session.id,
-        session.title,
-        useNavigationStore.getState().activeProjectId ?? session.projectId
-      )
+      usePreviewWorkbenchStore
+        .getState()
+        .upsertAndActivateItem(
+          createSessionReplayItem(
+            session.projectId,
+            session.id,
+            session.title,
+            useNavigationStore.getState().activeProjectId ?? session.projectId
+          )
+        )
     },
     onDiscussSession: async (session) => {
       const navigationRevision = useNavigationStore.getState().explicitNavigationRevision
@@ -1583,8 +1637,12 @@ const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.
       )
         return
       if (!context) throw new Error(t('No recorded steps are available.'))
-      if (!(await openResearchDiscussion(context)))
-        throw new Error(t('Could not open the research discussion. Please retry.'))
+      if (!openDiscussionDraft(context))
+        throw new Error(
+          t(
+            'Could not open the discussion. Check that the source project is available and try again.'
+          )
+        )
     }
   }
   const latestCallbacks = useRef(callbacks)
@@ -1595,24 +1653,46 @@ const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.
   })
   const rowActions = useMemo<SessionRowCallbacks>(
     () => ({
+      onOpenResearchFilm: isDesktopRenderer()
+        ? async (session) => {
+            const revision = ++filmInvocation.current
+            const sidebar = latestProps.current
+            filmReturnFocus.current = sidebar.mobileMode
+              ? (sidebar.onMobileClose?.() ?? null)
+              : document.getElementById(sessionButtonId(session.id, false))
+            const request = { projectId: session.projectId, sessionId: session.id }
+            const source =
+              session.contentLoaded === false ? await window.api.sessions.loadOne(request) : session
+            if (
+              !mounted.current ||
+              revision !== filmInvocation.current ||
+              !latestProps.current.sessions.some(
+                (row) => row.id === session.id && row.projectId === session.projectId
+              )
+            )
+              return
+            const graph = source?.conversationGraph
+            setFilm({
+              ...request,
+              branchId: graph?.frames.find((frame) => frame.id === graph.rootFrameId)
+                ?.activeBranchId
+            })
+          }
+        : undefined,
       onSessionContextMenu: cancelPendingOpen,
-      onOpenSession: (sessionId, clickDetail = 0, researchSource) => {
+      onOpenSession: (sessionId, clickDetail = 0) => {
         cancelPendingOpen()
         if (latestProps.current.mobileMode && clickDetail > 0) {
           // Opening closes the mobile sidebar and makes it inert. Keep it interactive
           // briefly so a second pointer click can reach the existing editor action.
           pendingOpen.current = setTimeout(() => {
             pendingOpen.current = undefined
-            const session = latestProps.current.sessions.find((row) => row.id === sessionId)
-            if (
-              session &&
-              (!researchSource || sameResearch(importedResearchSource(session), researchSource))
-            ) {
-              latestCallbacks.current.onOpenSession(sessionId, 0, researchSource)
+            if (latestProps.current.sessions.some((session) => session.id === sessionId)) {
+              latestCallbacks.current.onOpenSession(sessionId)
             }
           }, 300)
         } else {
-          latestCallbacks.current.onOpenSession(sessionId, 0, researchSource)
+          latestCallbacks.current.onOpenSession(sessionId)
         }
       },
       onPreviewSession: (sessionId) => latestCallbacks.current.onPreviewSession?.(sessionId),
@@ -1628,11 +1708,6 @@ const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.
       onViewReplay: (session) => latestCallbacks.current.onViewReplay?.(session),
       onDiscussSession: async (session) => {
         await latestCallbacks.current.onDiscussSession?.(session)
-      },
-      onViewOriginalRecord: (session) => latestCallbacks.current.onViewOriginalRecord?.(session),
-      onAssignResearch: (session) => latestCallbacks.current.onAssignResearch?.(session),
-      onRemoveResearch: async (session) => {
-        await latestCallbacks.current.onRemoveResearch?.(session)
       },
       onExportSession: (session) => latestCallbacks.current.onExportSession?.(session),
       onForkSession: async (session) => {
@@ -1655,14 +1730,17 @@ const WorkspaceSidebarConnectedView = (props: WorkspaceSidebarViewProps): React.
   return (
     <>
       <WorkspaceSidebarView {...props} rowActions={rowActions} />
-      {assigningSession && assigningSession.projectId === props.importProjectId ? (
-        <ResearchMembershipDialog
-          key={assigningSession.id}
-          session={assigningSession}
-          research={props.researchGroups ?? buildResearchNavigation(props.sessions).research}
-          onClose={() => setAssigningSession(undefined)}
+      {film && (
+        <ResearchVideoDialog
+          key={JSON.stringify(film)}
+          {...film}
+          onDismiss={() => {
+            setFilm(undefined)
+            filmReturnFocus.current?.focus()
+            filmReturnFocus.current = null
+          }}
         />
-      ) : null}
+      )}
     </>
   )
 }
@@ -1672,8 +1750,8 @@ const WorkspaceSidebar = (props: WorkspaceSidebarProps): React.JSX.Element => {
   const packageBusy = usePackageOperationStore((state) => packageOperationActive(state.operation))
   const {
     credentialPendingSessionIds = EMPTY_CREDENTIAL_SESSION_IDS,
+    activeFilmSessionIds = EMPTY_ACTIVE_FILM_SESSION_IDS,
     onOpenSession,
-    onMobileClose,
     sessions
   } = props
   const [now, setNow] = useState(Date.now)
@@ -1681,102 +1759,6 @@ const WorkspaceSidebar = (props: WorkspaceSidebarProps): React.JSX.Element => {
   const [openSessionActionsId, setOpenSessionActionsId] = useState<string | null>(null)
   const [showAllProjects, setShowAllProjects] = useState(false)
   const [projectQuery, setProjectQuery] = useState('')
-  const [collapsedResearch, setCollapsedResearch] = useState<ReadonlySet<string>>(() => new Set())
-  const [researchNavigationFailed, setResearchNavigationFailed] = useState(false)
-  const activeDraftResearch = useResearchWorkspaceStore((state) =>
-    props.importProjectId ? state.draftResearchByProject[props.importProjectId] : undefined
-  )
-  const explicitNavigationRevision = useNavigationStore((state) => state.explicitNavigationRevision)
-  const researchNavigation = useMemo(
-    () =>
-      buildResearchNavigation(
-        getSessionSections(
-          sessions,
-          now,
-          credentialPendingSessionIds,
-          pendingInteractionFactsBySession
-        ).flatMap((section) => section.items)
-      ),
-    [sessions, now, credentialPendingSessionIds, pendingInteractionFactsBySession]
-  )
-  const ordinarySections = useMemo(
-    () =>
-      getSessionSections(
-        researchNavigation.ordinary,
-        now,
-        credentialPendingSessionIds,
-        pendingInteractionFactsBySession
-      ),
-    [
-      researchNavigation.ordinary,
-      now,
-      credentialPendingSessionIds,
-      pendingInteractionFactsBySession
-    ]
-  )
-  const visibleRows = useMemo(
-    () =>
-      visibleResearchNavigationRows(
-        researchNavigation.research,
-        ordinarySections.flatMap((section) => section.items),
-        collapsedResearch
-      ),
-    [researchNavigation.research, ordinarySections, collapsedResearch]
-  )
-  const activeGroupKey = researchNavigation.research.find(
-    (group) =>
-      group.session.id === props.activeSessionId ||
-      group.discussions.some((session) => session.id === props.activeSessionId) ||
-      (!props.activeSessionId && sameResearch(group.source, activeDraftResearch))
-  )?.key
-  // Reopening the selected child through search is still a navigation, even when its id is unchanged.
-  const selectionKey = JSON.stringify([
-    props.activeSessionId,
-    activeGroupKey,
-    explicitNavigationRevision
-  ])
-  const [previousSelectionKey, setPreviousSelectionKey] = useState(selectionKey)
-  if (previousSelectionKey !== selectionKey) {
-    setPreviousSelectionKey(selectionKey)
-    if (activeGroupKey && collapsedResearch.has(activeGroupKey)) {
-      const next = new Set(collapsedResearch)
-      next.delete(activeGroupKey)
-      setCollapsedResearch(next)
-    }
-  }
-  const navigationAbort = useRef<AbortController | undefined>(undefined)
-  useEffect(() => () => navigationAbort.current?.abort(), [])
-  const openResearch = useCallback(
-    (source: ResearchMembership, newDiscussion?: boolean): void => {
-      navigationAbort.current?.abort()
-      const controller = new AbortController()
-      navigationAbort.current = controller
-      setResearchNavigationFailed(false)
-      const navigationRevision = useNavigationStore.getState().explicitNavigationRevision
-      void openResearchWorkspace(source, {
-        newDiscussion,
-        signal: controller.signal,
-        afterNavigate: newDiscussion ? requestComposerFocus : undefined
-      })
-        .then((opened) => {
-          if (
-            !opened &&
-            !controller.signal.aborted &&
-            useNavigationStore.getState().explicitNavigationRevision === navigationRevision
-          )
-            setResearchNavigationFailed(true)
-          if (opened && !controller.signal.aborted) onMobileClose?.()
-        })
-        .catch(() => {
-          if (
-            !controller.signal.aborted &&
-            useNavigationStore.getState().explicitNavigationRevision === navigationRevision
-          )
-            setResearchNavigationFailed(true)
-        })
-    },
-    [onMobileClose]
-  )
   const canSearchProjects = (props.otherProjects?.length ?? 0) > INITIAL_PROJECT_MENU_LIMIT
   const effectiveProjectQuery = canSearchProjects ? projectQuery : ''
   if (!canSearchProjects && (projectQuery || showAllProjects)) {
@@ -1789,10 +1771,10 @@ const WorkspaceSidebar = (props: WorkspaceSidebarProps): React.JSX.Element => {
   )
   const nextSectionRefreshAt = getNextSessionSectionRefreshAt(sessions, now)
   const isMac = window.api?.platform === 'darwin'
-
-  // Reclassify recent completions at 15 minutes and date groups at local midnight without waiting
-  // for unrelated Session activity to trigger a render.
+  // Reclassify recent completions after their 15-minute grace period without waiting for unrelated
+  // Session activity to trigger a render.
   useEffect(() => {
+    if (nextSectionRefreshAt === undefined) return
     const timeoutId = window.setTimeout(
       () => setNow(Date.now()),
       Math.max(1, nextSectionRefreshAt - Date.now() + 1)
@@ -1826,12 +1808,19 @@ const WorkspaceSidebar = (props: WorkspaceSidebarProps): React.JSX.Element => {
       const shortcutNumber = Number(event.key)
       if (!Number.isInteger(shortcutNumber) || shortcutNumber < 1 || shortcutNumber > 9) return
 
-      const row = visibleRows.at(shortcutNumber - 1)
-      if (!row) return
+      const session = getSessionSections(
+        sessions,
+        now,
+        credentialPendingSessionIds,
+        pendingInteractionFactsBySession,
+        activeFilmSessionIds
+      )
+        .flatMap((section) => section.items)
+        .at(shortcutNumber - 1)
+      if (!session) return
 
       event.preventDefault()
-      if (row.kind === 'research') openResearch(row.source)
-      else onOpenSession(row.session.id)
+      onOpenSession(session.id)
     }
 
     const handleKeyUp = (event: KeyboardEvent): void => {
@@ -1848,27 +1837,19 @@ const WorkspaceSidebar = (props: WorkspaceSidebarProps): React.JSX.Element => {
       window.removeEventListener('keyup', handleKeyUp)
       window.removeEventListener('blur', hideSessionShortcuts)
     }
-  }, [isMac, onOpenSession, openResearch, visibleRows])
+  }, [
+    activeFilmSessionIds,
+    credentialPendingSessionIds,
+    isMac,
+    now,
+    onOpenSession,
+    pendingInteractionFactsBySession,
+    sessions
+  ])
 
   return (
     <WorkspaceSidebarConnectedView
       {...props}
-      researchGroups={researchNavigation.research}
-      ordinarySections={ordinarySections}
-      visibleRows={visibleRows}
-      activeDraftResearch={activeDraftResearch}
-      collapsedResearch={collapsedResearch}
-      onToggleResearch={(key) => {
-        setCollapsedResearch((current) => {
-          const next = new Set(current)
-          if (next.has(key)) next.delete(key)
-          else next.add(key)
-          return next
-        })
-      }}
-      onOpenResearch={openResearch}
-      researchNavigationFailed={researchNavigationFailed}
-      onDismissResearchError={() => setResearchNavigationFailed(false)}
       pendingInteractionFactsBySession={pendingInteractionFactsBySession}
       packageBusy={packageBusy}
       now={now}

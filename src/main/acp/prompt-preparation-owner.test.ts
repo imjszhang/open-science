@@ -9,11 +9,16 @@ import type { FileReference } from '../../shared/artifacts'
 import { claudeCodeFramework } from '../agent-framework/claude-code'
 import { codeBuddyFramework } from '../agent-framework/codebuddy'
 import { codexFramework } from '../agent-framework/codex'
+import { opencodeFramework } from '../agent-framework/opencode'
+import { harnessFramework } from '../agent-framework/harness'
+import { HARNESS_USER_TEXT_RANGE } from '../harness-acp/config'
 import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-server'
 import type { ContextWindowTurnHandle } from './context-usage-tracker'
 import type { ImageInputCompatibilityOwner } from './image-input-compatibility-owner'
 import { AcpPromptPreparationOwner, type PreparedPromptHandle } from './prompt-preparation-owner'
 import { AcpSessionPresentationPolicy } from './session-presentation-policy'
+import { AcpTurnSkillOwner } from './turn-skill-owner'
+import * as sandbox from '@aipoch/notebook-network-sandbox'
 
 type Mock = ReturnType<typeof vi.fn>
 type TestContextTurn = ContextWindowTurnHandle & {
@@ -32,6 +37,7 @@ type Fixture = {
   authorizeReferencedUploads: Mock
   releaseGrant: Mock
   registerTurnInputs: Mock
+  isReplNamespaceUnavailable: Mock
   promptClose: Mock
 }
 
@@ -92,10 +98,13 @@ const setup = (
   const releaseGrant = vi.fn()
   const authorizeReferencedUploads = vi.fn(async () => releaseGrant)
   const registerTurnInputs = vi.fn(async () => undefined)
+  const isReplNamespaceUnavailable = vi.fn(() => false)
   const owner = new AcpPromptPreparationOwner({
     promptContent,
     classificationImages,
-    imageInputCompatibility,
+    imageInputCompatibility: imageInputCompatibility
+      ? { isAvailable: async () => true, ...imageInputCompatibility }
+      : undefined,
     presentation: new AcpSessionPresentationPolicy(),
     contextUsage,
     selectBridgeSkills: vi.fn(async () => []),
@@ -104,6 +113,7 @@ const setup = (
     memory,
     isMemoryEnabledForSession,
     notebook: {
+      isReplNamespaceUnavailable,
       peekHandoffContext: vi.fn(() => ({
         executionCount: 1,
         cells: [],
@@ -177,11 +187,136 @@ const setup = (
     authorizeReferencedUploads,
     releaseGrant,
     registerTurnInputs,
+    isReplNamespaceUnavailable,
     promptClose
   }
 }
 
 describe('AcpPromptPreparationOwner', () => {
+  it('marks only the original user text in a prepared built-in Agent prompt', async () => {
+    const userText = 'Analyze the result.'
+    const fixture = setup(undefined, { recallForPrompt: async () => 'recalled memory' })
+    fixture.turnSkill.prepareProvider.mockResolvedValueOnce({
+      text: 'Skill guidance\n\n' + userText,
+      codexSkillInputs: []
+    })
+    const preview = { type: 'text' as const, text: 'Attachment preview file:///example/data.csv' }
+    fixture.promptContent.prepare.mockImplementationOnce(async (input) => ({
+      content: [{ type: 'text', text: (input as { text: string }).text }, preview],
+      historyImageCount: 0,
+      close: fixture.promptClose
+    }))
+    const handle = await fixture.prepare({
+      request: request({ text: userText, historyPreamble: 'replayed history' }),
+      markUserPromptText: true,
+      backend: {
+        framework: harnessFramework,
+        session: { modelRequired: false },
+        prompt: { systemPromptAppends: [], persistentSystemPrompt: 'system instructions' },
+        context: { window: 100_000, supportsImageInput: true },
+        adapter: {}
+      }
+    })
+    try {
+      if (handle.status !== 'ready' || !Array.isArray(handle.content))
+        throw new Error('Expected a prepared prompt')
+      const [first, attachment] = handle.content
+      if (first.type !== 'text') throw new Error('Expected a prepared text block')
+      expect(first.text).toContain('replayed history')
+      expect(first.text).toContain('recalled memory')
+      expect(first.text).toContain('Skill guidance')
+      expect(first._meta?.[HARNESS_USER_TEXT_RANGE]).toEqual([
+        first.text.length - userText.length,
+        first.text.length
+      ])
+      expect(attachment).toEqual(preview)
+    } finally {
+      handle.close()
+    }
+  })
+
+  it.each([
+    { framework: harnessFramework, bridge: false },
+    { framework: claudeCodeFramework, bridge: false },
+    { framework: opencodeFramework, bridge: false },
+    { framework: codexFramework, bridge: false },
+    { framework: codexFramework, bridge: true }
+  ])(
+    'projects missing REPL state into the current turn for $framework.id / bridge=$bridge',
+    async ({ framework, bridge }) => {
+      const fixture = setup()
+      fixture.isReplNamespaceUnavailable.mockReturnValue(true)
+      const backend = {
+        framework,
+        session: { modelRequired: false },
+        prompt: { systemPromptAppends: [], persistentSystemPrompt: 'stable system' },
+        context: { window: 100_000, supportsImageInput: true },
+        adapter: { nativeMcpEnabled: !bridge, bridgeMcpAliasesEnabled: bridge }
+      }
+      const handle = await fixture.prepare({ backend, request: request() })
+      const text = fixture.promptContent.prepare.mock.calls[0][0].text
+      expect(text).toContain('<open_science_repl_state>')
+      expect(text).toContain('Previous JavaScript variables are unavailable')
+      expect(text).toContain('does not invalidate prior results or saved files')
+      expect(text.indexOf('<open_science_repl_state>')).toBeLessThan(text.indexOf('prepared task'))
+      expect(backend.prompt.persistentSystemPrompt).toBe('stable system')
+      expect(fixture.isReplNamespaceUnavailable).toHaveBeenCalledWith(
+        'project-1',
+        'session-1',
+        undefined
+      )
+      handle.close()
+
+      fixture.isReplNamespaceUnavailable.mockReturnValue(false)
+      const next = await fixture.prepare({ backend, request: request({ contextReset: true }) })
+      expect(fixture.promptContent.prepare.mock.calls[1][0].text).not.toContain(
+        '<open_science_repl_state>'
+      )
+      next.close()
+    }
+  )
+
+  it('reads continuity for the requested root Frame', async () => {
+    const fixture = setup()
+    const handle = await fixture.prepare({
+      request: request({
+        provenanceContext: {
+          rootFrameId: 'root-2',
+          agentFrameId: 'root-2',
+          messageBranchId: 'branch-2',
+          runtimeSegmentId: 'segment-2',
+          promptMessageId: 'prompt-2'
+        }
+      })
+    })
+    expect(fixture.isReplNamespaceUnavailable).toHaveBeenCalledWith(
+      'project-1',
+      'session-1',
+      'root-2'
+    )
+    handle.close()
+  })
+
+  it.each(['reviewer', 'side-chat', 'delegate'])(
+    'does not read root REPL state for %s',
+    async (role) => {
+      const fixture = setup()
+      fixture.isReplNamespaceUnavailable.mockReturnValue(true)
+      const handle = await fixture.prepare({ role })
+      expect(fixture.isReplNamespaceUnavailable).not.toHaveBeenCalled()
+      handle.close()
+    }
+  )
+
+  it('does not query REPL state when tools are absent or preparation was cancelled', async () => {
+    const fixture = setup()
+    const handle = await fixture.prepare({
+      tooling: { artifacts: false, notebook: false, skillImport: false }
+    })
+    handle.close()
+    await fixture.prepare({ cancellationCheckpoint: async () => 'cancelled' })
+    expect(fixture.isReplNamespaceUnavailable).not.toHaveBeenCalled()
+  })
   it('uses the optional reading classifier only for an ambiguous active linked PDF request', async () => {
     const classifyReadingRoute = vi.fn(async ({ text }: { text: string }) => {
       expect(text).toBe('What are the main contributions?')
@@ -823,8 +958,63 @@ describe('AcpPromptPreparationOwner', () => {
     expect(handle.promptPrefix).not.toContain('ssh:cedar-gpu')
   })
 
+  it('cancels preparation when WSL resource mapping is aborted', async () => {
+    const controller = new AbortController()
+    const started = Promise.withResolvers<void>()
+    const mapping = vi.spyOn(sandbox, 'mapWsl2Path').mockImplementation(
+      (_target, _path, signal) =>
+        new Promise((_resolve, reject) => {
+          signal!.addEventListener('abort', () => reject(signal!.reason), { once: true })
+          started.resolve()
+        })
+    )
+    const fixture = setup(undefined, undefined, undefined, {
+      shellRuntimeBindingFor: () => ({
+        kind: 'wsl2-bash',
+        profileId: 'profile',
+        distro: 'Ubuntu',
+        user: 'researcher'
+      })
+    })
+    const skills = new AcpTurnSkillOwner({
+      skills: { needForceLoad: async () => [], namesForIds: async () => ['paper-review'] },
+      requestSkillsReload: vi.fn()
+    })
+    try {
+      const preparing = fixture.prepare({
+        signal: controller.signal,
+        turnSkill: await skills.authorize({ selectedSkillIds: ['paper-review'] }),
+        backend: {
+          framework: codeBuddyFramework,
+          session: {
+            modelRequired: false,
+            options: { [OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION]: { root: 'C:\\skills' } }
+          },
+          prompt: { systemPromptAppends: [] },
+          context: { supportsImageInput: false },
+          adapter: { nativeMcpEnabled: true, bridgeMcpAliasesEnabled: false }
+        }
+      })
+      await started.promise
+      controller.abort(new DOMException('Stopped by user', 'AbortError'))
+      await expect(preparing).resolves.toMatchObject({ status: 'cancelled' })
+      expect(fixture.promptContent.prepare).not.toHaveBeenCalled()
+      expect(fixture.contextUsage.beginTurn).not.toHaveBeenCalled()
+    } finally {
+      controller.abort()
+      mapping.mockRestore()
+    }
+  })
+
   it('carries preloaded CodeBuddy Skill activity without attaching Codex-only metadata', async () => {
-    const fixture = setup()
+    const shellRuntime = {
+      kind: 'wsl2-bash' as const,
+      profileId: 'profile',
+      distro: 'Ubuntu',
+      user: 'researcher'
+    }
+    const shellRuntimeBindingFor = vi.fn(() => shellRuntime)
+    const fixture = setup(undefined, undefined, undefined, { shellRuntimeBindingFor })
     fixture.turnSkill.prepareProvider.mockImplementationOnce(async (input) => {
       input.codebuddy?.observeUsage?.({
         sourceInvocationId: 'selector-call-1',
@@ -872,6 +1062,7 @@ describe('AcpPromptPreparationOwner', () => {
         frameworkId: 'codebuddy',
         codebuddy: {
           root: '/app-data/codebuddy/skill-runtime',
+          shellRuntime,
           selectorAvailable: true,
           selectSkills: expect.any(Function),
           signal: expect.any(AbortSignal),
@@ -879,6 +1070,7 @@ describe('AcpPromptPreparationOwner', () => {
         }
       })
     )
+    expect(shellRuntimeBindingFor).toHaveBeenCalledWith('session-1')
     expect(handle).toMatchObject({
       status: 'ready',
       skillRuntimeAllowlist: [],

@@ -29,6 +29,7 @@ import * as reviewer from './renderer-contracts/reviewer'
 import * as runtime from './renderer-contracts/runtime'
 import * as settingsConnectors from './renderer-contracts/settings-connectors'
 import * as settingsModels from './renderer-contracts/settings-models'
+import * as settingsLab from './renderer-contracts/settings-lab'
 import * as settingsSkills from './renderer-contracts/settings-skills'
 import * as settingsPreferences from './renderer-contracts/settings-preferences'
 import * as specialist from './renderer-contracts/specialist'
@@ -57,6 +58,8 @@ export const RENDERER_API_CONTRACT = composeRendererApiContract(
   notebook.contracts,
   notifications.contracts,
   previews.officePreviewAttachFrameContracts,
+  previews.pptxEditContracts,
+  previews.pptxDraftContracts,
   permissions.contracts,
   files.platformContracts,
   sessionReplay.contracts,
@@ -90,6 +93,7 @@ export const RENDERER_API_CONTRACT = composeRendererApiContract(
   settingsModels.settingsInstallClaudeContracts,
   settingsPreferences.settingsIsEncryptionAvailableContracts,
   settingsModels.settingsIsNpmAvailableContracts,
+  settingsLab.settingsLabContracts,
   settingsSkills.settingsListAgentHomeSkillsContracts,
   settingsPreferences.settingsListAppIconsContracts,
   settingsConnectors.settingsListConnectorsContracts,
@@ -120,10 +124,12 @@ export const RENDERER_API_CONTRACT = composeRendererApiContract(
   settingsConnectors.settingsSetOpenAlexCredentialContracts,
   settingsPreferences.settingsSetNetworkProxyContracts,
   settingsModels.settingsSetReviewerModelContracts,
+  settingsModels.settingsSetPromptOptimizationModelContracts,
   settingsSkills.settingsSetSkillEnabledContracts,
   settingsModels.settingsSetSubagentModelContracts,
   settingsConnectors.settingsSetToolPermissionContracts,
   settingsModels.settingsSetVisionModelContracts,
+  settingsModels.settingsImageModelsContracts,
   settingsConnectors.settingsUpdateCustomServerContracts,
   settingsSkills.settingsUpdateSkillContracts,
   settingsModels.settingsUpsertProviderContracts,
@@ -132,6 +138,7 @@ export const RENDERER_API_CONTRACT = composeRendererApiContract(
   specialist.contracts,
   storage.contracts,
   projects.bookmarksResolvePdfSourceContracts,
+  projects.scheduleContracts,
   previews.pdfAnnotationsListContracts,
   projects.tagsCreateContracts,
   update.updateApplyContracts,
@@ -185,6 +192,7 @@ const RENDERER_CAPABILITY_ORDER = Object.freeze([
   'literature',
   'memory',
   'logs',
+  'resource-recording',
   'managed-file-versions',
   'network',
   'notebook',

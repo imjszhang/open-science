@@ -1,4 +1,6 @@
+import { assertTaskRunTracingReady, requiresTaskRunTracing } from './task-run-tracing'
 import { recordMainAgentContext } from './main-agent-process-ownership'
+import { HARNESS_EPHEMERAL_SESSION, HARNESS_OWNER } from '../harness-acp/config'
 import type { ActiveSession, ClientConnection } from '@agentclientprotocol/sdk'
 import { resolve } from 'node:path'
 import type {
@@ -17,6 +19,7 @@ import {
 } from './session-capability-owner'
 import type { AcpSessionConfigurator } from './session-configurator'
 import { AcpSessionPresentationPolicy } from './session-presentation-policy'
+import { retainSessionCreationCleanup } from './session-creation-cleanup'
 import type {
   AcpPrimarySessionIdentityReservationResult,
   AcpSessionRegistry
@@ -50,6 +53,7 @@ type AcpProviderSessionCreatorDependencies = Readonly<{
   // undefined when the project has no Agent Context or the lookup fails; failures never block
   // session creation.
   resolveProjectAgentContext?: (projectId: string) => Promise<string | undefined>
+  authorizedDirectories?: { initialize(session: ActiveSession): Promise<void> }
   registerSessionSpecialist?: (sessionId: string, specialistId: string | undefined) => void
   updateCwd: (cwd: string) => void
   pushEvent: (event: CreationEvent) => void
@@ -62,7 +66,10 @@ export class AcpProviderSessionCreator {
 
   constructor(private readonly deps: AcpProviderSessionCreatorDependencies) {}
 
-  async create(request: AcpCreateSessionRequest = {}): Promise<AcpCreateSessionResponse> {
+  async create(
+    request: AcpCreateSessionRequest = {},
+    beforePublish?: () => void
+  ): Promise<AcpCreateSessionResponse> {
     let capability: SessionCapabilityProvision | undefined
     let provisionalSession: ActiveSession | undefined
     let reservation: ReturnType<AcpSessionRegistry['reserve']>['reservation']
@@ -75,6 +82,10 @@ export class AcpProviderSessionCreator {
       const connection = await this.deps.ensureConnected(cwd)
       this.deps.assertCurrentConnection(connection)
       const startupBackend = this.deps.currentBackend()
+      if (requiresTaskRunTracing(request)) {
+        await assertTaskRunTracingReady(startupBackend.framework.id, connection)
+        this.deps.assertCurrentConnection(connection)
+      }
       const startupGeneration = this.deps.registry.startupGeneration
       const specialist = await this.resolveSpecialist(request.specialistId, startupBackend)
       const projectContextAppend = await this.resolveProjectAgentContext(projectId)
@@ -115,7 +126,17 @@ export class AcpProviderSessionCreator {
         .buildSession({
           cwd,
           mcpServers: sessionCapabilities.mcpServers,
-          ...setup.metaArg
+          ...setup.metaArg,
+          ...(startupBackend.framework.id === 'open-science-agent'
+            ? {
+                _meta: {
+                  ...setup.metaArg._meta,
+                  ...(capability.descriptor.role === 'restricted-inference'
+                    ? { [HARNESS_EPHEMERAL_SESSION]: true }
+                    : { [HARNESS_OWNER]: { projectId } })
+                }
+              }
+            : {})
         })
         .start()
       provisionalSession = session
@@ -137,6 +158,7 @@ export class AcpProviderSessionCreator {
       log.info('createSession: configurePermissionProfile', this.deps.diagnosticContext())
       log.info('createSession: applySessionModel', this.deps.diagnosticContext())
       const permissionProfile = normalizePermissionProfile(request.permissionProfile)
+      await this.deps.authorizedDirectories?.initialize(session)
       let backend = this.deps.currentBackend()
       let configuration = await this.deps.configurator.configure({
         backend,
@@ -160,6 +182,11 @@ export class AcpProviderSessionCreator {
           continue
         }
         identityReservation.assertCurrent()
+        beforePublish?.()
+        const startsFreshMainContext =
+          provisionedCapability.descriptor.role === 'primary' &&
+          request.specialistId === undefined &&
+          !this.deps.registry.lookup(session.sessionId)
         const { aggregate } = this.deps.registry.publish(identityReservation, session.sessionId, {
           session,
           cwd,
@@ -176,6 +203,7 @@ export class AcpProviderSessionCreator {
         aggregate.setSpecialistId(request.specialistId)
         provisionedCapability.commit(session.sessionId)
         provisionedCapability.registerBridgeMcpSession?.(session.sessionId, session.sessionId)
+        if (startsFreshMainContext) aggregate.confirmFreshMainContext(session)
         provisionalSession = undefined
         identityReservation.release()
         reservation = undefined
@@ -207,11 +235,20 @@ export class AcpProviderSessionCreator {
       }
       this.disposeProvisional(provisionalSession, 'primary startup session disposal failed')
       if (capability) {
-        try {
-          await capability.release({ ownsStableIdentity: true })
-        } catch (cleanupError) {
-          this.safeLogError('primary capability release failed', cleanupError, undefined, false)
-        }
+        const ownedCapability = capability
+        const ownedReservation = reservation
+        // Transfer protection to cleanup before returning the original startup error.
+        reservation = undefined
+        const cleanup = (async (): Promise<void> => {
+          try {
+            await ownedCapability.release({ ownsStableIdentity: true })
+          } catch (cleanupError) {
+            this.safeLogError('primary capability release failed', cleanupError, undefined, false)
+          } finally {
+            ownedReservation?.release()
+          }
+        })()
+        retainSessionCreationCleanup(startupError, cleanup)
       }
       this.safeLogError('createSession: failed', startupError)
       throw startupError

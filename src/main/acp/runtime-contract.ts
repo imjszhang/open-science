@@ -2,6 +2,7 @@ import type { AuthorizedDirectoryNotices } from '../local-fs/authorized-director
 import type { EffectiveSpecialistSkills } from '@aipoch/specialists'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type {
+  AcpCancelPromptRequest,
   AcpPermissionSettlementState,
   AcpRuntimeEvent,
   AcpStateUpdate
@@ -18,6 +19,7 @@ import type {
   ShellRuntimeBinding
 } from '../../shared/notebook'
 import type { SideChatSendMessageRequest, SideChatSendMessageResult } from '../../shared/side-chat'
+import type { TaskContinuationTracker } from '../../shared/task-continuation'
 import type { UploadedAttachment } from '../../shared/uploads'
 import type {
   AgentFramework,
@@ -36,12 +38,12 @@ import type {
   LiteratureLibraryScope,
   LiteratureLibrarySearchResult
 } from '../literature/library-mcp-server'
-import type { LiteratureReadDocumentRequest } from '../literature/mcp-server'
+import type { LiteratureReadDocumentRequest } from '../literature/mcp-contract'
 import type { NotebookRpcConnection } from '../notebook/mcp-server'
 import type {
-  AuthorizeNotebookRuntimeBindingAdmission,
-  CanOwnNotebookRuntimeBindingDecision
-} from '../notebook/runtime-binding-admission'
+  NotebookExecutionIntent,
+  NotebookExecutionIntentScope
+} from '../notebook/execution-intent'
 import type { NotebookHandoffContext } from '../notebook/session-read-model'
 import type { PermissionGrantRegistry } from '../permission-grants/registry'
 import type {
@@ -83,6 +85,8 @@ export type AcpRuntimeCallbacks = {
 }
 
 export type AcpRuntimeOptions = {
+  trackTaskContinuation?: TaskContinuationTracker
+  schedules?: import('../schedules/mcp').ScheduleMcp
   prepareSessionReading?: PrepareSessionReading
   classifySkills?: import('../../shared/classification').ClassifySkills
   classifyReadingRoute?: import('../../shared/classification').ClassifyReadingRoute
@@ -92,6 +96,10 @@ export type AcpRuntimeOptions = {
   // Disposable framework homes must retain the same read protection as app-owned config roots.
   additionalProtectedReadRoots?: readonly string[]
   callbacks?: AcpRuntimeCallbacks
+  // Restricted inference classifies operational notices; ordinary chat keeps its presentation.
+  separateProviderNotices?: boolean
+  // Restricted inference can recover a provider's truncated response from its turn observations.
+  recoverOutputTruncation?: boolean
   auxiliaryUsage?: Readonly<{
     projectIdForSession: (sessionId: string) => Promise<string | undefined>
     record: (
@@ -143,6 +151,11 @@ export type AcpRuntimeOptions = {
   plan?: AcpRuntimePlanOptions
   permissionWait?: {
     networkApprovalOwner?: import('./sandbox-network-approval-owner').SandboxNetworkApprovalOwner
+    allowNetworkDestination?: (
+      grant: import('../../shared/network-destination-grants').NetworkDestinationGrant,
+      assertCurrent?: () => Promise<void>,
+      finalize?: () => Promise<void>
+    ) => Promise<unknown>
     allowNetworkDomain?: (
       hostname: string,
       assertCurrent?: () => Promise<void>,
@@ -160,7 +173,12 @@ export type AcpRuntimeOptions = {
       request: SideChatSendMessageRequest
     ) => Promise<SideChatSendMessageResult>
   }>
+  web?: Readonly<{
+    handlerFor: (sessionId: string, projectId: string) => import('../web/mcp-server').WebMcpHandler
+    cancelSession?: (sessionId: string) => void
+  }>
   literature?: Readonly<{
+    annotations?: import('../pdf-annotations/agent-tools').PdfAnnotationAgentTools
     elements?: import('../literature/pdf-structure/agent-reader').PdfElementTools
     isEnabled: (appSessionId: string, projectId: string) => Promise<boolean>
     resolveAttachmentVersion?: (versionId: string) => Promise<
@@ -177,6 +195,9 @@ export type AcpRuntimeOptions = {
       promptMessageId: string
       input: LiteratureReadDocumentRequest
     }) => Promise<unknown>
+  }>
+  pptx?: Readonly<{
+    agent: import('../pptx-edit/agent-handler').PptxAgentHandler
   }>
   literatureLibrary?: Readonly<{
     acquirePdf?: (request: {
@@ -267,8 +288,7 @@ export type AcpRuntimeOptions = {
       | undefined
   }>
   sessionCapabilityPolicy?: SessionCapabilityPolicy
-  // The agent backend to drive. Defaults to Claude Code; selecting another (opencode) swaps only the
-  // framework-coupled behavior (spawn, session meta, permission-mode mapping) via AgentFramework.
+  // The agent backend to drive. Defaults to the built-in Open Science Agent.
   framework?: AgentFramework
   // Local http host for app-owned session MCP servers, used for frameworks that reject stdio MCP.
   // Absent ⇒ those frameworks run without the corresponding app tooling.
@@ -306,6 +326,7 @@ export type AcpRuntimeOptions = {
   // Resolves the project's Agent Context (a system prompt append) at session setup time. The ACP
   // projectId carries the Project id. Returns undefined when absent or on lookup failure.
   resolveProjectAgentContext?: (projectId: string) => Promise<string | undefined>
+  resolveProjectTracing?: (projectId: string) => Promise<boolean>
   // Reads the Session authority's current Compute execution targets at each Turn. The ids are used
   // only to decide whether the fixed execution directive applies; host inventory stays in the
   // runtime host.compute discovery seam.
@@ -320,10 +341,17 @@ export type AcpRuntimeArtifactOptions = {
   projectId: string
   mcpEntryPath: string
   mcpCommand?: string
+  enableImageGeneration?: boolean
+  imageMcp?: {
+    getPresetId: () => Promise<string | undefined>
+  }
   repository?: ArtifactRepository
   runRegistry?: ArtifactRunRegistry
   getRpcConnection?: () => Promise<NotebookRpcConnection>
-  issueRpcCapability?: (binding: ArtifactRpcCapabilityBinding) => string
+  issueRpcCapability?: (
+    binding: ArtifactRpcCapabilityBinding,
+    isOwnerActive: () => boolean
+  ) => string
   revokeRpcCapability?: (token: string) => Promise<void> | void
   // When present, the caller already owns the execution Artifact turn. Runtime only provisions the
   // MCP transport against this exact handoff and never opens a competing root turn.
@@ -352,8 +380,22 @@ export type AcpRuntimeUploadOptions = {
 }
 
 export type AcpRuntimeNotebookOptions = {
-  authorizeRuntimeBindingAdmission?: AuthorizeNotebookRuntimeBindingAdmission
-  canOwnRuntimeBindingDecision?: CanOwnNotebookRuntimeBindingDecision
+  bindTaskRuntime?: import('../notebook/runtime-service').NotebookRuntimeService['bindTaskRuntime']
+  createExecutionIntent?: (scope: NotebookExecutionIntentScope) => NotebookExecutionIntent
+  currentExecutionIntent?: (
+    scope: NotebookExecutionIntentScope
+  ) => NotebookExecutionIntent | undefined
+  rememberExecutionIntent?: (
+    scope: NotebookExecutionIntentScope,
+    promptId: string,
+    intent: NotebookExecutionIntent
+  ) => void
+  resolveExecutionIntent?: (
+    scope: NotebookExecutionIntentScope,
+    promptId: string
+  ) => NotebookExecutionIntent | undefined
+  authorizeRuntimeBindingAdmission?: import('../notebook/local-rpc-server').NotebookLocalRpcServer['authorizeRuntimeBindingAdmission']
+  canOwnRuntimeBindingDecision?: import('../notebook/runtime-service').NotebookRuntimeService['canOwnRuntimeBindingDecision']
   projectId: string
   mcpEntryPath: string
   mcpCommand?: string
@@ -364,6 +406,7 @@ export type AcpRuntimeNotebookOptions = {
     sessionId: string
     projectId: string
     memoryTools: boolean
+    executionIntent?: NotebookExecutionIntent
   }) => Promise<NotebookRpcConnection>
   registerSessionAlias?: (aliasSessionId: string, sessionId: string) => void
   releaseSessionCapabilities?: (sessionId: string, capabilityTokens: readonly string[]) => void
@@ -400,6 +443,11 @@ export type AcpRuntimeNotebookOptions = {
     materializeOnly?: boolean
   }) => Promise<readonly NotebookPromptInput[] | void>
   peekHandoffContext?: (sessionId: string) => NotebookHandoffContext | undefined
+  isReplNamespaceUnavailable?: (
+    projectId: string,
+    sessionId: string,
+    rootFrameId?: string
+  ) => boolean
 }
 
 export type AcpRuntimeSkillImportOptions = {
@@ -433,3 +481,6 @@ export type AcpRuntimePlanOptions = {
   onApprovalRequested?: PlanServiceDependencies['onApprovalRequested']
   onApprovalSettled?: PlanServiceDependencies['onApprovalSettled']
 }
+
+// Set by the host command entry point, never persisted or sent to the provider.
+export type RuntimeCancelPromptRequest = AcpCancelPromptRequest & { userInitiated?: boolean }

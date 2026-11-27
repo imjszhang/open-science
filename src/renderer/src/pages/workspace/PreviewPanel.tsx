@@ -1,7 +1,17 @@
-import { OverlayLayerProvider } from '@/components/ui/overlay-layer'
+import { OverlayLayerProvider, useOverlayLayer } from '@/components/ui/overlay-layer'
 import { annotationTransfers, ANNOTATION_DRAG_TYPE } from './annotations/annotation-transfer'
 import { SideChatWorkbenchContent } from './SideChatWorkbench'
-import { BookOpen, Cpu, FolderOpen, Globe2, MessageSquare, Play, X } from 'lucide-react'
+import {
+  BookOpen,
+  Clock,
+  Cpu,
+  FolderOpen,
+  Globe2,
+  MessageSquare,
+  Play,
+  Store,
+  X
+} from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { PanelImperativeHandle, PanelSize } from 'react-resizable-panels'
@@ -306,11 +316,15 @@ const PreviewTab = ({
   const tabTitle =
     tab.type === 'tool' && tab.toolKind === 'side-chat'
       ? t('Side chat')
-      : tab.type === 'tool' && tab.toolKind === 'library'
-        ? t('Library')
-        : tab.type === 'tool' && tab.toolKind === 'files'
-          ? t('Files')
-          : tab.title
+      : tab.type === 'tool' && tab.toolKind === 'schedule'
+        ? t('Schedule')
+        : tab.type === 'tool' && tab.toolKind === 'library'
+          ? t('Library')
+          : tab.type === 'tool' && tab.toolKind === 'files'
+            ? t('Files')
+            : tab.type === 'tool' && tab.toolKind === 'marketplace'
+              ? t('Resource center')
+              : tab.title
 
   return (
     <div
@@ -377,8 +391,12 @@ const PreviewTab = ({
             />
           ) : tab.toolKind === 'files' ? (
             <FolderOpen className="size-3.5 shrink-0" aria-hidden="true" />
+          ) : tab.toolKind === 'schedule' ? (
+            <Clock className="size-3.5 shrink-0" aria-hidden="true" />
           ) : tab.toolKind === 'compute' ? (
             <Cpu className="size-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+          ) : tab.toolKind === 'marketplace' ? (
+            <Store className="size-3.5 shrink-0" aria-hidden="true" />
           ) : tab.toolKind === 'side-chat' ? (
             <MessageSquare className="size-3.5 shrink-0" aria-hidden="true" />
           ) : tab.toolKind === 'replay' ? (
@@ -677,6 +695,9 @@ const PreviewFilePanel = ({
     setIsFullScreenOpen(true)
   }
 
+  // Stack above the host surface (e.g. the z-60 mobile preview sheet) instead of resetting to 40.
+  const parentLayer = useOverlayLayer()
+
   usePreviewModalSurface({
     isOpen: isFullScreenOpen,
     onClose: closeFullScreen,
@@ -685,7 +706,7 @@ const PreviewFilePanel = ({
   })
 
   return (
-    <OverlayLayerProvider value={isFullScreenOpen ? 60 : 40}>
+    <OverlayLayerProvider value={isFullScreenOpen ? parentLayer + 20 : parentLayer}>
       {isFullScreenOpen ? (
         <div
           aria-hidden="true"
@@ -718,6 +739,7 @@ const PreviewFilePanel = ({
           ref={previewSurfaceRef}
           item={item}
           contentKey={contentKey}
+          imageEditPresentation={isFullScreenOpen ? 'expanded-panel' : 'panel'}
           onPdfPageCountChange={reportPdfPageCount}
           // Floating controls inherit the expanded surface layer through portals.
           tooltipClassName={isFullScreenOpen ? 'z-[70]' : undefined}
@@ -765,6 +787,8 @@ const PreviewToolPanel = ({
     setToolItemExpanded(null)
   }, [setToolItemExpanded])
 
+  const parentLayer = useOverlayLayer()
+
   usePreviewModalSurface({
     isOpen: isExpanded,
     onClose: closeExpanded,
@@ -773,7 +797,7 @@ const PreviewToolPanel = ({
   })
 
   return (
-    <OverlayLayerProvider value={isExpanded ? 60 : 40}>
+    <OverlayLayerProvider value={isExpanded ? parentLayer + 20 : parentLayer}>
       {isExpanded ? (
         <div
           aria-hidden="true"

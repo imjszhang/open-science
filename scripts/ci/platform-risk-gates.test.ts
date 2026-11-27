@@ -10,80 +10,31 @@ import {
 } from './classify-pr-changes.mjs'
 import { runModuleImpactAuthorityCli } from './module-impact-authority.mjs'
 import { evaluatePrGate } from './evaluate-pr-gate.mjs'
-import {
-  createModuleImpactModel,
-  resolveModuleImpactModel,
-  productionFullReasonContracts
-} from './module-impact-model.test-support'
-import { loadModuleImpactManifest } from './load-module-impact.mjs'
-import { windowsCoreChecks } from './windows-core-plan.mjs'
 
+const selectiveRendererPath = 'src/renderer/src/lib/format-star-count.ts'
 const full = classifyChanges([{ path: 'package.json', status: 'modified' }])
 const changes = (path: string): Array<{ path: string; status: string }> => [
   { path, status: 'modified' }
 ]
 
-// Sources and evidence are deliberately bounded examples, independent of production research edges.
-const boundedPlatformModel = (): ReturnType<typeof createModuleImpactModel> =>
-  createModuleImpactModel({
-    renderer_ui: {
-      ownerPaths: ['src/renderer/src/components/ui/button.tsx'],
-      ownerTests: ['src/renderer/src/components/ui/control-primitives.render.test.tsx'],
-      fallbackCapability: 'renderer_view'
-    },
-    i18n_main_adapter: {
-      ownerPaths: ['src/main/locale/main-process-messages.ts'],
-      ownerTests: ['src/main/locale/owner.test.ts'],
-      fallbackCapability: 'main_runtime'
-    },
-    connector_builtins: {
-      ownerPaths: [
-        'packages/connector-builtins/src/genes-ontology.ts',
-        'packages/connector-builtins/src/genomes-ensembl.ts'
-      ],
-      ownerTests: ['packages/connector-builtins/src/genomes-ensembl.test.ts'],
-      consumerModules: ['notebook_host'],
-      fallbackCapability: 'main_runtime'
-    },
-    notebook_host: {
-      ownerPaths: ['src/main/notebook/host-mcp.integration.test.ts'],
-      interfacePaths: ['src/main/notebook/host-mcp.integration.test.ts'],
-      ownerTests: ['src/main/notebook/host-mcp.integration.test.ts']
-    },
-    acp_runtime: {
-      ownerPaths: ['src/main/acp/runtime-coordinator.ts', 'src/main/acp/runtime.ts'],
-      ownerTests: ['src/main/acp/runtime-coordinator.test.ts', 'src/main/acp/runtime.test.ts'],
-      consumerModules: ['reviewer_orchestrator'],
-      capabilityOverlays: ['windows_sensitive', 'e2e_regressions', 'e2e_delegation']
-    },
-    reviewer_orchestrator: {
-      ownerPaths: [
-        'src/main/reviewer/correction-context.ts',
-        'src/main/reviewer/correction.ts',
-        'src/main/reviewer/fix-loop.test.ts',
-        'src/main/reviewer/orchestrator.ts',
-        'src/main/reviewer/reviewer-fix-loop-owner.ts',
-        'src/main/reviewer/scope.ts'
-      ],
-      ownerTests: [
-        'src/main/reviewer/correction-context.test.ts',
-        'src/main/reviewer/correction.test.ts',
-        'src/main/reviewer/fix-loop.test.ts',
-        'src/main/reviewer/reviewer-fix-loop-owner.test.ts'
-      ]
-    }
-  })
-
 describe('platform risk execution policy', () => {
   it.each([
-    ['shared owner', 'M', 'src/shared/settings.ts'],
-    ['unknown owner', 'A', 'src/shared/new-unregistered-contract.ts'],
-    ['destructive change', 'D', 'src/shared/app-config.ts'],
-    ['global input', 'M', 'package.json'],
-    ['CI policy', 'M', '.github/workflows/pr-gate.yml']
+    ['shared owner', 'M', 'src/shared/settings.ts', true],
+    ['unknown owner', 'A', 'src/shared/new-unregistered-contract.ts', false],
+    ['destructive change', 'D', 'src/shared/app-config.ts', false],
+    ['global input', 'M', 'package.json', false],
+    ['CI policy', 'M', '.github/workflows/pr-gate.yml', false],
+    ['literature tool contract', 'M', 'src/main/literature/mcp-server.ts', true],
+    ['renderer UI boundary', 'M', 'src/renderer/src/components/ui/button.tsx', true],
+    [
+      'permission control boundary',
+      'M',
+      'src/renderer/src/pages/workspace/PermissionScopeButton.tsx',
+      true
+    ]
   ])(
     'defers %s full portable validation to acceptance without weakening other checks',
-    (_, status, path) => {
+    (_, status, path, floor) => {
       const classify = (event: string): ReturnType<typeof runModuleImpactAuthorityCli> =>
         runModuleImpactAuthorityCli(
           ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
@@ -94,22 +45,25 @@ describe('platform risk execution policy', () => {
       const { plan: queue } = classify('merge_group')
       expect(report.resolved.mode).toBe('full')
       expect(pr.mode).toBe('full')
-      expect(pr.bundles).not.toContain('unit')
-      expect(pr.lanes).not.toContain('unit_macos')
       expect(pr.roots).toEqual(report.resolved.roots)
       expect(pr.reasonChains).toEqual(expect.arrayContaining(report.resolved.reasonChains))
       expect(pr.reasonChains).toContain(
         'pull_request: full portable tests and coverage deferred to scheduled/manual acceptance'
       )
+      expect(queue.mode).toBe('full')
+      for (const plan of [pr, queue]) {
+        // Owned changes keep their declared module test floor; the complete suite is deferred.
+        expect(plan.bundles.includes('unit')).toBe(floor)
+        expect(plan.lanes.includes('unit_macos')).toBe(floor)
+        expect(plan.unitFloor === true).toBe(floor)
+        expect(toGitHubOutputPlan(plan).unitFloor === true).toBe(floor)
+      }
       expect(pr.bundles).toEqual(
         expect.arrayContaining(['policy', 'static', 'linux_runtime', 'windows_core', 'windows_e2e'])
       )
       expect(pr.lanes).toEqual(
         expect.arrayContaining(['interface_contracts', 'cli_sdk', 'i18n', 'lint', 'typecheck_node'])
       )
-      expect(queue.mode).toBe('full')
-      expect(queue.bundles).not.toContain('unit')
-      expect(queue.lanes).not.toContain('unit_macos')
       for (const plan of [pr, queue]) {
         const conclusions = Object.fromEntries(
           ['preflight', ...plan.bundles].map((name) => [name, 'success'])
@@ -118,7 +72,7 @@ describe('platform risk execution policy', () => {
         for (const unit of ['skipped', 'failure', 'cancelled', undefined]) {
           expect(
             evaluatePrGate(plan, { ...conclusions, unit }, { executionMode: 'bundles' }).ok
-          ).toBe(unit === 'skipped')
+          ).toBe(!floor && unit === 'skipped')
         }
       }
     }
@@ -127,10 +81,13 @@ describe('platform risk execution policy', () => {
   it.each(['pull_request', 'merge_group'])(
     'keeps bounded module tests and their blocking gate on %s',
     (event) => {
-      const { plan } = resolveModuleImpactModel(
-        changes('src/renderer/src/components/ui/button.tsx'),
-        boundedPlatformModel(),
-        event
+      const { plan } = runModuleImpactAuthorityCli(
+        ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
+        { EVENT_NAME: event, PR_GATE_PLATFORM_POLICY: 'risk-v1' },
+        {
+          execute: () => Buffer.from(`M\0${selectiveRendererPath}\0`),
+          write: () => undefined
+        }
       )
       expect(plan.mode).toBe('selective')
       expect(plan.bundles).toContain('unit')
@@ -343,13 +300,14 @@ it.each(['pull_request', 'merge_group'])(
 it.each(['pull_request', 'merge_group'])(
   'does not let a workflow contract expand an ordinary UI change on %s',
   (event) => {
-    const { plan, report } = resolveModuleImpactModel(
-      [
-        ...changes('src/renderer/src/components/ui/button.tsx'),
-        ...changes('scripts/ci/pr-gate-workflow.test.ts')
-      ],
-      boundedPlatformModel(),
-      event
+    const { plan, report } = runModuleImpactAuthorityCli(
+      ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
+      { EVENT_NAME: event, PR_GATE_PLATFORM_POLICY: 'risk-v1' },
+      {
+        execute: () =>
+          Buffer.from(`M\0${selectiveRendererPath}\0M\0scripts/ci/pr-gate-workflow.test.ts\0`),
+        write: () => undefined
+      }
     )
     expect(plan.mode).toBe('selective')
     expect(plan.macosProfile).toBe('smoke')
@@ -360,38 +318,15 @@ it.each(['pull_request', 'merge_group'])(
 )
 
 it('applies the platform policy only when explicitly enabled', () => {
-  for (const policy of [undefined, 'risk-v1']) {
-    const { plan } = resolveModuleImpactModel(
-      changes('src/renderer/src/components/ui/button.tsx'),
-      boundedPlatformModel(),
-      'pull_request',
-      policy ?? null
-    )
-    expect(plan.macosProfile).toBe(policy ? 'smoke' : undefined)
-    expect(macosGroupsForPlan(plan)).toHaveLength(policy ? 0 : 3)
-  }
-})
-
-it('applies the policy opt-in at the real CLI entry point without changing full impact', () => {
+  const changes = Buffer.from(`M\0${selectiveRendererPath}\0`)
   for (const policy of [undefined, 'risk-v1']) {
     const { plan } = runModuleImpactAuthorityCli(
       ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
       { EVENT_NAME: 'pull_request', PR_GATE_PLATFORM_POLICY: policy },
-      {
-        execute: () => Buffer.from('M\0src/renderer/src/components/ui/button.tsx\0'),
-        write: () => undefined
-      }
+      { execute: () => changes, write: () => undefined }
     )
-    expect(plan.mode).toBe('full')
-    expect(plan.reasonChains.join('\n')).toContain(productionFullReasonContracts.renderer_ui)
     expect(plan.macosProfile).toBe(policy ? 'smoke' : undefined)
-    expect(macosGroupsForPlan(plan)).toHaveLength(policy ? 0 : 4)
-    expect(plan.bundles.includes('unit')).toBe(policy === undefined)
-    expect(
-      plan.reasonChains.includes(
-        'pull_request: full portable tests and coverage deferred to scheduled/manual acceptance'
-      )
-    ).toBe(policy === 'risk-v1')
+    expect(macosGroupsForPlan(plan)).toHaveLength(policy ? 0 : 3)
   }
 })
 
@@ -399,7 +334,11 @@ it.each([
   'src/main/locale/main-process-messages.ts',
   'packages/connector-builtins/src/genes-ontology.ts'
 ])('uses Windows business coverage without Mac for known non-native main changes: %s', (path) => {
-  const { plan } = resolveModuleImpactModel(changes(path), boundedPlatformModel())
+  const { plan } = runModuleImpactAuthorityCli(
+    ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
+    { EVENT_NAME: 'pull_request', PR_GATE_PLATFORM_POLICY: 'risk-v1' },
+    { execute: () => Buffer.from(`M\0${path}\0`), write: () => undefined }
+  )
   expect(plan.macosProfile).toBe('smoke')
   expect(plan.bundles).toContain('windows_e2e')
   expect(macosGroupsForPlan(plan)).toEqual([])
@@ -444,54 +383,7 @@ it.each([
   expect(plan.macosProfile).toBe('expanded')
 })
 
-// Bounded models preserve the selective policy for both historical PR shapes.
-it.each(['pull_request', 'merge_group'])('keeps known PR diffs selective for %s', (event) => {
-  for (const fixture of [
-    {
-      number: 2696,
-      paths: [
-        'packages/connector-builtins/src/genomes-ensembl.test.ts',
-        'packages/connector-builtins/src/genomes-ensembl.ts',
-        'src/main/notebook/host-mcp.integration.test.ts'
-      ]
-    },
-    {
-      number: 2682,
-      paths: [
-        'src/main/acp/runtime-coordinator.test.ts',
-        'src/main/acp/runtime-coordinator.ts',
-        'src/main/acp/runtime.test.ts',
-        'src/main/acp/runtime.ts',
-        'src/main/reviewer/correction-context.test.ts',
-        'src/main/reviewer/correction-context.ts',
-        'src/main/reviewer/correction.test.ts',
-        'src/main/reviewer/correction.ts',
-        'src/main/reviewer/fix-loop.test.ts',
-        'src/main/reviewer/orchestrator.ts',
-        'src/main/reviewer/reviewer-fix-loop-owner.test.ts',
-        'src/main/reviewer/reviewer-fix-loop-owner.ts',
-        'src/main/reviewer/scope.ts'
-      ]
-    }
-  ]) {
-    const { plan, report } = resolveModuleImpactModel(
-      fixture.paths.map((path) => ({ path, status: 'modified' })),
-      boundedPlatformModel(),
-      event
-    )
-    expect(plan.mode, `PR ${fixture.number}: ${plan.reasonChains.join('\n')}`).toBe('selective')
-    expect(plan.macosProfile).toBe('expanded')
-    expect(plan.bundles).toContain('unit')
-    expect(report.shadow.testFiles).toEqual(
-      expect.arrayContaining(fixture.paths.filter((path) => path.endsWith('.test.ts')))
-    )
-    expect(report.shadow.modules).toContain(
-      fixture.number === 2696 ? 'connector_builtins' : 'acp_runtime'
-    )
-  }
-})
-
-// The real connector and reviewer boundaries now require their declared full fallbacks.
+// Real diffs retain their declared selection or explicit reclassification fallback.
 it.each(['pull_request', 'merge_group'])(
   'uses declared modes for known PR diffs on %s',
   (event) => {
@@ -499,7 +391,6 @@ it.each(['pull_request', 'merge_group'])(
       {
         number: 2696,
         mode: 'full',
-        fullReason: productionFullReasonContracts.connector_builtins,
         paths: [
           'packages/connector-builtins/src/genomes-ensembl.test.ts',
           'packages/connector-builtins/src/genomes-ensembl.ts',
@@ -508,9 +399,7 @@ it.each(['pull_request', 'merge_group'])(
       },
       {
         number: 2682,
-        mode: 'full',
-        fullReason:
-          'The reviewer_orchestrator owner retains 4 explicit research consumer obligations beyond its reviewed source-derived edges, including research-material-authority.test.ts, run-observation-external-port.test.ts, inspection.test.ts. 3 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full main_runtime validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes.',
+        mode: 'selective',
         paths: [
           'src/main/acp/runtime-coordinator.test.ts',
           'src/main/acp/runtime-coordinator.ts',
@@ -538,17 +427,27 @@ it.each(['pull_request', 'merge_group'])(
       )
       expect(plan.mode, `PR ${fixture.number}: ${plan.reasonChains.join('\n')}`).toBe(fixture.mode)
       expect(plan.macosProfile).toBe('expanded')
-      expect(report.shadow.mode).toBe('full')
-      expect(report.shadow.reasonChains.join('\n')).toContain(fixture.fullReason)
-      expect(plan.bundles).toEqual(
-        expect.arrayContaining([
-          'policy',
-          'static',
-          'linux_runtime',
-          'windows_core',
-          event === 'pull_request' ? 'windows_e2e' : 'macos_e2e'
-        ])
+      if (fixture.mode === 'full') {
+        expect(report.shadow.mode).toBe('full')
+        expect(report.shadow.reasonChains.join('\n')).toContain(
+          'connector_builtins -> Optional research providers expand the reviewed source boundary'
+        )
+        expect(plan.bundles).toEqual(
+          expect.arrayContaining([
+            'policy',
+            'static',
+            'linux_runtime',
+            'windows_core',
+            event === 'pull_request' ? 'windows_e2e' : 'macos_e2e'
+          ])
+        )
+        continue
+      }
+      expect(plan.bundles).toContain('unit')
+      expect(report.shadow.testFiles).toEqual(
+        expect.arrayContaining(fixture.paths.filter((path) => path.endsWith('.test.ts')))
       )
+      expect(report.shadow.modules).toContain('acp_runtime')
     }
   }
 )
@@ -669,43 +568,3 @@ describe('queue-only Mac policy', () => {
     }
   })
 })
-
-it.each(['pull_request', 'merge_group'])(
-  'keeps real reclassified owners on explained full platform gates for %s',
-  (event) => {
-    const manifest = loadModuleImpactManifest()
-    for (const [id, path, profile] of [
-      ['renderer_ui', 'src/renderer/src/components/ui/button.tsx', 'smoke'],
-      ['i18n_main_adapter', 'src/main/locale/main-process-messages.ts', 'expanded'],
-      ['connector_builtins', 'packages/connector-builtins/src/genes-ontology.ts', 'smoke']
-    ] as const) {
-      const { plan, report } = runModuleImpactAuthorityCli(
-        ['--base', 'a'.repeat(40), '--head', 'b'.repeat(40)],
-        { EVENT_NAME: event, PR_GATE_PLATFORM_POLICY: 'risk-v1' },
-        { execute: () => Buffer.from(`M\0${path}\0`), write: () => undefined }
-      )
-      const explanation = productionFullReasonContracts[id]
-      expect(manifest.modules[id].fullTestReason, id).toBe(explanation)
-      const reason = `${id} -> ${explanation} -> full`
-      expect(report.resolved.mode, id).toBe('full')
-      expect(plan.mode, id).toBe('full')
-      expect(plan.reasonChains.join('\n'), id).toContain(reason)
-      expect(plan.bundles, id).toEqual(expect.arrayContaining(['linux_runtime', 'windows_core']))
-      expect(plan.windowsCoreChecks, id).toEqual(
-        expect.arrayContaining(Object.keys(windowsCoreChecks))
-      )
-      expect(plan.macosProfile, id).toBe(profile)
-      expect(macosGroupsForPlan(plan), id).toEqual(event === 'merge_group' ? ['journeys'] : [])
-      expect(plan.bundles.includes('windows_e2e'), id).toBe(event === 'pull_request')
-      const conclusions = Object.fromEntries(
-        ['preflight', ...plan.bundles].map((name) => [name, 'success'])
-      )
-      for (const gate of ['linux_runtime', 'windows_core'])
-        expect(
-          evaluatePrGate(plan, { ...conclusions, [gate]: 'skipped' }, { executionMode: 'bundles' })
-            .ok,
-          `${id}: ${gate} remains blocking`
-        ).toBe(false)
-    }
-  }
-)

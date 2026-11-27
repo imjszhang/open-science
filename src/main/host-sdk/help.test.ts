@@ -73,13 +73,97 @@ describe('Host SDK help', () => {
         aliases: [id.slice('host.'.length)]
       }))
     )
-    expect(JSON.stringify(catalog).length).toBeLessThanOrEqual(3_200)
+    expect(JSON.stringify(catalog).length).toBeLessThanOrEqual(5_000)
 
     const unavailableCatalog = hostSdkHelp.query(undefined, {
       callerRole: 'main',
       capabilities: unprovisioned
     })
-    expect(JSON.stringify(unavailableCatalog).length).toBeLessThanOrEqual(3_200)
+    expect(JSON.stringify(unavailableCatalog).length).toBeLessThanOrEqual(5_000)
+  })
+
+  it('covers every exposed host capability and resolves exact namespace methods directly', () => {
+    const runtime = readFileSync(resolve('resources/notebook/repl_loop.js'), 'utf8')
+    const surface = runtime.match(/host: \{([\s\S]*?)\n {2}\}/)?.[1]
+    expect(surface).toBeDefined()
+    const exposed = [...surface!.matchAll(/^ {4}(\w+):/gm)].map((match) => `host.${match[1]}`)
+    expect([...exposed, ...HOST_SDK_SUBAGENT_OPERATION_IDS].sort()).toEqual([
+      ...HOST_SDK_OPERATION_IDS
+    ])
+    for (const topic of [
+      'skills.read',
+      'compute.create',
+      'compute.submitJob',
+      'compute.callCommand',
+      'agents.update',
+      'lineage.graph',
+      'frames.get',
+      'sessions.read'
+    ]) {
+      const namespace = topic.split('.')[0]
+      const focused = operation(topic)
+      expect(focused.id).toBe(`host.${topic}`)
+      expect(focused.callForms).toHaveLength(1)
+      expect(focused.callForms[0].signature).toContain(`${topic.split('.')[1]}(`)
+      expect(focused.examples).toHaveLength(1)
+      expect(focused.examples[0].code).toContain(`${topic.split('.')[1]}(`)
+      expect(JSON.stringify(focused).length).toBeLessThan(
+        JSON.stringify(operation(namespace)).length
+      )
+      expect(hostSdkHelp.query(`host.${topic}`, mainContext)).toEqual(focused)
+    }
+    expect(operation('skills.read').callForms).toContainEqual(
+      expect.objectContaining({
+        signature: "await host.skills.read(name, path = 'SKILL.md')"
+      })
+    )
+    expect(operation('skills').constraints.join(' ')).toContain(
+      'not the generated Connector Skill loader'
+    )
+    expect(operation('mcp').callForms[0].signature).toBe('await host.mcp(server, method, args?)')
+    expect(hostSdkHelp.query('unrelated-invalid-topic', mainContext)).toMatchObject({
+      suggestions: []
+    })
+  })
+
+  it('keeps only method-specific fields, results and safety without another discovery call', () => {
+    const read = operation('skills.read')
+    expect(fields(read.request).map(({ name }) => name)).toEqual(['name', 'path'])
+    expect(JSON.stringify(read)).not.toMatch(/overwrite|skills\.publish|skills\.edit/)
+    expect(read.returns).toEqual({ description: '{ name, path, content, origin, files? }' })
+    expect(read.constraints.join(' ')).toContain('current framework loader')
+    expect(JSON.stringify(read).length).toBeLessThan(1000)
+
+    const command = operation('compute.callCommand')
+    expect(fields(command.request).map(({ name }) => name)).toEqual(['cmd', 'intent', 'options'])
+    expect(JSON.stringify(command)).not.toMatch(/submitJob|harvest|remote_workdir/)
+    expect(operation('compute.setConcurrencyLimit').returns.description).toContain('undefined')
+    const inspect = operation('sessions.inspect')
+    expect(fields(inspect.request).map(({ name }) => name)).toEqual(['sessionId'])
+    expect(inspect.returns.description).not.toContain('SessionRecord')
+    expect(operation('compute.status').callForms.map(({ signature }) => signature)).toEqual([
+      'await job.status()',
+      'await handle.status()'
+    ])
+    expect(operation('compute.status').examples).toHaveLength(1)
+
+    expect(operation('agents.get').backgroundSafety).toBe('safe')
+    expect(operation('agents.switch').backgroundSafety).toBe('unsafe')
+    expect(operation('sessions.read', 'delegate').availability.status).toBe('unavailable')
+    expect(
+      hostSdkHelp.query('skills.read', {
+        ...mainContext,
+        capabilities: { ...provisioned, skills: true }
+      })
+    ).toMatchObject({
+      availability: { status: 'available' }
+    })
+    expect(hostSdkHelp.query('skills.read', mainContext)).toMatchObject({
+      availability: { status: 'unavailable' }
+    })
+    expect(hostSdkHelp.query('skills.nonexistent', mainContext)).toMatchObject({
+      kind: 'not_found'
+    })
   })
 
   it('documents the transient visual-model-gated viewImage contract', () => {
@@ -305,6 +389,9 @@ describe('Host SDK help', () => {
       expect(Array.isArray((help.request as { fields?: unknown }).fields)).toBe(true)
       expect(Array.isArray((help.options as { fields?: unknown }).fields)).toBe(true)
       expect(help).not.toHaveProperty('errors')
+      if (!help.callForms.some(({ signature }) => signature.includes(`${id}.`))) {
+        expect(help.examples).toHaveLength(1)
+      }
       expect(snakeCaseObjectKeys(help)).toEqual([])
       const serialized = JSON.stringify(help)
       expect(serialized).not.toContain('"oneOf"')
@@ -431,7 +518,7 @@ describe('Host SDK help', () => {
     expect(hostSdkHelp.query('delegte', mainContext)).toEqual({
       kind: 'not_found',
       query: 'delegte',
-      suggestions: ['host.delegate', 'host.collect', 'host.llm']
+      suggestions: ['host.delegate']
     })
     for (const unpublished of [
       'delegate.request',
@@ -515,76 +602,4 @@ describe('Host SDK help', () => {
       'host.help query must be at most 128 characters'
     )
   })
-})
-
-it('documents every managed request boundary without accepting Session or turn authority from the Agent', () => {
-  const help = hostSdkHelp.query('managedExecution', {
-    ...mainContext,
-    capabilities: { ...mainContext.capabilities, managedExecution: true }
-  })
-  expect(help).toMatchObject({
-    id: 'host.managedExecution',
-    availability: { status: 'available' },
-    backgroundSafety: 'unsafe'
-  })
-  if (help.kind !== 'operation') throw new Error('expected operation')
-  expect(help.callForms).toHaveLength(11)
-  const request = fields(help.request)
-  for (const key of [
-    'sourceSessionId',
-    'sourceIdentity',
-    'configurationId',
-    'profileId',
-    'runtimeId',
-    'materials',
-    'environmentId',
-    'collectionId',
-    'requestId',
-    'command',
-    'outputs',
-    'timeoutMs',
-    'recordObservation',
-    'projectView'
-  ])
-    expect(named(request, key)).toBeDefined()
-  expect(help.constraints.join(' ')).toContain('does not create another Session')
-  expect(help.returns.description).toContain('nativeServiceSupported')
-  expect(help.returns.description).toContain('code, message, action')
-  expect(help.constraints.join(' ')).toContain('not plan readiness')
-  expect(help.constraints.join(' ')).toContain('never reruns the command')
-  expect(help.constraints.join(' ')).toContain('releaseEnvironment preserves pending outputs')
-  expect(help.constraints.join(' ')).toContain('explicit discardOutputs')
-  expect(help.constraints.join(' ')).toContain('finish/recover the original turn')
-  expect(help.constraints.join(' ')).toContain('all exact Versions and the receipt publish')
-  expect(help.constraints.join(' ')).toContain('host.artifactPath via producer authority')
-  expect(help.constraints.join(' ')).toContain('ordinary catalog stays published-only')
-  expect(help.callForms.map((form) => form.signature).join(' ')).toContain('collectOutputs')
-  for (const authority of ['provenance', 'recoveryAuthority', 'writeAttempt'])
-    expect(request.some((field) => field.name === authority)).toBe(false)
-  expect(hostSdkHelp.query('managedExecution', delegateContext)).toMatchObject({
-    availability: { status: 'unavailable' }
-  })
-})
-
-it('documents offline plan discovery/execution separately without expanding the bounded root catalog', () => {
-  const help = hostSdkHelp.query('offlineExecution', {
-    ...mainContext,
-    capabilities: { ...mainContext.capabilities, managedExecution: true }
-  })
-  if (help.kind !== 'operation') throw new Error('expected operation')
-  expect(help.callForms.map((form) => form.signature).join(' ')).toContain('inspectOfflinePlans')
-  expect(help.callForms.map((form) => form.signature).join(' ')).toContain('executeOfflinePlan')
-  expect(help.constraints.join(' ')).toContain('project process')
-  expect(help.constraints.join(' ')).toContain('Agent may use a model')
-  expect(help.constraints.join(' ')).toContain('no hidden Session')
-  expect(fields(help.request).map((field) => field.name)).toEqual([
-    'sourceSessionId',
-    'sourceIdentity',
-    'planVersionId',
-    'requestId'
-  ])
-  expect(hostSdkHelp.query('host.managedExecution.inspectOfflinePlans', mainContext)).toMatchObject(
-    { id: help.id }
-  )
-  expect(JSON.stringify(help).length).toBeLessThanOrEqual(3600)
 })

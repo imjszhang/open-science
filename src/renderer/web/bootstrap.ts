@@ -9,6 +9,7 @@ import {
   preserveComposerDraftsForRecovery
 } from '@/pages/workspace/composer-draft-storage'
 import { createElement } from 'react'
+import type { z } from 'zod'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { OpenScienceLogoLoader } from '@/components/OpenScienceLogoLoader'
@@ -36,6 +37,7 @@ import {
   WEB_MANAGED_FILE_SIZE_LIMIT_ERROR_NAME,
   type SaveManagedFileRequest
 } from '../../shared/file-save'
+import type { OpenArtifactInBrowserRequest } from '../../shared/artifacts'
 import type { AcquireManagedPreviewRequest } from '../../shared/preview-resources'
 import { installWebRendererContracts } from './api-installer'
 import { i18next, initI18n, prepareI18nLocale } from '@/i18n'
@@ -71,6 +73,9 @@ const WEB_BLOB_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024
 const EVENT_CONNECTION_ATTEMPTS = 8
 const EVENT_CONNECTION_IDLE_TIMEOUT_MS = 30_000
 const DOMAIN_OWNED_WEB_RPC_CHANNELS = new Set([
+  'settings:test-image-model',
+  'literature:overview-batch',
+  'literature:collect',
   'storage:migrate',
   'notebook:execute',
   'notebook:run-cell',
@@ -84,6 +89,19 @@ const DOMAIN_OWNED_WEB_RPC_CHANNELS = new Set([
   'settings:install-codex',
   'settings:install-opencode'
 ])
+
+// LAN access uses HTTP. Browsers keep getRandomValues available there but hide randomUUID.
+if (!crypto.randomUUID) {
+  Object.defineProperty(crypto, 'randomUUID', {
+    value: (): `${string}-${string}-${string}-${string}-${string}` => {
+      const bytes = crypto.getRandomValues(new Uint8Array(16))
+      bytes[6] = (bytes[6] & 0x0f) | 0x40
+      bytes[8] = (bytes[8] & 0x3f) | 0x80
+      const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+    }
+  })
+}
 
 const clientId = sessionStorage.getItem('open-science-web-client') ?? crypto.randomUUID()
 sessionStorage.setItem('open-science-web-client', clientId)
@@ -526,11 +544,23 @@ const webManagedFileSizeLimitError = (): Error =>
     name: WEB_MANAGED_FILE_SIZE_LIMIT_ERROR_NAME
   })
 
+const MAX_BOOTSTRAP_ISSUES = 3
+
+// A stale Web bundle fails on one issue per unknown channel, so only the first few are listed.
+const describeBootstrapIssues = (issues: readonly z.core.$ZodIssue[]): string => {
+  const shown = issues
+    .slice(0, MAX_BOOTSTRAP_ISSUES)
+    .map((issue) => (issue.path.length ? `${issue.path.join('.')}: ` : '') + issue.message)
+  const hidden = issues.length - shown.length
+  return shown.join('; ') + (hidden > 0 ? ` (+${hidden} more)` : '')
+}
+
 const installWebApi = async (): Promise<EventCursor> => {
   const parsedBootstrap = webRpcBootstrapSchema.safeParse(await fetchBootstrap())
   if (!parsedBootstrap.success) {
     throw new Error(
-      `Incompatible Open-Science Web RPC protocol. Expected version ${WEB_RPC_PROTOCOL_VERSION}.`
+      `Incompatible Open-Science Web RPC protocol. Expected version ${WEB_RPC_PROTOCOL_VERSION}. ` +
+        describeBootstrapIssues(parsedBootstrap.error.issues)
     )
   }
   const bootstrap = parsedBootstrap.data
@@ -554,6 +584,41 @@ const installWebApi = async (): Promise<EventCursor> => {
     invoke,
     subscribe,
     nativeAdapters: {
+      'artifacts.openInBrowser': async ({
+        artifactId,
+        versionNumber
+      }: OpenArtifactInBrowserRequest) => {
+        const url = new URL(
+          `/api/v1/artifacts/${encodeURIComponent(artifactId)}/content`,
+          location.origin
+        )
+        url.searchParams.set('disposition', 'inline')
+        if (versionNumber !== undefined) url.searchParams.set('version', String(versionNumber))
+        // Open during the click gesture, then use the same origin's existing authentication cookie.
+        const tab = window.open('about:blank', '_blank')
+        if (!tab) throw new Error(t('Could not open this file.'))
+        try {
+          tab.opener = null
+          await withRequestTimeout(WEB_RPC_TIMEOUT_MS, async (signal) => {
+            const response = await fetch(url, {
+              method: 'HEAD',
+              credentials: 'same-origin',
+              signal
+            })
+            if (!response.ok) {
+              throw responseError(
+                response,
+                await response.text(),
+                `Open-Science returned HTTP ${response.status}.`
+              )
+            }
+          })
+          tab.location.replace(url.toString())
+        } catch (error) {
+          tab.close()
+          throw error
+        }
+      },
       getRuntimeVersions: () => bootstrap.versions,
       saveBlobFile: (request: { suggestedName: string; mimeType: string; data: ArrayBuffer }) => {
         downloadBlob(new Blob([request.data], { type: request.mimeType }), request.suggestedName)
@@ -589,6 +654,7 @@ const installWebApi = async (): Promise<EventCursor> => {
                 ...(request.versionId ? { versionId: request.versionId } : {})
               }
               break
+            case 'compute-output':
             case 'notebook-input':
             case 'literature':
             case 'local':
@@ -596,7 +662,7 @@ const installWebApi = async (): Promise<EventCursor> => {
               break
           }
           const acquiredResource = (await invoke('preview-resources:acquire', [
-            previewRequest
+            { ...previewRequest, purpose: 'download' }
           ])) as { id: string; url: string; size: number }
           resource = acquiredResource
           if (!writable && acquiredResource.size > WEB_BLOB_DOWNLOAD_MAX_BYTES) {

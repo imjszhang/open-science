@@ -2,7 +2,7 @@
 import { OPS, Util } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { area, intersection, lineRect } from './literature-pdf-page-geometry.mjs'
 import { collectClosedFigureFrames } from './literature-pdf-graphics.mjs'
-import { tableTextToken } from './literature-pdf-orientation.mjs'
+import { tableTextToken, nativeFigureLabelBounds } from './literature-pdf-orientation.mjs'
 import { nativePageTextPacketInventory } from './literature-pdf-figure-native-plot-labels.mjs'
 import { getPdfCropRasterProtectionFromPng } from './literature-pdf-crop.mjs'
 
@@ -160,6 +160,83 @@ export function nativeGroupedRasterCaptionBottom(page, figure, context) {
   )
     return
   return { bottom, captionInkTop, imageRect: image.rect }
+}
+
+// Two independently painted charts can have caption advance boxes taller than
+// the caption ink. Recover a clipped bottom only from the matching decoded
+// image and the complete native text packets for the page.
+export function nativeAdjacentRasterCaptionBottom(page, figure, context) {
+  const rect = figure?.rect,
+    caption = figure?.caption,
+    v = context?.viewport,
+    raw = context?.content?.items,
+    valid = (r) => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) && area(r) > 0,
+    images = context?.graphicsBounds?.filter((g) => g.kind === 'image')
+  if (
+    !valid(rect) ||
+    !valid(caption?.rect) ||
+    !caption.lines?.length ||
+    caption.page !== page.pageNumber ||
+    rect[3] > caption.rect[1] ||
+    caption.rect[1] - rect[3] > 2 ||
+    page.invalidGraphicsBounds !== 0 ||
+    images?.length !== 2 ||
+    !Array.isArray(raw) ||
+    !v ||
+    context.pageNumber !== page.pageNumber
+  )
+    return
+  const scale = (n, axis) => n * (axis % 2 ? page.height : page.width)
+  const selected = images.filter((g) => {
+    const paint = g.paintedNormalizedRect?.map(scale)
+    if (
+      !g.imageHash ||
+      !valid(paint) ||
+      paint[3] <= rect[3] ||
+      paint[0] <= rect[0] ||
+      paint[1] <= rect[1] ||
+      paint[2] >= rect[2]
+    )
+      return false
+    return intersection(rect, paint) >= area(paint) * 0.9
+  })
+  if (selected.length !== 1) return
+  const [graphic] = selected,
+    imageRect = graphic.paintedNormalizedRect.map(scale),
+    peer = images.find((image) => image !== graphic)?.normalizedRect?.map(scale)
+  if (!valid(peer) || !(peer[2] < rect[0] || peer[0] > rect[2])) return
+  const tokens = raw.filter((r) => r.str?.trim()).map((r) => tableTextToken(r, v, 0)),
+    packet = nativePageTextPacketInventory(page, tokens, context, true)
+  if (packet?.evidence.images.length !== 2) return
+  const bound = packet.evidence.images.find((im) => im.operationIndex === graphic.operationIndex)
+  if (
+    !bound ||
+    imageRect.some((n, i) => (i < 2 ? n < bound.rect[i] - 1e-7 : n > bound.rect[i] + 1e-7))
+  )
+    return
+  const records = packet.records.filter((r) =>
+      r.rect.every((n, i) => (i < 2 ? n >= caption.rect[i] - 1e-7 : n <= caption.rect[i] + 1e-7))
+    ),
+    key = (text) => text.replace(/\s/gu, '')
+  if (!records.length || key(records.map((r) => r.r.str).join('')) !== key(caption.lines.join('')))
+    return
+  const ink = records.flatMap((r) => r.part.map((p) => p.g.ink)).filter(valid),
+    captionInkTop = Math.min(...ink.map((r) => r[1])),
+    bottom = (imageRect[3] + captionInkTop) / 2,
+    strip = [rect[0] - 0.5, rect[3] - 0.5, rect[2] + 0.5, bottom + 0.5]
+  if (
+    !Number.isFinite(bottom) ||
+    captionInkTop <= imageRect[3] ||
+    bottom - rect[3] > 6 ||
+    packet.glyphs.some(
+      (g) => !g.rendererSkipped && valid(g.ink) && intersection(g.ink, strip) > 0
+    ) ||
+    context.graphicsBounds.some(
+      (g) => g !== graphic && intersection(g.normalizedRect.map(scale), strip) > 0
+    )
+  )
+    return
+  return { bottom, captionInkTop, imageRect }
 }
 
 // Byte-budget retries change the scale and ceil-sized last pixel. Admit this
@@ -454,43 +531,7 @@ function nativeRasterTop(figure, tokens, page, context) {
 
 // Match the Reader's native label envelope before publishing optional source
 // claims. Font ascent and descent are not necessarily complementary metrics.
-export function nativeFigureLabelBounds(item, style, viewport) {
-  if (
-    item.dir !== 'ltr' ||
-    style?.vertical ||
-    item.transform?.length !== 6 ||
-    ![...item.transform, item.width, item.height].every(Number.isFinite) ||
-    item.width <= 0 ||
-    item.height <= 0
-  )
-    return
-  const [a, b, c, d, x, y] = item.transform,
-    advance = Math.hypot(a, b),
-    height = Math.hypot(c, d)
-  if (
-    advance <= 0 ||
-    height <= 0 ||
-    a * d - b * c <= 0 ||
-    Math.abs(a * c + b * d) > advance * height * 0.0001
-  )
-    return
-  const ascent = style?.ascent || (style?.descent ? 1 + style.descent : 0.8)
-  const points = [0, item.width].flatMap((u) =>
-    [-(1 - ascent) * height, ascent * height].map((v) =>
-      viewport.convertToViewportPoint(
-        x + (a / advance) * u + (c / height) * v,
-        y + (b / advance) * u + (d / height) * v
-      )
-    )
-  )
-  const rect = [
-    Math.min(...points.map((p) => p[0])),
-    Math.min(...points.map((p) => p[1])),
-    Math.max(...points.map((p) => p[0])),
-    Math.max(...points.map((p) => p[1]))
-  ]
-  return rect.every(Number.isFinite) && area(rect) > 0 ? rect : undefined
-}
+export { nativeFigureLabelBounds } from './literature-pdf-orientation.mjs'
 
 // Native advance boxes end at the baseline. Complete the ink of glyphs already
 // wholly owned by this plate, without admitting adjacent text into the crop.

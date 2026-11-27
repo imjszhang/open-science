@@ -15,11 +15,12 @@ const NORMAL_EVENT_STREAM_CLOSE_CODES = new Set([1000])
 const FAILED_EVENT_STREAM_CLOSE_CODES = new Set([1002, 1003, 1007, 1008, 1009])
 
 export class OpenScienceApiError extends Error {
-  constructor(message, { code = 'request_failed', status } = {}) {
+  constructor(message, { code = 'request_failed', status, correlationId } = {}) {
     super(message)
     this.name = 'OpenScienceApiError'
     this.code = code
     this.status = status
+    if (correlationId) this.correlationId = correlationId
   }
 }
 
@@ -31,6 +32,14 @@ const resolveRequestTimeout = (defaultTimeoutMs, timeoutMs) => {
   return resolved
 }
 
+const beforeDeadline = (options, deadline) => {
+  if (deadline === undefined) return options
+  const remaining = deadline - Date.now()
+  if (remaining <= 0)
+    throw new OpenScienceApiError('Open-Science operation timed out.', { code: 'timeout' })
+  return { ...options, timeoutMs: Math.min(options?.timeoutMs ?? remaining, remaining) }
+}
+
 const createRequestLifecycle = ({ defaultTimeoutMs, signal, timeoutMs }) => {
   signal?.throwIfAborted()
   const resolvedTimeoutMs = resolveRequestTimeout(defaultTimeoutMs, timeoutMs)
@@ -39,7 +48,7 @@ const createRequestLifecycle = ({ defaultTimeoutMs, signal, timeoutMs }) => {
     `Open-Science request timed out after ${resolvedTimeoutMs} milliseconds.`,
     { code: 'timeout' }
   )
-  const timeout = setTimeout(() => timeoutController.abort(timeoutError), resolvedTimeoutMs)
+  let timeout = setTimeout(() => timeoutController.abort(timeoutError), resolvedTimeoutMs)
   const requestSignal = signal
     ? AbortSignal.any([signal, timeoutController.signal])
     : timeoutController.signal
@@ -47,6 +56,11 @@ const createRequestLifecycle = ({ defaultTimeoutMs, signal, timeoutMs }) => {
 
   return {
     signal: requestSignal,
+    refresh() {
+      if (finalized || timeoutController.signal.aborted) return
+      clearTimeout(timeout)
+      timeout = setTimeout(() => timeoutController.abort(timeoutError), resolvedTimeoutMs)
+    },
     finalize() {
       if (finalized) return
       finalized = true
@@ -85,6 +99,7 @@ const wrapResponseBodyLifecycle = (response, lifecycle) => {
           lifecycle.finalize()
           controller.close()
         } else {
+          lifecycle.refresh()
           controller.enqueue(chunk.value)
         }
       } catch (error) {
@@ -138,111 +153,36 @@ const sleepWithSignal = async (sleep, milliseconds, signal) => {
   })
 }
 
-const validateObservationOpen = (input) => {
-  const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-  const targetKeys = ['projectId', 'sessionId', 'operationId', 'executionInvocationId', 'runId']
-  if (
-    !object(input) ||
-    Object.keys(input).some(
-      (key) =>
-        !['target', 'allowInteraction', 'allowCancel', 'allowCapture', 'allowRecording'].includes(
-          key
-        )
-    ) ||
-    !object(input.target) ||
-    Object.keys(input.target).some((key) => !targetKeys.includes(key)) ||
-    !['projectId', 'sessionId'].every((key) => typeof input.target[key] === 'string') ||
-    !['operationId', 'executionInvocationId', 'runId'].some((key) => input.target[key]) ||
-    targetKeys.some(
-      (key) =>
-        input.target[key] !== undefined &&
-        (typeof input.target[key] !== 'string' ||
-          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(input.target[key]))
-    ) ||
-    ['allowInteraction', 'allowCancel', 'allowCapture', 'allowRecording'].some(
-      (key) => input[key] !== undefined && typeof input[key] !== 'boolean'
-    )
-  )
-    throw new TypeError(
-      'Observation open requires an exact target and optional allowInteraction/allowCancel/allowCapture/allowRecording booleans.'
-    )
-}
-
-const validateRecordedObservationOpen = (input) => {
-  const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-  const keys = ['projectId', 'sessionId', 'artifactId', 'versionId']
-  if (
-    !object(input) ||
-    Object.keys(input).some((key) => !['target', 'format'].includes(key)) ||
-    (input.format !== undefined &&
-      !['run-observation', 'project-recording', 'web-recording'].includes(input.format)) ||
-    !object(input.target) ||
-    Object.keys(input.target).some((key) => !keys.includes(key)) ||
-    !keys.every(
-      (key) =>
-        typeof input.target[key] === 'string' &&
-        /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(input.target[key])
-    )
-  )
-    throw new TypeError('Recorded observation open requires an exact receiving Artifact Version.')
-}
-
-const validateObservationCaptureRead = (input, content) => {
-  const keys = content ? ['viewerId', 'captureId', 'offset', 'length'] : ['viewerId']
-  if (
-    !input ||
-    typeof input !== 'object' ||
-    Array.isArray(input) ||
-    Object.keys(input).some((key) => !keys.includes(key)) ||
-    typeof input.viewerId !== 'string' ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.viewerId) ||
-    (content &&
-      (typeof input.captureId !== 'string' ||
-        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(input.captureId) ||
-        (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || input.offset < 0)) ||
-        (input.length !== undefined &&
-          (!Number.isInteger(input.length) || input.length < 1 || input.length > 1048576))))
-  )
-    throw new TypeError(
-      'Capture reads require a viewerId, an exact captureId for content, and optional bounded offset/length.'
-    )
-}
-
-const validateProjectRecordingRequest = (method, input) => {
-  const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-  const id = (value) =>
-    typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(value)
-  const exact = (value, keys) =>
-    object(value) && Object.keys(value).every((key) => keys.includes(key))
-  let valid = false
-  if (method === 'read' || method === 'openRecorded') {
-    valid =
-      exact(input, ['target']) &&
-      exact(input.target, ['projectId', 'sessionId', 'artifactId', 'versionId']) &&
-      ['projectId', 'sessionId', 'artifactId', 'versionId'].every((key) => id(input.target[key]))
-  } else if (['inspect', 'status', 'selection'].includes(method)) {
-    valid = exact(input, ['viewerId']) && id(input.viewerId)
-  } else if (method === 'selectMoment') {
-    valid =
-      exact(input, ['viewerId', 'offsetMs']) &&
-      id(input.viewerId) &&
-      Number.isSafeInteger(input.offsetMs) &&
-      input.offsetMs >= 0
-  } else {
-    valid =
-      exact(input, ['viewerId', 'request']) &&
-      id(input.viewerId) &&
-      exact(input.request, ['requestId', 'recordingId', 'sourceViewId']) &&
-      id(input.request.requestId) &&
-      ['recordingId', 'sourceViewId'].every(
-        (key) => input.request[key] === undefined || id(input.request[key])
-      ) &&
-      (method === 'start' || id(input.request.recordingId))
+// Read-only Literature commands use Web RPC; map a missing channel on older services.
+const callLiteratureRpc = async (client, channel, args, options) => {
+  try {
+    return await client.callRpc(channel, args, options)
+  } catch (error) {
+    if (error instanceof OpenScienceApiError && error.code === 'method_not_found') {
+      throw new OpenScienceApiError(
+        'This Open-Science service does not support Literature commands. Update the service.',
+        { code: 'unsupported_capability', status: error.status }
+      )
+    }
+    if (error instanceof OpenScienceApiError && error.code === 'invalid-command-arguments') {
+      throw new OpenScienceApiError(error.message, {
+        code: 'invalid_request',
+        status: error.status
+      })
+    }
+    throw error
   }
-  if (!valid)
-    throw new TypeError(
-      'Project recording requires an exact viewer or receiving Version and bounded recording controls.'
-    )
+}
+
+// Matches the Literature UI batch size for Project and lifecycle updates.
+const LITERATURE_BATCH_SIZE = 200
+
+const literatureBatches = (itemIds) => {
+  const unique = [...new Set(itemIds)]
+  const batches = []
+  for (let offset = 0; offset < unique.length; offset += LITERATURE_BATCH_SIZE)
+    batches.push(unique.slice(offset, offset + LITERATURE_BATCH_SIZE))
+  return batches
 }
 
 export class OpenScienceClient {
@@ -262,149 +202,6 @@ export class OpenScienceClient {
     this.fetch = fetchImpl
     this.sleep = sleep
     this.requestTimeoutMs = requestTimeoutMs
-    this.packages = Object.freeze(
-      Object.fromEntries(
-        ['preflightImport', 'commitImport', 'cancelImport', 'export'].map((method) => [
-          method,
-          (payload, options = {}) =>
-            this.request(`/api/v1/packages/${method}`, {
-              ...options,
-              method: 'POST',
-              body: payload
-            })
-        ])
-      )
-    )
-    this.execution = Object.freeze(
-      Object.fromEntries(
-        [
-          'runtimes',
-          'createSession',
-          'inspectMaterials',
-          'inspectOfflinePlans',
-          'executeOfflinePlan',
-          'preflight',
-          'requestConfiguration',
-          'getConfiguration',
-          'prepare',
-          'execute',
-          'getOperation',
-          'cancelOperation',
-          'waitOperation',
-          'getEnvironment',
-          'releaseEnvironment',
-          'collectOutputs',
-          'discardOutputs'
-        ].map((method) => [
-          method,
-          (payload = {}, options = {}) => {
-            if (method === 'waitOperation') {
-              const waitMs = payload.timeoutMs ?? 30_000
-              if (!Number.isInteger(waitMs) || waitMs < 1 || waitMs > 60_000) {
-                throw new TypeError('Wait timeoutMs must be an integer between 1 and 60000.')
-              }
-              options = { timeoutMs: Math.max(this.requestTimeoutMs, waitMs + 5_000), ...options }
-            }
-            return this.request(`/api/v1/execution/${method}`, {
-              ...options,
-              method: 'POST',
-              body: payload
-            })
-          }
-        ])
-      )
-    )
-    this.observations = Object.freeze(
-      Object.fromEntries(
-        [
-          'open',
-          'snapshot',
-          'history',
-          'changes',
-          'select',
-          'selection',
-          'revoke',
-          'openRecorded',
-          'readRecorded',
-          'readProjectRecording',
-          'selectRecordedFile',
-          'selectRecordingFile',
-          'recordingFileSelection',
-          'recording',
-          'selectRecording',
-          'recordingSelection',
-          'recordingStatus',
-          'captureOptions',
-          'capture',
-          'captures',
-          'captureContent'
-        ].map((method) => [
-          method,
-          (payload, options = {}) => {
-            if (method === 'open') validateObservationOpen(payload)
-            if (method === 'openRecorded') validateRecordedObservationOpen(payload)
-            if (method === 'captures' || method === 'captureContent')
-              validateObservationCaptureRead(payload, method === 'captureContent')
-            return this.request(`/api/v1/observations/${method}`, {
-              ...options,
-              method: 'POST',
-              body: payload
-            })
-          }
-        ])
-      )
-    )
-    this.replays = Object.freeze(
-      Object.fromEntries(
-        ['open', 'read', 'select', 'selection', 'revoke'].map((method) => [
-          method,
-          (payload, options = {}) => {
-            if (!payload || typeof payload !== 'object' || Array.isArray(payload))
-              throw new TypeError('Research replay requires an object request.')
-            if (
-              method === 'open' &&
-              (!payload.target ||
-                typeof payload.target.projectId !== 'string' ||
-                typeof payload.target.sessionId !== 'string')
-            )
-              throw new TypeError('Research replay requires a receiving Project and Session.')
-            if (method !== 'open' && (typeof payload.viewerId !== 'string' || !payload.viewerId))
-              throw new TypeError('Research replay requires a viewer ID.')
-            return this.request(`/api/v1/replays/${method}`, {
-              ...options,
-              method: 'POST',
-              body: payload
-            })
-          }
-        ])
-      )
-    )
-    this.projectRecordings = Object.freeze(
-      Object.fromEntries(
-        [
-          'inspect',
-          'start',
-          'status',
-          'pause',
-          'resume',
-          'stop',
-          'read',
-          'openRecorded',
-          'selectMoment',
-          'selection'
-        ].map((method) => [
-          method,
-          (payload, options = {}) => {
-            validateProjectRecordingRequest(method, payload)
-            return this.request(`/api/v1/project-recordings/${method}`, {
-              ...options,
-              method: 'POST',
-              body: payload
-            })
-          }
-        ])
-      )
-    )
   }
 
   async health(options = {}) {
@@ -440,6 +237,63 @@ export class OpenScienceClient {
 
   doctor(options) {
     return this.request('/api/v1/doctor', { ...options, method: 'GET' })
+  }
+
+  prepareNotebookEnvironment(language, options) {
+    return this.request('/api/v1/notebook-environment', {
+      ...options,
+      method: 'POST',
+      body: { language }
+    })
+  }
+
+  listNotebookRuntimes(language, options) {
+    return this.request(`/api/v1/notebook-runtimes?${new URLSearchParams({ language })}`, {
+      ...options,
+      method: 'GET'
+    })
+  }
+
+  registerNotebookInterpreter({ language, path }, options) {
+    return this.request('/api/v1/notebook-runtimes', {
+      ...options,
+      method: 'POST',
+      body: { action: 'register', language, path }
+    })
+  }
+
+  enableNotebookRuntime({ language, runtimeId }, options) {
+    return this.request('/api/v1/notebook-runtimes', {
+      ...options,
+      method: 'POST',
+      body: { action: 'enable', language, runtimeId }
+    })
+  }
+
+  startNotebookEnvironmentOperation({ language, operationId, action }, options) {
+    return this.request(
+      `/api/v1/notebook-environment/operations/${encodeURIComponent(operationId)}`,
+      {
+        ...options,
+        method: 'PUT',
+        body: { language, action }
+      }
+    )
+  }
+
+  getNotebookEnvironmentOperation(target, options) {
+    return this.#notebookEnvironmentOperationRequest('GET', target, options)
+  }
+
+  cancelNotebookEnvironmentOperation(target, options) {
+    return this.#notebookEnvironmentOperationRequest('DELETE', target, options)
+  }
+
+  #notebookEnvironmentOperationRequest(method, { language, operationId }, options) {
+    return this.request(
+      `/api/v1/notebook-environment/operations/${encodeURIComponent(operationId)}?${new URLSearchParams({ language })}`,
+      { ...options, method }
+    )
   }
 
   listRuntimes(options) {
@@ -552,11 +406,27 @@ export class OpenScienceClient {
   }
 
   getSession(sessionId, options) {
-    return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, options)
+    return this.#readSessionResource(sessionId, '', options)
   }
 
   getSessionConfiguration(sessionId, options) {
-    return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/config`, options)
+    return this.#readSessionResource(sessionId, '/config', options)
+  }
+
+  async #readSessionResource(sessionId, suffix, { projectId, ...options } = {}) {
+    const query = projectId === undefined ? '' : `?project=${encodeURIComponent(projectId)}`
+    const data = await this.request(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}${suffix}${query}`,
+      options
+    )
+    // Legacy servers may ignore the Project query. Never confirm an unverified association.
+    if (projectId !== undefined && data?.projectId !== projectId) {
+      throw new OpenScienceApiError('Session does not belong to this Project.', {
+        code: 'session_project_mismatch',
+        status: 409
+      })
+    }
+    return data
   }
 
   // Web RPC seam: authenticated loopback dispatch of one application command channel.
@@ -583,11 +453,30 @@ export class OpenScienceClient {
         if (!response.ok || payload?.ok !== true) {
           throw new OpenScienceApiError(
             payload?.error?.message ?? `Open-Science Web RPC request failed (${response.status}).`,
-            { code: payload?.error?.code, status: response.status }
+            {
+              code: payload?.error?.code,
+              status: response.status,
+              correlationId: response.headers.get('x-correlation-id')
+            }
           )
         }
         return payload.result
       }
+    )
+  }
+
+  forkSession(projectId, sessionId, options) {
+    return this.callRpc('sessions:fork', [{ projectId, sessionId }], {
+      ...options,
+      timeoutMs: options?.timeoutMs ?? PACKAGE_REQUEST_TIMEOUT_MS
+    })
+  }
+
+  startAgentPackageFork(projectId, sessionId, correlationId, options) {
+    return this.callRpc(
+      'sessions:package-operation',
+      [{ action: 'agent-fork', session: { projectId, sessionId }, correlationId }],
+      options
     )
   }
 
@@ -596,6 +485,41 @@ export class OpenScienceClient {
       ...options,
       timeoutMs: options?.timeoutMs ?? PACKAGE_REQUEST_TIMEOUT_MS
     })
+  }
+
+  startAgentPackageExport(projectId, sessionId, destinationPath, correlationId, options) {
+    return this.callRpc(
+      'sessions:package-operation',
+      [
+        {
+          action: 'agent-export',
+          session: { projectId, sessionId },
+          destinationPath,
+          correlationId
+        }
+      ],
+      options
+    )
+  }
+
+  getPackageOperation(options) {
+    return this.callRpc('sessions:package-operation', [{ action: 'snapshot' }], options)
+  }
+
+  respondExportReview(request, options) {
+    return this.callRpc(
+      'sessions:package-operation',
+      [{ ...request, action: 'respond-export-review' }],
+      options
+    )
+  }
+
+  startAgentPackageImport(sourcePath, target, correlationId, options) {
+    return this.callRpc(
+      'sessions:package-operation',
+      [{ action: 'agent-import', sourcePath, target, correlationId }],
+      options
+    )
   }
 
   importSessionPackage(target, sourcePath, options, rpcOptions) {
@@ -631,7 +555,55 @@ export class OpenScienceClient {
     return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/plan`, options)
   }
 
-  respondSessionPlan(sessionId, response, options) {
+  listInteractions(scope, options) {
+    const query = new URLSearchParams(scope)
+    return this.request(`/api/v1/interactions?${query}`, options)
+  }
+
+  getInteraction(interactionId, scope, options) {
+    const query = new URLSearchParams(scope)
+    return this.request(
+      `/api/v1/interactions/${encodeURIComponent(interactionId)}?${query}`,
+      options
+    )
+  }
+
+  setRunInteractionMode(runId, request, options) {
+    return this.request(`/api/v1/runs/${encodeURIComponent(runId)}/interaction-mode`, {
+      ...options,
+      method: 'PUT',
+      body: request
+    })
+  }
+
+  respondPermission(interactionId, scope, response, options) {
+    const query = new URLSearchParams(scope)
+    return this.request(
+      `/api/v1/interactions/${encodeURIComponent(interactionId)}/permission?${query}`,
+      { ...options, method: 'POST', body: response }
+    )
+  }
+
+  answerQuestion(interactionId, scope, response, options) {
+    const query = new URLSearchParams(scope)
+    return this.request(
+      `/api/v1/interactions/${encodeURIComponent(interactionId)}/answer?${query}`,
+      {
+        ...options,
+        method: 'POST',
+        body: response
+      }
+    )
+  }
+
+  async respondSessionPlan(sessionId, response, options) {
+    const bootstrap = await this.health(options)
+    if (!bootstrap.taskCapabilities?.includes('task-interactions')) {
+      throw new OpenScienceApiError(
+        'Update the service to respond to Plan reviews through a local Task connection.',
+        { code: 'unsupported_capability' }
+      )
+    }
     return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/plan/respond`, {
       ...options,
       method: 'POST',
@@ -639,17 +611,199 @@ export class OpenScienceClient {
     })
   }
 
+  async submitRun(requestId, request, options) {
+    const deadline = Date.now() + resolveRequestTimeout(this.requestTimeoutMs, options?.timeoutMs)
+    const bootstrap = await this.health(beforeDeadline(options, deadline))
+    if (!bootstrap.taskCapabilities?.includes('durable-submissions')) {
+      throw new OpenScienceApiError(
+        'This server does not support durable submission receipts. Update the server before submitting.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    if (
+      request.otelTraces !== undefined &&
+      !bootstrap.taskCapabilities.includes('run-otel-traces')
+    ) {
+      throw new OpenScienceApiError(
+        'This server does not support per-Run OpenTelemetry tracing. Update the server before submitting.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    if (
+      request.permissionPrompts === 'none' &&
+      !bootstrap.taskCapabilities.includes('permission-prompts-none')
+    ) {
+      throw new OpenScienceApiError(
+        'This Open-Science server does not support unattended permission handling. Update the server before starting this run.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    if (
+      request.interactionMode === 'delegate' &&
+      !bootstrap.taskCapabilities.includes('task-delegation')
+    ) {
+      throw new OpenScienceApiError(
+        'This server does not support task delegation on this connection.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    if (
+      request.notebookRuntime !== undefined &&
+      !bootstrap.taskCapabilities.includes('notebook-runtime-selection')
+    ) {
+      throw new OpenScienceApiError(
+        'This server does not support selecting a Notebook runtime for a Task on this connection.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    return this.#putSubmission(
+      'run-submissions',
+      requestId,
+      request,
+      beforeDeadline(options, deadline)
+    )
+  }
+
+  async continueNotebook(requestId, request, options) {
+    const deadline = Date.now() + resolveRequestTimeout(this.requestTimeoutMs, options?.timeoutMs)
+    const bootstrap = await this.health(beforeDeadline(options, deadline))
+    if (!bootstrap.taskCapabilities?.includes('notebook-continuation')) {
+      throw new OpenScienceApiError(
+        'This service does not support Notebook continuation through a local Task connection.',
+        { code: 'unsupported_capability' }
+      )
+    }
+    return this.#putSubmission(
+      'notebook-continuations',
+      requestId,
+      request,
+      beforeDeadline(options, deadline)
+    )
+  }
+
+  async #putSubmission(endpoint, requestId, request, options) {
+    try {
+      return await this.request(`/api/v1/${endpoint}/${encodeURIComponent(requestId)}`, {
+        ...options,
+        method: 'PUT',
+        body: request
+      })
+    } catch (error) {
+      if (error && typeof error === 'object') {
+        error.requestId = requestId
+        if (error.status === undefined || error.status >= 500) {
+          error.completionStatus = 'submission-unconfirmed'
+        }
+      }
+      throw error
+    }
+  }
+
+  getSubmission(requestId, options) {
+    return this.request(`/api/v1/run-submissions/${encodeURIComponent(requestId)}`, options)
+  }
+
+  async waitForSubmission(
+    requestId,
+    { pollIntervalMs = 250, timeoutMs, signal, returnReceipt = false } = {}
+  ) {
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))
+      throw new TypeError('timeoutMs must be a positive number.')
+    if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0)
+      throw new TypeError('pollIntervalMs must be a positive number.')
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs
+    try {
+      for (;;) {
+        signal?.throwIfAborted()
+        const remaining = deadline === undefined ? this.requestTimeoutMs : deadline - Date.now()
+        if (remaining <= 0)
+          throw new OpenScienceApiError(`Timed out waiting for submission ${requestId}.`, {
+            code: 'timeout'
+          })
+        const options = { signal, timeoutMs: Math.min(this.requestTimeoutMs, remaining) }
+        const receipt = await this.getSubmission(requestId, options)
+        if (receipt.requestId !== requestId)
+          throw new OpenScienceApiError('Submission identity mismatch.', {
+            code: 'invalid_response'
+          })
+        if (receipt.status === 'accepted' && receipt.runId) {
+          if (returnReceipt) return receipt
+          return await this.getRun(receipt.runId, beforeDeadline(options, deadline))
+        }
+        if (receipt.status === 'failed' || receipt.status === 'interrupted') {
+          if (returnReceipt) return receipt
+          throw new OpenScienceApiError(receipt.error?.message ?? 'Submission failed.', {
+            code: receipt.error?.code ?? 'submission_failed'
+          })
+        }
+        if (receipt.status !== 'pending')
+          throw new OpenScienceApiError('Unknown submission status.', { code: 'invalid_response' })
+        const sleepOptions = beforeDeadline({ timeoutMs: pollIntervalMs }, deadline)
+        await sleepWithSignal(this.sleep, sleepOptions.timeoutMs, signal)
+      }
+    } catch (error) {
+      if (error && typeof error === 'object') error.requestId = requestId
+      throw error
+    }
+  }
+
   async startRun(request, options) {
-    if (request.permissionPrompts === 'none') {
-      const bootstrap = await this.health(options)
-      if (!bootstrap.taskCapabilities?.includes('permission-prompts-none')) {
+    const deadline = Date.now() + resolveRequestTimeout(this.requestTimeoutMs, options?.timeoutMs)
+    if (request.otelTraces !== undefined && !options?.requestId) {
+      throw new OpenScienceApiError(
+        'Per-Run tracing requires a local durable submission with a requestId.',
+        { code: 'invalid_request' }
+      )
+    }
+    if (
+      !options?.requestId &&
+      (request.permissionPrompts === 'none' ||
+        request.interactionMode === 'delegate' ||
+        request.notebookRuntime !== undefined)
+    ) {
+      const bootstrap = await this.health(beforeDeadline(options, deadline))
+      if (
+        request.permissionPrompts === 'none' &&
+        !bootstrap.taskCapabilities?.includes('permission-prompts-none')
+      ) {
         throw new OpenScienceApiError(
           'This Open-Science server does not support unattended permission handling. Update the server before starting this run.',
           { code: 'unsupported_capability' }
         )
       }
+      if (
+        request.interactionMode === 'delegate' &&
+        !bootstrap.taskCapabilities?.includes('task-delegation')
+      ) {
+        throw new OpenScienceApiError(
+          'This server does not support task delegation on this connection.',
+          { code: 'unsupported_capability' }
+        )
+      }
+      if (
+        request.notebookRuntime !== undefined &&
+        !bootstrap.taskCapabilities?.includes('notebook-runtime-selection')
+      ) {
+        throw new OpenScienceApiError(
+          'This server does not support selecting a Notebook runtime for a Task on this connection.',
+          { code: 'unsupported_capability' }
+        )
+      }
     }
-    return this.request('/api/v1/runs', { ...options, method: 'POST', body: request })
+    if (options?.requestId) {
+      try {
+        await this.submitRun(options.requestId, request, beforeDeadline(options, deadline))
+        return await this.waitForSubmission(options.requestId, beforeDeadline(options, deadline))
+      } catch (error) {
+        if (error && typeof error === 'object') error.requestId = options.requestId
+        throw error
+      }
+    }
+    return this.request('/api/v1/runs', {
+      ...beforeDeadline(options, deadline),
+      method: 'POST',
+      body: request
+    })
   }
 
   getRun(runId, options) {
@@ -693,8 +847,11 @@ export class OpenScienceClient {
         }
         throw error
       }
-      if (run.status !== 'running') return run
-      if (returnOnAttention && run.attention) return run
+      if (['completed', 'failed', 'cancelled'].includes(run.status)) return run
+      if (run.status !== 'running')
+        throw new OpenScienceApiError('Unknown Run status.', { code: 'invalid_response' })
+      if (returnOnAttention && (run.attention || run.execution?.status === 'waiting_for_user'))
+        return run
       const sleepMs =
         deadline === undefined
           ? pollIntervalMs
@@ -705,6 +862,168 @@ export class OpenScienceClient {
 
   listArtifacts(sessionId, options) {
     return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`, options)
+  }
+
+  searchLiterature({ query, projectId, offset, limit } = {}, options) {
+    return callLiteratureRpc(
+      this,
+      'literature:search',
+      [
+        {
+          scope: 'library',
+          ...(query === undefined ? {} : { query }),
+          ...(projectId === undefined ? {} : { projectId }),
+          ...(offset === undefined ? {} : { offset }),
+          ...(limit === undefined ? {} : { limit })
+        }
+      ],
+      options
+    )
+  }
+
+  async getLiteratureItem(itemId, options) {
+    const item = await callLiteratureRpc(this, 'literature:get', [itemId], options)
+    if (!item) {
+      throw new OpenScienceApiError(`Literature item not found: ${itemId}`, {
+        code: 'literature_item_not_found',
+        status: 404
+      })
+    }
+    return item
+  }
+
+  async listCitationStyles(options) {
+    const result = await callLiteratureRpc(
+      this,
+      'literature:citation-styles',
+      [{ kind: 'list' }],
+      options
+    )
+    return result.styles
+  }
+
+  async formatReferences({ itemIds, styleId, locale }, options) {
+    try {
+      return await callLiteratureRpc(
+        this,
+        'literature:format-references',
+        [{ itemIds, styleId, locale }],
+        options
+      )
+    } catch (error) {
+      // The service redacts formatter failures, so identify a missing item only after a failure.
+      if (!(error instanceof OpenScienceApiError) || error.code !== 'command-failed') throw error
+      for (const itemId of new Set(itemIds)) await this.getLiteratureItem(itemId, options)
+      throw error
+    }
+  }
+
+  getReferenceMetadata(identifier, options) {
+    return callLiteratureRpc(this, 'literature:lookup-metadata', [identifier], options)
+  }
+
+  async importLiterature(
+    { mode, content, items, selectedItemIndexes, duplicatePolicy, collectionId, projectId },
+    options
+  ) {
+    if (mode !== 'preview' && mode !== 'commit')
+      throw new TypeError('Literature import mode must be preview or commit.')
+    if (mode === 'preview' && (duplicatePolicy || collectionId || projectId))
+      throw new TypeError('Import destinations and duplicate policy require commit mode.')
+    const result = await callLiteratureRpc(
+      this,
+      'literature:import-records',
+      [
+        {
+          mode,
+          ...(content === undefined ? { items } : { content }),
+          ...(selectedItemIndexes ? { selectedItemIndexes } : {}),
+          ...(duplicatePolicy ? { duplicatePolicy } : {}),
+          ...(collectionId ? { collectionId } : {})
+        }
+      ],
+      options
+    )
+    const itemIds = result.imported?.itemIds ?? []
+    if (projectId && itemIds.length) {
+      try {
+        await this.setProjectLiterature(projectId, itemIds, true, options)
+      } catch (error) {
+        // Records are already committed; retrying the import would not repair the Project link.
+        const linkError = new OpenScienceApiError(
+          `Imported ${itemIds.length} Literature item(s) but could not link them to the Project. Retry the Project link with item IDs: ${itemIds.join(', ')}`,
+          { code: 'literature_project_link_failed', status: error?.status }
+        )
+        linkError.itemIds = itemIds
+        throw linkError
+      }
+    }
+    return result
+  }
+
+  async createLiteratureItem(identifier, options) {
+    const item = await this.getReferenceMetadata(identifier, options)
+    return callLiteratureRpc(this, 'literature:transact', [{ kind: 'create-item', item }], options)
+  }
+
+  async setProjectLiterature(projectId, itemIds, included, options) {
+    for (const batch of literatureBatches(itemIds))
+      await callLiteratureRpc(
+        this,
+        'literature:transact',
+        [{ kind: 'set-project-items', projectId, itemIds: batch, included, source: 'library' }],
+        options
+      )
+    return { projectId, itemIds: [...new Set(itemIds)], included }
+  }
+
+  createLiteratureCollection({ name, description, parentId }, options) {
+    return callLiteratureRpc(
+      this,
+      'literature:transact',
+      [
+        {
+          kind: 'create-collection',
+          name,
+          ...(description === undefined ? {} : { description }),
+          ...(parentId === undefined ? {} : { parentId })
+        }
+      ],
+      options
+    )
+  }
+
+  async setCollectionLiterature(collectionId, itemIds, included, options) {
+    for (const itemId of new Set(itemIds))
+      await callLiteratureRpc(
+        this,
+        'literature:transact',
+        [{ kind: 'set-collection-item', collectionId, itemId, included }],
+        options
+      )
+    return { collectionId, itemIds: [...new Set(itemIds)], included }
+  }
+
+  async setLiteratureReadingStatus(itemIds, readingStatus, options) {
+    for (const batch of literatureBatches(itemIds))
+      await callLiteratureRpc(
+        this,
+        'literature:transact',
+        [{ kind: 'set-reading-status', itemIds: batch, readingStatus }],
+        options
+      )
+    return { itemIds: [...new Set(itemIds)], readingStatus }
+  }
+
+  async setLiteratureLifecycle(itemIds, state, options) {
+    for (const batch of literatureBatches(itemIds))
+      await callLiteratureRpc(
+        this,
+        'literature:transact',
+        [{ kind: 'set-item-lifecycle', itemIds: batch, state }],
+        options
+      )
+    return { itemIds: [...new Set(itemIds)], state }
   }
 
   async downloadArtifact(artifactId, { signal, timeoutMs } = {}) {
@@ -1008,7 +1327,8 @@ export class OpenScienceClient {
       error?.message ?? `Open-Science request failed (${response.status}).`,
       {
         code: error?.code,
-        status: response.status
+        status: response.status,
+        correlationId: response.headers.get('x-correlation-id')
       }
     )
   }
@@ -1036,6 +1356,7 @@ export const connectToOpenScience = async ({
           requestTimeoutMs
         })
         await candidate.health({ signal })
+        candidate.configRoot = state.configRoot
         client = candidate
         return true
       } catch (error) {

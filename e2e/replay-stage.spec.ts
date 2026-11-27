@@ -11,8 +11,10 @@ import {
 import { createServer, type ViteDevServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import type { ReplayEvidenceReference } from '../src/shared/replay'
 
 type ReplayFixtureWindow = Window & {
+  discussionCapture: { stepId: string; evidence: ReplayEvidenceReference[] }
   replayFixture: {
     seek: (time: number) => void
     prepare: (mode: string, timeout: number) => void
@@ -108,6 +110,67 @@ const seek = async (page: Page, time: number): Promise<void> => {
 }
 const chart =
   '<svg xmlns="http://www.w3.org/2000/svg" width="560" height="300"><rect width="560" height="300" fill="white"/><path d="M30 260L280 40L530 200" fill="none" stroke="#167f85" stroke-width="12"/></svg>'
+
+// These presentation controls also run in the Web UI; no Electron fixture is needed.
+base(
+  'historical Ask icons appear on hover, keyboard focus and touch without moving records',
+  async ({ page }, info) => {
+    await page.goto(`${url}?panel=1`)
+    const panel = page.getByTestId('replay-panel')
+    await panel.getByRole('slider', { name: 'Replay progress' }).focus()
+    await page.keyboard.press('End')
+    const record = panel.locator('[data-replay-step="question"]')
+    const ask = record.getByRole('button', { name: 'Ask', exact: true })
+    await page.mouse.move(0, 0)
+    await expect(ask).toHaveCSS('opacity', '0')
+    await expect(ask).toHaveCSS('pointer-events', 'none')
+    await expect(ask).toHaveText('')
+    const before = await record.boundingBox()
+    await record.hover()
+    await expect(ask).toHaveCSS('opacity', '1')
+    expect(await record.boundingBox()).toEqual(before)
+    await ask.hover()
+    await expect(page.getByRole('tooltip', { name: 'Ask about this step' })).toBeVisible()
+    await ask.click()
+    expect(
+      await page.evaluate(() => (window as unknown as ReplayFixtureWindow).discussionCapture.stepId)
+    ).toBe('question')
+    await page.mouse.move(0, 0)
+    await expect(ask).toHaveCSS('opacity', '0')
+    await record.focus()
+    await page.keyboard.press('Tab')
+    await expect(record.locator('time')).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(ask).toBeFocused()
+    await expect(ask).toHaveCSS('opacity', '1')
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('textbox', { name: 'Discussion question' })).toBeFocused()
+
+    await panel.getByRole('button', { name: 'Notebook', exact: true }).click()
+    const notebook = panel.locator('[data-replay-run-item="run-1"]')
+    const askRun = notebook.getByRole('button', { name: 'Ask', exact: true })
+    await page.mouse.move(0, 0)
+    await expect(askRun).toHaveCSS('opacity', '0')
+    await notebook.hover()
+    await expect(askRun).toHaveCSS('opacity', '1')
+    await askRun.click()
+    expect(
+      await page.evaluate(
+        () => (window as unknown as ReplayFixtureWindow).discussionCapture.evidence
+      )
+    ).toEqual([expect.objectContaining({ kind: 'notebook-run', id: 'run-1' })])
+
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    await page.mouse.move(0, 0)
+    await expect(askRun).toHaveCSS('opacity', '1')
+    await expect(askRun).toHaveCSS('width', '44px')
+    await expect(askRun).toHaveCSS('height', '44px')
+    expect(await notebook.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    await panel.screenshot({ path: info.outputPath('replay-touch-ask.png') })
+    await cdp.detach()
+  }
+)
 
 test('independent 1280×720 Stage paints the same frame by sequential advance and direct seek', async ({
   page,
@@ -378,31 +441,54 @@ test('large archived history and results keep rendered nodes and material pages 
   })
 })
 
+test('keeps the first imported replay input readable when the host theme changes', async ({
+  page
+}) => {
+  await page.goto(`${url}?panel=1`)
+  const panel = page.getByTestId('replay-panel')
+  await panel.getByRole('button', { name: 'Next step', exact: true }).click()
+  const bubble = panel.locator('[data-slot="user-message-bubble"]')
+  await expect(bubble).toHaveText(
+    'Compare the recorded observations and show the analysis with its archived figure.'
+  )
+  await expect(bubble).toHaveCSS('color', 'rgb(31, 31, 31)')
+  const background = await bubble.evaluate((element) => getComputedStyle(element).backgroundColor)
+
+  for (const dark of [true, false]) {
+    await page.evaluate(
+      (enabled) => document.documentElement.classList.toggle('dark', enabled),
+      dark
+    )
+    await expect(bubble).toHaveCSS('background-color', background)
+    await expect(bubble).toHaveCSS('color', 'rgb(31, 31, 31)')
+  }
+})
+
 for (const locale of ['en', 'de']) {
   test(`right-hand panel remains operable at narrow width and expands with keyboard focus (${locale})`, async ({
     page
   }, info) => {
-    await page.goto(`${url}?panel=1&research=1&locale=${locale}`)
+    await page.goto(`${url}?panel=1&locale=${locale}`)
     const panel = page.getByTestId('replay-panel')
     const copy =
       locale === 'de'
         ? {
             play: 'Wiedergabe starten',
             rewatch: 'Erneut ansehen',
-            expand: 'Vorschau erweitern',
-            collapse: 'Vorschau verkleinern',
+            expand: 'Vollbildmodus aktivieren',
+            collapse: 'Vollbildmodus beenden',
             materials: 'Notebook',
-            close: 'Ursprüngliche Konversation',
-            ask: 'Zu diesem Eintrag fragen'
+            close: 'Forschungsmaterial schließen',
+            ask: 'Zu diesem Schritt fragen'
           }
         : {
             play: 'Play replay',
             rewatch: 'Watch again',
-            expand: 'Expand preview',
-            collapse: 'Collapse preview',
+            expand: 'Enter full screen',
+            collapse: 'Exit full screen',
             materials: 'Notebook',
-            close: 'Original conversation',
-            ask: 'Ask about this record'
+            close: 'Close research materials',
+            ask: 'Ask about this step'
           }
     await expect(panel).toBeVisible()
     expect((await panel.boundingBox())!.width).toBe(419)
@@ -430,7 +516,7 @@ for (const locale of ['en', 'de']) {
     expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(
       true
     )
-    for (const name of [copy.play, copy.expand, copy.ask]) {
+    for (const name of [copy.play, copy.expand, copy.materials, copy.ask]) {
       const button = panel.getByRole('button', { name, exact: true })
       await expect(button).toBeVisible()
       expect(
@@ -438,18 +524,18 @@ for (const locale of ['en', 'de']) {
       ).toBeGreaterThanOrEqual(12)
       expect((await button.boundingBox())!.width).toBeGreaterThanOrEqual(28)
     }
-    const materialButton = panel.getByRole('tab', { name: copy.materials, exact: true })
+    const materialButton = panel.getByRole('button', { name: copy.materials, exact: true })
     await materialButton.focus()
     await page.keyboard.press('Enter')
-    const catalog = panel.getByRole('region', { name: 'Notebook', exact: true })
-    await expect(materialButton).toBeFocused()
-    await expect(materialButton).toHaveAttribute('aria-selected', 'true')
-    await expect(catalog).toBeVisible()
+    const catalog = panel.getByRole('region', {
+      name: locale === 'de' ? 'Forschungsmaterialien' : 'Research materials'
+    })
+    await expect(catalog).toBeFocused()
     await panel.getByRole('slider').focus()
     await page.keyboard.press('End')
     await expect(catalog.locator('[data-replay-notebook-run]')).toBeVisible()
-    await panel.getByRole('tab', { name: copy.close, exact: true }).click()
-    await expect(panel.getByRole('tab', { name: copy.close, exact: true })).toBeFocused()
+    await catalog.getByRole('button', { name: copy.close }).click()
+    await expect(materialButton).toBeFocused()
     const progress = panel.getByRole('slider')
     await progress.focus()
     await page.keyboard.press('End')
@@ -669,11 +755,11 @@ test('Files floats independently in narrow panels and forms a third column in wi
 test('keeps chrome and conversation width stable through tool and Agent message transitions', async ({
   page
 }) => {
-  await page.goto(`${url}?panel=1&research=1&transitions=1`)
+  await page.goto(`${url}?panel=1&transitions=1`)
   const panel = page.getByTestId('replay-panel')
-  await panel.getByRole('button', { name: 'Expand preview', exact: true }).click()
+  await panel.getByRole('button', { name: 'Enter full screen', exact: true }).click()
   const header = panel.getByTestId('replay-header')
-  const material = panel.getByRole('tabpanel')
+  const material = panel.getByRole('region', { name: 'Research materials' })
   const controls = panel.getByTestId('replay-controls')
   const transcript = panel.getByRole('region', { name: 'Historical conversation' })
   const initial = await Promise.all([
@@ -684,7 +770,7 @@ test('keeps chrome and conversation width stable through tool and Agent message 
   ])
   const stableNodes = await page.evaluateHandle(() => [
     ...document.querySelectorAll(
-      '[data-testid="replay-header"], [role="tabpanel"], [data-testid="replay-controls"]'
+      '[data-testid="replay-header"], [aria-label="Research materials"], [data-testid="replay-controls"]'
     )
   ])
   await panel.getByRole('combobox', { name: 'Playback speed' }).click()
@@ -704,7 +790,7 @@ test('keeps chrome and conversation width stable through tool and Agent message 
       if (!pauseIcon) throw new Error('Playback action changed while advancing between steps')
       const selectors = [
         '[data-testid="replay-header"]',
-        '[role="tabpanel"]',
+        '[aria-label="Research materials"]',
         '[data-testid="replay-controls"]',
         '[aria-label="Historical conversation"]'
       ]
@@ -743,7 +829,7 @@ test('keeps chrome and conversation width stable through tool and Agent message 
 test('completion is a plain status without resizing content and replay can restart', async ({
   page
 }, info) => {
-  await page.goto(`${url}?panel=1&research=1&artifacts=1`)
+  await page.goto(`${url}?panel=1&artifacts=1`)
   const panel = page.getByTestId('replay-panel')
   for (const width of [320, 375, 414, 768]) {
     await page.setViewportSize({ width, height: 850 })
@@ -937,7 +1023,7 @@ test('archived branches retain progress and show Reviewer and submitted choices 
   await progress.focus()
   await progress.press('End')
   await expect(
-    page.getByTestId('replay-stage').getByText('Alternative branch uses Python.', { exact: true })
+    page.getByTestId('replay-stage').getByText('Alternative branch uses Python.')
   ).toBeVisible()
   await expect(original).toHaveCount(0)
   await expect(choice).toHaveCount(0)
@@ -1302,10 +1388,10 @@ test('profiles Replay playback with long Notebook output and completed transcrip
   expect(await progress.getAttribute('aria-valuenow')).not.toBe(String(from))
 })
 
-test('expanded replay keeps menus, tooltips and Ask above the modal and dismisses one layer at a time', async ({
+test('expanded replay keeps menus and tooltips above the panel and focuses the discussion on Ask', async ({
   page
-}, info) => {
-  await page.goto(`${url}?panel=1&artifacts=1&modalLayers=1&branchesReview=1`)
+}) => {
+  await page.goto(`${url}?panel=1&artifacts=1&branchesReview=1`)
   const panel = page.getByTestId('replay-panel')
   await panel.getByRole('button', { name: 'Enter full screen', exact: true }).click()
   const assertOnTop = async (selector: import('@playwright/test').Locator): Promise<void> => {
@@ -1339,15 +1425,8 @@ test('expanded replay keeps menus, tooltips and Ask above the modal and dismisse
     56
   )
   await panel.getByRole('button', { name: 'Ask about this step', exact: true }).click()
-  const ask = page.getByRole('dialog', { name: 'Ask in a conversation', exact: true })
-  await assertOnTop(ask)
-  await expect(ask.getByRole('combobox', { name: 'Search conversations' })).toBeFocused()
-  await expect(ask).toHaveCSS('opacity', '1')
-  await ask.getByRole('combobox', { name: 'Search conversations' }).fill('Research')
-  await page.screenshot({ path: info.outputPath('replay-ask-above-modal.png') })
-  await page.keyboard.press('Escape')
-  await expect(ask).not.toBeVisible()
-  await expect(panel.getByRole('button', { name: 'Exit full screen', exact: true })).toBeVisible()
+  await expect(page.getByLabel('Discussion question')).toBeFocused()
+  await expect(panel.getByRole('button', { name: 'Enter full screen', exact: true })).toBeVisible()
 })
 
 test('Notebook and Files header toggles preserve the advancing replay clock', async ({ page }) => {
@@ -1366,7 +1445,7 @@ test('Notebook and Files header toggles preserve the advancing replay clock', as
 
 test('interactive history reaches the first message and preserves conversation and Notebook anchors', async ({
   page
-}) => {
+}, info) => {
   await page.goto(`${url}?panel=1&history=1`)
   const panel = page.getByTestId('replay-panel')
   const slider = panel.getByRole('slider')
@@ -1377,6 +1456,35 @@ test('interactive history reaches the first message and preserves conversation a
   await conversation.hover()
   await page.mouse.wheel(0, -100000)
   await expect.poll(() => conversation.evaluate((element) => element.scrollTop)).toBe(0)
+  const loadEarlier = conversation.getByRole('button', { name: 'Load earlier messages' })
+  let lightControl: { color: string; background: string; border: string } | undefined
+  for (const dark of [false, true]) {
+    await page.evaluate(
+      (enabled) => document.documentElement.classList.toggle('dark', enabled),
+      dark
+    )
+    const control = await loadEarlier.evaluate(async (element) => {
+      await Promise.all(
+        document
+          .getAnimations()
+          .filter((animation) => {
+            const end = animation.effect?.getComputedTiming().endTime
+            return typeof end === 'number' && Number.isFinite(end) && end <= 2000
+          })
+          .map((animation) => animation.finished.catch(() => {}))
+      )
+      const style = getComputedStyle(element)
+      return { color: style.color, background: style.backgroundColor, border: style.borderColor }
+    })
+    expect(control.color).toBe('rgb(32, 35, 33)')
+    expect(control.background).toBe('rgb(236, 236, 234)')
+    if (lightControl) expect(control).toEqual(lightControl)
+    else lightControl = control
+    await panel.getByTestId('replay-stage').screenshot({
+      path: info.outputPath(`replay-history-controls-${dark ? 'dark' : 'light'}.png`)
+    })
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('dark'))
   const historyButton = await conversation
     .getByRole('button', { name: 'Load earlier messages' })
     .boundingBox()
@@ -1615,10 +1723,24 @@ test('reveals recorded files immediately and keeps the gallery stable through de
 })
 
 test('restores Notebook and its code scrollbar after returning from a generated image', async ({
-  page
+  page,
+  stageApp
 }, info) => {
   await page.goto(`${url}?panel=1&artifacts=1&longName=1&previewRegressions=1`)
-  await page.setViewportSize({ width: 1500, height: 900 })
+  await stageApp.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].setContentSize(1500, 900)
+  })
+  await expect
+    .poll(() =>
+      stageApp.evaluate(({ BrowserWindow }) => {
+        const bounds = BrowserWindow.getAllWindows()[0].getContentBounds()
+        return { width: bounds.width, height: bounds.height }
+      })
+    )
+    .toEqual({ width: 1500, height: 900 })
+  await expect
+    .poll(() => page.evaluate(() => ({ width: innerWidth, height: innerHeight })))
+    .toEqual({ width: 1500, height: 900 })
   const panel = page.getByTestId('replay-panel')
   await panel.getByRole('button', { name: 'Enter full screen' }).click()
   const progress = panel.getByRole('slider')
@@ -1656,48 +1778,75 @@ test('restores Notebook and its code scrollbar after returning from a generated 
   await panel.screenshot({ path: info.outputPath('replay-notebook-generated-preview.png') })
 })
 
-test('research fullscreen retains one clock and all portaled controls without remounting evidence', async ({
-  page,
-  stageApp
-}) => {
-  await stageApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show())
-  await page.goto(`${url}?panel=1&research=1`)
+test('keeps highlighted replay code readable inside a dark host', async ({ page }) => {
+  await page.goto(`${url}?panel=1`)
   const panel = page.getByTestId('replay-panel')
-  const stage = await panel.getByTestId('replay-stage').elementHandle()
-  const progress = panel.getByRole('slider', { name: 'Replay progress', exact: true })
-  await progress.focus()
+  await panel.getByRole('slider', { name: 'Replay progress', exact: true }).focus()
   await page.keyboard.press('End')
-  const position = await progress.getAttribute('aria-valuenow')
-  // On macOS HTML fullscreen enters a native Space asynchronously. Wait for the real
-  // native transition before interacting; exiting mid-transition can leave Chromium pending.
-  const entered = stageApp.evaluate(
-    ({ BrowserWindow }) =>
-      new Promise<void>((resolve) => {
-        const window = BrowserWindow.getAllWindows()[0]
-        window.once('enter-full-screen', () => resolve())
-      })
-  )
-  await panel.getByRole('button', { name: 'Enter full screen', exact: true }).click()
-  await entered
-  await expect
-    .poll(() => panel.evaluate((element) => document.fullscreenElement === element))
-    .toBe(true)
-  await expect(panel.getByRole('button', { name: 'Exit full screen', exact: true })).toBeVisible()
-  await panel.getByRole('combobox', { name: 'Playback speed', exact: true }).click()
-  await expect(panel.getByRole('option', { name: '1×', exact: true })).toBeVisible()
-  await panel.getByRole('option', { name: '1×', exact: true }).click()
-  await panel.getByTestId('replay-information-trigger').click()
-  await expect(
-    panel.getByRole('dialog', { name: 'A reproducible observation study', exact: true })
-  ).toBeVisible()
-  await page.keyboard.press('Escape')
-  await panel.getByRole('button', { name: 'Question options', exact: true }).click()
-  await expect(
-    panel.getByRole('button', { name: 'Ask about this step', exact: true })
-  ).toBeVisible()
-  await page.keyboard.press('Escape')
-  await panel.getByRole('button', { name: 'Exit full screen', exact: true }).click()
-  await expect.poll(() => page.evaluate(() => !document.fullscreenElement)).toBe(true)
-  await expect(progress).toHaveAttribute('aria-valuenow', position!)
-  expect(await stage!.evaluate((element) => element.isConnected)).toBe(true)
+  await panel.getByRole('button', { name: 'Notebook', exact: true }).click()
+  const tokens = panel.getByTestId('source-code-token')
+  await expect(tokens.first()).toBeVisible()
+  let lightColors: string[] | undefined
+  for (const dark of [false, true]) {
+    await page.evaluate(
+      (enabled) => document.documentElement.classList.toggle('dark', enabled),
+      dark
+    )
+    const measured = await tokens.evaluateAll(async (elements) => {
+      await document.fonts.ready
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      )
+      await Promise.all(
+        document
+          .getAnimations()
+          .filter((animation) => {
+            const end = animation.effect?.getComputedTiming().endTime
+            return typeof end === 'number' && Number.isFinite(end) && end <= 2000
+          })
+          .map((animation) => animation.finished.catch(() => {}))
+      )
+      const context = document.createElement('canvas').getContext('2d')!
+      const luminance = (): number => {
+        const pixels = context.getImageData(0, 0, 1, 1).data
+        return [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
+          const value = pixels[index]! / 255
+          return (
+            sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+          )
+        }, 0)
+      }
+      return elements
+        .filter((element) => element.textContent?.trim())
+        .map((element) => {
+          const color = getComputedStyle(element).color
+          const ancestors: Element[] = []
+          for (let node: Element | null = element; node; node = node.parentElement)
+            ancestors.unshift(node)
+          context.clearRect(0, 0, 1, 1)
+          context.fillStyle = 'white'
+          context.fillRect(0, 0, 1, 1)
+          for (const ancestor of ancestors) {
+            context.fillStyle = getComputedStyle(ancestor).backgroundColor
+            context.fillRect(0, 0, 1, 1)
+          }
+          const background = luminance()
+          context.clearRect(0, 0, 1, 1)
+          context.fillStyle = color
+          context.fillRect(0, 0, 1, 1)
+          const foreground = luminance()
+          return {
+            color,
+            contrast:
+              (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05)
+          }
+        })
+    })
+    expect(measured.length).toBeGreaterThan(5)
+    for (const token of measured) expect(token.contrast).toBeGreaterThanOrEqual(4.5)
+    const colors = measured.map((token) => token.color)
+    expect(new Set(colors).size).toBeGreaterThan(2)
+    if (lightColors) expect(colors).toEqual(lightColors)
+    else lightColors = colors
+  }
 })

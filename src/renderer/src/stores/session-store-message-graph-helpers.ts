@@ -1,3 +1,4 @@
+import { DEFAULT_AGENT_FRAMEWORK_ID } from '../../../shared/agent-framework-id'
 import type { Annotation } from '../../../shared/annotation-contract'
 import {
   createLinearConversationGraph,
@@ -128,7 +129,7 @@ export type SessionMessageGraphActions = {
         >
       | undefined,
     contextReset: boolean,
-    preparationId?: string
+    preparation?: { id: string; authority: PersistedChatSession }
   ) => { runtimeSegmentId?: string } | undefined
   appendUserMessage: (input: AppendUserMessageInput) => AppendMessageResult | undefined
   appendRoutedUserMessage: (input: AppendRoutedUserMessageInput) => AppendMessageResult | undefined
@@ -168,7 +169,7 @@ export const projectSessionGraph = (
   messages: ChatMessage[],
   now: number,
   runtimeSegmentId: string,
-  frameworkId = session.agentFrameworkId ?? 'claude-code',
+  frameworkId = session.agentFrameworkId ?? DEFAULT_AGENT_FRAMEWORK_ID,
   backendId = session.agentBackendId,
   model = session.agentModel,
   forceRuntimeSegment = false
@@ -217,7 +218,7 @@ export const synchronizeSessionGraph = (
   session: ChatSession,
   messages: ChatMessage[],
   now: number,
-  frameworkId = session.agentFrameworkId ?? 'claude-code',
+  frameworkId = session.agentFrameworkId ?? DEFAULT_AGENT_FRAMEWORK_ID,
   backendId = session.agentBackendId,
   model = session.agentModel,
   forceRuntimeSegment = false
@@ -305,7 +306,7 @@ export const projectElicitationRevision = (
     activeRun: undefined,
     agentStatus: undefined,
     error: undefined,
-    errorReportable: undefined,
+    failure: undefined,
     interrupted: undefined,
     filesRevision: hasFiles ? (session.filesRevision ?? 0) + 1 : session.filesRevision,
     updatedAt: now
@@ -413,6 +414,7 @@ export const copySnapshotMessage = (
   annotations: message.annotations?.map((annotation) => structuredClone(annotation)),
   turnUsage: message.turnUsage ? { ...message.turnUsage } : undefined,
   modelCallUsage: message.modelCallUsage?.map((call) => ({ ...call })),
+  harnessTurn: message.harnessTurn ? structuredClone(message.harnessTurn) : undefined,
   sortIndex
 })
 

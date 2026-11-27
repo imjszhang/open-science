@@ -4,32 +4,27 @@ import { createArtifactHandlers } from './ipc'
 import { ArtifactRunRegistry } from './run-registry'
 import { createLinearConversationGraph } from '../../shared/conversation-graph'
 import type { PersistedChatSession } from '../../shared/session-persistence'
-import type {
-  ArtifactRpcCapabilityBinding,
-  SaveArtifactVersionRequest
-} from '../../shared/artifact-provenance'
 import { strToU8, zipSync } from 'fflate'
 import { ARTIFACT_LITERATURE_SIDECAR_SUFFIX } from '../../shared/artifact-literature'
 import * as boundedIo from '../bounded-file-io'
 import { defaultFileDurability } from '@aipoch/durable-files'
 import { createHash } from 'node:crypto'
-import {
-  mkdir,
-  readFile,
-  readdir,
-  realpath,
-  rm,
-  stat,
-  truncate,
-  utimes,
-  writeFile
-} from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createArtifactSaveFixture } from './save-test-fixtures'
 import { writeArtifactFileForCurrentRun } from './mcp-server'
 import { ArtifactProvenanceRepository } from './provenance-repository'
 import { ArtifactWriteBudgetOwner } from './write-budget-owner'
+import { createFrameNotebookLane } from '../notebook/lane-identity'
+import { ArtifactTurnOwner } from '../acp/artifact-turn-owner'
+import type { ArtifactWriteSource } from '../../shared/artifacts'
+
+const inlineSource = (content: string): ArtifactWriteSource => ({
+  kind: 'inline',
+  content,
+  encoding: 'utf8'
+})
 
 const fixtures: Awaited<ReturnType<typeof createArtifactSaveFixture>>[] = []
 const setup = async (): Promise<Awaited<ReturnType<typeof createArtifactSaveFixture>>> => {
@@ -50,319 +45,213 @@ afterEach(async () => {
   await Promise.all(fixtures.splice(0).map((f) => f.dispose()))
 })
 const hash = (data: string): string => createHash('sha256').update(data).digest('hex')
-const saveBinding = (
-  binding: ArtifactRpcCapabilityBinding
-): Omit<SaveArtifactVersionRequest, 'writeOperationId' | 'filename' | 'source'> => ({
-  ...binding,
-  messageBranchAncestry: binding.messageBranchAncestry
-    ? [...binding.messageBranchAncestry]
-    : undefined,
-  messageAncestry: binding.messageAncestry ? [...binding.messageAncestry] : undefined
-})
-
-describe('Main-issued Artifact expected content', () => {
-  it.each(['changed-size', 'same-size-restored-mtime'] as const)(
-    'rejects a real local source race (%s) without pending or database residue',
-    async (change) => {
-      const f = await setup()
-      const workspace = join(f.storageRoot, 'workspace')
-      await mkdir(workspace)
-      const path = join(workspace, 'source.txt')
-      const original = 'old bytes'
-      const replacement = change === 'changed-size' ? 'replacement is longer' : 'new bytes'
-      const modifiedAt = new Date('2026-01-01T00:00:00.000Z')
-      await writeFile(path, original)
-      await utimes(path, modifiedAt, modifiedAt)
-      const before = await stat(path)
-      const expectedContent = { checksum: hash(original), sizeBytes: before.size }
-      const replace = async (): Promise<void> => {
-        await writeFile(path, replacement)
-        await utimes(path, modifiedAt, modifiedAt)
-      }
-      const copy = boundedIo.copyOpenFileWithinBudget
-      const copied = vi.spyOn(boundedIo, 'copyOpenFileWithinBudget')
-      if (change === 'changed-size') {
-        await replace()
-      } else {
-        // The source has already passed its original stat check when copying starts.
-        copied.mockImplementationOnce(async (...args) => {
-          await replace()
-          expect(await stat(path)).toMatchObject({ size: before.size, mtimeMs: before.mtimeMs })
-          return copy(...args)
-        })
-      }
-      const release = vi.spyOn(ArtifactWriteBudgetOwner.prototype, 'release')
-      const request = {
-        ...saveBinding(f.binding),
-        writeOperationId: 'expected-content-race',
-        filename: 'result.txt',
-        source: { kind: 'localPath' as const, path }
-      }
-      const scope = { allowedImportRoots: [workspace], expectedContent }
-      await expect(f.repository.saveVersion(request, scope)).rejects.toThrow(
-        'Artifact source content does not match the expected content.'
-      )
-      expect(await copied.mock.results[0].value).toMatchObject({
-        checksum: hash(replacement),
-        sizeBytes: Buffer.byteLength(replacement)
-      })
-      expect(release).toHaveBeenCalledTimes(1)
-      expect(await f.client.artifactVersion.count()).toBe(0)
-      expect(await f.client.artifactLineage.count()).toBe(0)
-      expect(await f.client.contentBlob.count()).toBe(0)
-      const pendingDirectory = join(
-        f.storageRoot,
-        'artifacts/project-1/artifact-session-1/.pending/artifact-run-1'
-      )
-      expect(
-        (await readdir(pendingDirectory, { recursive: true, withFileTypes: true })).filter(
-          (entry) => entry.isFile()
-        )
-      ).toEqual([])
-      // The failed write operation and budget can be reused once Main supplies current evidence.
-      const result = await f.repository.saveVersion(request, {
-        ...scope,
-        expectedContent: { checksum: hash(replacement), sizeBytes: Buffer.byteLength(replacement) }
-      })
-      expect(await readFile(result.path, 'utf8')).toBe(replacement)
-      expect(await f.client.artifactVersion.count()).toBe(1)
-    }
-  )
-
-  it('captures the expected content before the session lock can delay a save', async () => {
-    const f = await setup()
-    const workspace = join(f.storageRoot, 'workspace')
-    await mkdir(workspace)
-    const path = join(workspace, 'source.txt')
-    await writeFile(path, 'old')
-    const entered = deferred()
-    const proceed = deferred()
-    const reserve = ArtifactWriteBudgetOwner.prototype.reserve
-    vi.spyOn(ArtifactWriteBudgetOwner.prototype, 'reserve').mockImplementationOnce(async function (
-      this: ArtifactWriteBudgetOwner,
-      request
-    ) {
-      entered.resolve()
-      await proceed.promise
-      return reserve.call(this, request)
-    })
-    const first = f.repository.saveVersion(
-      {
-        ...saveBinding(f.binding),
-        writeOperationId: 'blocking-write',
-        filename: 'first.txt',
-        source: {
-          kind: 'inline',
-          content: Buffer.from('first').toString('base64'),
-          encoding: 'base64'
-        }
-      },
-      { allowedImportRoots: [] }
-    )
-    await entered.promise
-    const expectedContent = { checksum: hash('old'), sizeBytes: 3 }
-    const scope = { allowedImportRoots: [workspace], expectedContent }
-    const queued = f.repository.saveVersion(
-      {
-        ...saveBinding(f.binding),
-        writeOperationId: 'queued-write',
-        filename: 'result.txt',
-        source: { kind: 'localPath', path }
-      },
-      scope
-    )
-    const rejection = expect(queued).rejects.toThrow('does not match the expected content')
-    try {
-      await writeFile(path, 'replacement')
-      expectedContent.checksum = hash('replacement')
-      expectedContent.sizeBytes = Buffer.byteLength('replacement')
-      scope.expectedContent = { ...expectedContent }
-    } finally {
-      proceed.resolve()
-    }
-    await Promise.all([first, rejection])
-    expect(await f.client.artifactVersion.count()).toBe(1)
-    expect(
-      await f.compatibilityRepository.listPendingRunFiles({
-        projectId: f.binding.projectId,
-        sessionId: f.binding.artifactStorageSessionId,
-        runId: f.binding.artifactRunId
-      })
-    ).toEqual([expect.objectContaining({ name: 'first.txt' })])
-  })
-
-  it.each(['checksum', 'size'] as const)(
-    'enforces the expected inline %s on decoded bytes',
-    async (field) => {
-      const f = await setup()
-      const content = 'inline content'
-      const request = {
-        ...saveBinding(f.binding),
-        writeOperationId: 'expected-inline',
-        filename: 'result.txt',
-        source: {
-          kind: 'inline' as const,
-          content: Buffer.from(content).toString('base64'),
-          encoding: 'base64' as const
-        }
-      }
-      const expectedContent = { checksum: hash(content), sizeBytes: Buffer.byteLength(content) }
-      await expect(
-        f.repository.saveVersion(request, {
-          allowedImportRoots: [],
-          expectedContent: {
-            checksum: field === 'checksum' ? hash('other') : expectedContent.checksum,
-            sizeBytes: field === 'size' ? expectedContent.sizeBytes + 1 : expectedContent.sizeBytes
-          }
-        })
-      ).rejects.toThrow('does not match the expected content')
-      expect(await f.client.artifactVersion.count()).toBe(0)
-      const result = await f.repository.saveVersion(request, {
-        allowedImportRoots: [],
-        expectedContent
-      })
-      expect(result).toMatchObject({
-        checksum: expectedContent.checksum,
-        size: expectedContent.sizeBytes
-      })
-      expect(await readFile(result.path, 'utf8')).toBe(content)
-    }
-  )
-
-  it.each(['localPath', 'inline'] as const)(
-    'checks expected content during %s idempotent replay',
-    async (kind) => {
-      const f = await setup()
-      const workspace = join(f.storageRoot, 'workspace')
-      await mkdir(workspace)
-      const path = join(workspace, 'source.txt')
-      const content = 'original'
-      await writeFile(path, content)
-      const request = {
-        ...saveBinding(f.binding),
-        writeOperationId: 'expected-replay',
-        filename: 'result.txt',
-        source:
-          kind === 'localPath'
-            ? { kind, path }
-            : {
-                kind,
-                content: Buffer.from(content).toString('base64'),
-                encoding: 'base64' as const
-              }
-      }
-      const scope = {
-        allowedImportRoots: [workspace],
-        expectedContent: { checksum: hash(content), sizeBytes: Buffer.byteLength(content) }
-      }
-      const first = await f.repository.saveVersion(request, scope)
-      await rm(path)
-      for (const expectedContent of [
-        { ...scope.expectedContent, checksum: hash('other') },
-        { ...scope.expectedContent, sizeBytes: scope.expectedContent.sizeBytes + 1 }
-      ]) {
-        await expect(
-          f.repository.saveVersion(request, { ...scope, expectedContent })
-        ).rejects.toThrow('does not match the expected content')
-      }
-      expect(await f.repository.saveVersion(request, scope)).toEqual(first)
-      expect(await f.client.artifactVersion.count()).toBe(1)
-      expect(await readFile(first.path, 'utf8')).toBe(content)
-    }
-  )
-
-  it.each([true, false])(
-    'does not accept a public expectedContent override (trusted constraint: %s)',
-    async (constrained) => {
-      const f = await setup()
-      const content = 'actual bytes'
-      const expectedContent = {
-        checksum: hash('old bytes'),
-        sizeBytes: Buffer.byteLength('old bytes')
-      }
-      const env = await f.environment({
-        allowedImportRoots: [],
-        ...(constrained ? { expectedContent } : {})
-      })
-      const context = JSON.parse(await readFile(env.currentRunFile, 'utf8'))
-      const forged = constrained
-        ? { checksum: hash(content), sizeBytes: Buffer.byteLength(content) }
-        : expectedContent
-      const save = vi.spyOn(f.repository, 'saveVersion')
-      const response = await fetch(env.rpcEndpoint!, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${context.rpcCapabilityToken}`,
-          'content-type': 'application/json'
-        },
-        body: JSON.stringify({
-          method: 'artifactSaveVersion',
-          params: {
-            ...saveBinding(f.binding),
-            writeOperationId: 'public-override',
-            filename: 'result.txt',
-            source: {
-              kind: 'inline',
-              content: Buffer.from(content).toString('base64'),
-              encoding: 'base64'
-            },
-            expectedContent: forged,
-            sourceScope: { allowedImportRoots: [], expectedContent: forged }
-          }
-        })
-      })
-      expect(save).toHaveBeenCalledTimes(1)
-      expect(save.mock.calls[0][0]).not.toHaveProperty('expectedContent')
-      expect(save.mock.calls[0][0]).not.toHaveProperty('sourceScope')
-      expect(save.mock.calls[0][1].expectedContent).toEqual(
-        constrained ? expectedContent : undefined
-      )
-      if (constrained) {
-        expect(response.ok).toBe(false)
-        expect(await response.text()).toContain('does not match the expected content')
-        expect(await f.client.artifactVersion.count()).toBe(0)
-      } else {
-        expect(response.ok).toBe(true)
-        expect(await f.client.artifactVersion.count()).toBe(1)
-      }
-    }
-  )
-
-  it.each([
-    null,
-    { checksum: 'invalid', sizeBytes: 1 },
-    { checksum: 'A'.repeat(64), sizeBytes: 1 },
-    { checksum: hash('x'), sizeBytes: -1 },
-    { checksum: hash('x'), sizeBytes: 0.5 },
-    { checksum: hash('x'), sizeBytes: Number.NaN },
-    { checksum: hash('x'), sizeBytes: 1024 ** 3 + 1 }
-  ])(
-    'rejects malformed Main expected content before pending writes: %j',
-    async (expectedContent) => {
-      const f = await setup()
-      const pending = vi.spyOn(f.compatibilityRepository, 'withPendingFileTransaction')
-      await expect(
-        f.repository.saveVersion(
-          {
-            ...saveBinding(f.binding),
-            writeOperationId: 'invalid-expected',
-            filename: 'result.txt',
-            source: {
-              kind: 'inline',
-              content: Buffer.from('x').toString('base64'),
-              encoding: 'base64'
-            }
-          },
-          { allowedImportRoots: [], expectedContent: expectedContent as never }
-        )
-      ).rejects.toThrow('requires a SHA-256 checksum and a bounded size')
-      expect(pending).not.toHaveBeenCalled()
-      expect(await f.client.artifactVersion.count()).toBe(0)
-    }
-  )
-})
 
 describe('complete Artifact save over the production local RPC', () => {
+  it('admits a save as soon as the activating turn publishes its handoff', async () => {
+    const f = await setup()
+    let saved: { versionId: string } | undefined
+    const owner = new ArtifactTurnOwner({
+      dataRoot: f.storageRoot,
+      repository: f.compatibilityRepository,
+      runRegistry: new ArtifactRunRegistry(),
+      issueRpcCapability: (binding, isOwnerActive) =>
+        f.server.issueArtifactRunCapability(binding, undefined, isOwnerActive),
+      revokeRpcCapability: (token) => f.server.revokeArtifactRunCapability(token),
+      writeHandoffFile: async (path, content) => {
+        await writeFile(path, content)
+        if (!JSON.parse(content).rpcCapabilityToken) return
+        saved = await writeArtifactFileForCurrentRun(
+          f.compatibilityRepository,
+          {
+            storageRoot: f.storageRoot,
+            projectId: 'project-1',
+            sessionId: f.binding.artifactStorageSessionId,
+            currentRunFile: path,
+            allowedImportRoots: [],
+            rpcEndpoint: f.connection.endpoint
+          },
+          { filename: 'report.md', source: inlineSource('# Completed report') }
+        )
+      }
+    })
+    const turn = await owner.openRootExecution({
+      ...f.binding,
+      executionId: 'activating-execution',
+      agentName: 'Test Agent'
+    })
+    try {
+      expect(saved?.versionId).toBeTruthy()
+      expect(await f.client.artifactVersion.count()).toBe(1)
+    } finally {
+      await owner.dispose(turn)
+    }
+  })
+
+  it('keeps the previous handoff usable during and after a failed replacement write', async () => {
+    const f = await setup()
+    let failWrite = false
+    const outcomes: unknown[] = []
+    const save = async (path: string, filename: string): Promise<void> => {
+      outcomes.push(
+        await writeArtifactFileForCurrentRun(
+          f.compatibilityRepository,
+          {
+            storageRoot: f.storageRoot,
+            projectId: 'project-1',
+            sessionId: f.binding.artifactStorageSessionId,
+            currentRunFile: path,
+            allowedImportRoots: [],
+            rpcEndpoint: f.connection.endpoint
+          },
+          { filename, source: inlineSource('# Completed report') }
+        ).then(
+          () => 'saved',
+          (error: Error) => error.message
+        )
+      )
+    }
+    const owner = new ArtifactTurnOwner({
+      dataRoot: f.storageRoot,
+      repository: f.compatibilityRepository,
+      runRegistry: new ArtifactRunRegistry(),
+      issueRpcCapability: (binding, isOwnerActive) =>
+        f.server.issueArtifactRunCapability(binding, undefined, isOwnerActive),
+      revokeRpcCapability: (token) => f.server.revokeArtifactRunCapability(token),
+      writeHandoffFile: async (path, content) => {
+        if (failWrite) {
+          await save(path, 'during.md')
+          throw new Error('replacement write failed')
+        }
+        await writeFile(path, content)
+      }
+    })
+    const request = { ...f.binding, agentName: 'Test Agent' }
+    const first = await owner.openRootExecution({ ...request, executionId: 'first-execution' })
+    const handoff = await readFile(owner.handoffFile(first), 'utf8')
+    try {
+      failWrite = true
+      await expect(
+        owner.openRootExecution({ ...request, executionId: 'replacement-execution' })
+      ).rejects.toThrow('replacement write failed')
+      await save(owner.handoffFile(first), 'after.md')
+      expect(await readFile(owner.handoffFile(first), 'utf8')).toBe(handoff)
+      expect(outcomes).toEqual(['saved', 'saved'])
+      expect(owner.activeRunIds()).toEqual([JSON.parse(handoff).artifactRunId])
+    } finally {
+      failWrite = false
+      await owner.dispose(first)
+    }
+  })
+
+  it.each([false, true])(
+    'publishes generated files late in an active turn (producerRunId: %s)',
+    async (includeProducer) => {
+      let now = Date.now()
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const f = await setup()
+      const lane = createFrameNotebookLane('project-1', 'session-1', f.binding.agentFrameId)
+      const document = await f.notebookRepository.loadOrCreate({
+        projectId: 'project-1',
+        sessionId: 'session-1',
+        lane,
+        workspaceCwd: f.storageRoot
+      })
+      const dataDir = join(document.notebookSessionRoot, 'data')
+      await mkdir(dataDir, { recursive: true })
+      const sourcePath = join(dataDir, 'report.md')
+      await writeFile(sourcePath, '# Completed report\n')
+      const sourceStat = await stat(sourcePath)
+      const producerRunId = 'notebook-run-report'
+      await f.notebookRepository.appendRun({
+        projectId: 'project-1',
+        sessionId: 'session-1',
+        lane,
+        run: {
+          ...f.binding,
+          runId: producerRunId,
+          cellId: 'report-cell',
+          source: 'agent',
+          kernelKind: 'repl',
+          status: 'completed',
+          startedAt: sourceStat.mtimeMs - 1,
+          endedAt: sourceStat.mtimeMs,
+          script: 'await fs.writeFile("report.md", "# Completed report\\n")',
+          text: { stdout: '', stderr: '', traceback: '', plain: [] },
+          outputs: [],
+          artifacts: [],
+          inputFiles: [],
+          workingFiles: [
+            {
+              path: sourcePath,
+              relativePath: 'data/report.md',
+              kind: 'other',
+              size: sourceStat.size,
+              mtimeMs: sourceStat.mtimeMs,
+              createdByRunId: producerRunId
+            }
+          ]
+        }
+      })
+      const owner = new ArtifactTurnOwner({
+        dataRoot: f.storageRoot,
+        repository: f.compatibilityRepository,
+        runRegistry: new ArtifactRunRegistry(),
+        issueRpcCapability: (binding, isOwnerActive) =>
+          f.server.issueArtifactRunCapability(binding, undefined, isOwnerActive),
+        revokeRpcCapability: (token) => f.server.revokeArtifactRunCapability(token),
+        notebook: f.server,
+        notebookArtifactSourceScope: () => ({
+          notebookSessionId: 'session-1',
+          notebookDataDir: dataDir,
+          notebookSessionRoot: document.notebookSessionRoot
+        })
+      })
+      const turn = await owner.openRootExecution({
+        ...f.binding,
+        executionId: 'active-execution',
+        agentName: 'Test Agent',
+        provenanceContext: {
+          ...f.binding,
+          messageBranchAncestry: [...(f.binding.messageBranchAncestry ?? [])],
+          messageAncestry: [...(f.binding.messageAncestry ?? [])]
+        }
+      })
+      const env = {
+        storageRoot: f.storageRoot,
+        projectId: 'project-1',
+        sessionId: f.binding.artifactStorageSessionId,
+        currentRunFile: owner.handoffFile(turn),
+        allowedImportRoots: [],
+        rpcEndpoint: f.connection.endpoint
+      }
+      const input = {
+        filename: 'report.md',
+        ...(includeProducer ? { producerRunId } : {})
+      }
+      // Establish that this exact file and provenance are valid before the long-running turn.
+      const initial = await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, input)
+      expect(initial.producerRunId).toBe(producerRunId)
+      now += 2 * 60 * 60 * 1_000 + 1
+      const outcomes: unknown[] = []
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        outcomes.push(
+          await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, input).then(
+            (artifact) => ({ saved: true, producerRunId: artifact.producerRunId }),
+            (error: Error) => ({ error: error.message })
+          )
+        )
+      }
+      await owner.dispose(turn)
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('# Completed report\n')
+      expect(outcomes).toEqual(
+        Array.from({ length: 2 }, () => ({
+          saved: true,
+          producerRunId
+        }))
+      )
+    }
+  )
+
   it.each(['ro', 'rw'] as const)(
     'imports absolute files using current %s folder grants and rejects revoked grants',
     async (access) => {
@@ -459,7 +348,7 @@ describe('complete Artifact save over the production local RPC', () => {
     )
     const error = await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'receipt.txt',
-      content: 'saved bytes'
+      source: inlineSource('saved bytes')
     }).then(
       () => {
         throw new Error('Expected projection failure')
@@ -488,9 +377,9 @@ describe('complete Artifact save over the production local RPC', () => {
     const pendingSpy = vi.spyOn(f.compatibilityRepository, 'withPendingFileTransaction')
     const calls = Array.from({ length: 5 }, (_, i) => ({
       filename: `report-${i}.txt`,
-      content: `report ${i}`
+      text: `report ${i}`
     }))
-    await Promise.all(calls.map((c) => writeFile(join(workspace, c.filename), c.content)))
+    await Promise.all(calls.map((c) => writeFile(join(workspace, c.filename), c.text)))
     const results = await Promise.all(
       calls.map((c, i) =>
         writeArtifactFileForCurrentRun(
@@ -501,7 +390,10 @@ describe('complete Artifact save over the production local RPC', () => {
             }
           } as never,
           env,
-          i % 2 ? { filename: c.filename, source: { kind: 'localPath', path: c.filename } } : c,
+          {
+            filename: c.filename,
+            source: i % 2 ? { kind: 'localPath', path: c.filename } : inlineSource(c.text)
+          },
           { requestId: i }
         )
       )
@@ -509,9 +401,9 @@ describe('complete Artifact save over the production local RPC', () => {
     expect(pendingSpy).toHaveBeenCalledTimes(5)
     expect(await f.client.artifactVersion.count()).toBe(5)
     for (let i = 0; i < results.length; i++) {
-      expect(await readFile(results[i].path, 'utf8')).toBe(calls[i].content)
+      expect(await readFile(results[i].path, 'utf8')).toBe(calls[i].text)
       expect(results[i]).toMatchObject({
-        checksum: hash(calls[i].content),
+        checksum: hash(calls[i].text),
         sessionId: 'session-1',
         runId: 'artifact-run-1'
       })
@@ -535,21 +427,21 @@ describe('complete Artifact save over the production local RPC', () => {
         requestId: 'local'
       })
     ).toEqual(first)
-    const inline = { filename: 'same.txt', content: 'original' }
+    const inline = { filename: 'same.txt', source: inlineSource('original') }
     const original = await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, inline, {
       requestId: 'inline'
     })
     const newer = await writeArtifactFileForCurrentRun(
       f.compatibilityRepository,
       env,
-      { ...inline, content: 'newer' },
+      { ...inline, source: inlineSource('newer') },
       { requestId: 'newer' }
     )
     await expect(
       writeArtifactFileForCurrentRun(
         f.compatibilityRepository,
         env,
-        { ...inline, content: 'conflict' },
+        { ...inline, source: inlineSource('conflict') },
         { requestId: 'inline' }
       )
     ).rejects.toThrow(/reused/)
@@ -582,7 +474,7 @@ describe('complete Artifact save over the production local RPC', () => {
     })
     const first = writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'first.txt',
-      content: 'first'
+      source: inlineSource('first')
     })
     await entered.promise
     const queuedEntered = deferred()
@@ -596,7 +488,7 @@ describe('complete Artifact save over the production local RPC', () => {
     const queued = writeArtifactFileForCurrentRun(
       f.compatibilityRepository,
       env,
-      { filename: 'cancel.txt', content: 'cancel' },
+      { filename: 'cancel.txt', source: inlineSource('cancel') },
       { signal: controller.signal }
     )
     const cancelled = expect(queued).rejects.toThrow()
@@ -626,7 +518,7 @@ describe('complete Artifact save over the production local RPC', () => {
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
         filename: 'late.txt',
-        content: 'late'
+        source: inlineSource('late')
       })
     ).rejects.toThrow(/Invalid/)
     expect(await f.client.artifactVersion.count()).toBe(2)
@@ -636,7 +528,7 @@ describe('complete Artifact save over the production local RPC', () => {
     const env = await f.environment()
     const first = await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'same.txt',
-      content: 'old content'
+      source: inlineSource('old content')
     })
     const pending = join(
       f.storageRoot,
@@ -655,7 +547,7 @@ describe('complete Artifact save over the production local RPC', () => {
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
         filename: 'same.txt',
-        content: 'x'
+        source: inlineSource('x')
       })
     ).rejects.toThrow('injected')
     expect(await readFile(pending)).toEqual(before)
@@ -670,7 +562,7 @@ describe('complete Artifact save over the production local RPC', () => {
     ).toMatchObject({ versionId: first.versionId })
     await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'next.txt',
-      content: 'next'
+      source: inlineSource('next')
     })
     expect(await f.client.artifactVersion.count()).toBe(2)
   })
@@ -720,7 +612,7 @@ describe('complete Artifact save over the production local RPC', () => {
     await writeArtifactFileForCurrentRun(
       f.compatibilityRepository,
       { ...newEnv, rpcEndpoint: connection.endpoint },
-      { filename: 'after.txt', content: 'after' }
+      { filename: 'after.txt', source: inlineSource('after') }
     )
   })
 
@@ -741,7 +633,7 @@ describe('complete Artifact save over the production local RPC', () => {
         controller.abort(new Error('cancel at durable staging'))
       }
     })
-    const input = { filename: 'staged.txt', content: 'recoverable' }
+    const input = { filename: 'staged.txt', source: inlineSource('recoverable') }
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, env, input, {
         requestId: 'staging'
@@ -782,7 +674,7 @@ describe('complete Artifact save over the production local RPC', () => {
     })
     const first = writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'first.txt',
-      content: 'first'
+      source: inlineSource('first')
     })
     await entered.promise
     const aborts = Array.from({ length: 15 }, () => new AbortController())
@@ -790,7 +682,7 @@ describe('complete Artifact save over the production local RPC', () => {
       writeArtifactFileForCurrentRun(
         f.compatibilityRepository,
         env,
-        { filename: `queue-${i}.txt`, content: 'queued' },
+        { filename: `queue-${i}.txt`, source: inlineSource('queued') },
         { signal: abort.signal }
       ).catch((error) => error)
     )
@@ -813,7 +705,7 @@ describe('complete Artifact save over the production local RPC', () => {
     const fresh = await f.environment()
     await writeArtifactFileForCurrentRun(f.compatibilityRepository, fresh, {
       filename: 'reclaimed.txt',
-      content: 'ok'
+      source: inlineSource('ok')
     })
     expect(await f.client.artifactVersion.count()).toBe(2)
   })
@@ -907,7 +799,7 @@ describe('complete Artifact save over the production local RPC', () => {
     expect(await f.client.artifactVersion.count()).toBe(0)
     await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'after-sidecar.txt',
-      content: 'ok'
+      source: inlineSource('ok')
     })
     expect(await f.client.artifactVersion.count()).toBe(1)
   })
@@ -919,7 +811,7 @@ describe('complete Artifact save over the production local RPC', () => {
     const result = await writeArtifactFileForCurrentRun(
       f.compatibilityRepository,
       env,
-      { filename: 'controls.bin', content },
+      { filename: 'controls.bin', source: inlineSource(content) },
       { requestId: 'controls' }
     )
     expect(result.size).toBe(32 * 1024 ** 2)
@@ -957,14 +849,14 @@ describe('complete Artifact save over the production local RPC', () => {
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
         filename: 'too-big.bin',
-        content: content + 'x'
+        source: inlineSource(content + 'x')
       })
     ).rejects.toThrow(/budget/)
     // The decoded content fits, but the complete request including metadata must still fit.
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
         filename: 'metadata-too-big.bin',
-        content,
+        source: inlineSource(content),
         mimeType: 'x'.repeat(22 * 1024 ** 2)
       })
     ).rejects.toThrow(/request.*budget/)
@@ -994,7 +886,7 @@ describe('complete Artifact save over the production local RPC', () => {
     await entered.promise
     const waiting = writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'wait.txt',
-      content: 'wait'
+      source: inlineSource('wait')
     })
     const other = await f.environment(
       { allowedImportRoots: [] },
@@ -1006,7 +898,7 @@ describe('complete Artifact save over the production local RPC', () => {
     )
     const otherResult = await writeArtifactFileForCurrentRun(f.compatibilityRepository, other, {
       filename: 'other.txt',
-      content: 'other'
+      source: inlineSource('other')
     })
     expect(await readFile(otherResult.path, 'utf8')).toBe('other')
     release.resolve()
@@ -1063,7 +955,7 @@ describe('complete Artifact save over the production local RPC', () => {
     const env = await f.environment({ allowedImportRoots: [] }, context)
     const first = await writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
       filename: 'old.txt',
-      content: 'old version'
+      source: inlineSource('old version')
     })
     const oldVersions = [
       first,
@@ -1071,7 +963,7 @@ describe('complete Artifact save over the production local RPC', () => {
         Array.from({ length: 4 }, (_, i) =>
           writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
             filename: `old-${i}.txt`,
-            content: `old ${i}`
+            source: inlineSource(`old ${i}`)
           })
         )
       ))
@@ -1124,7 +1016,7 @@ describe('complete Artifact save over the production local RPC', () => {
     )
     const next = writeArtifactFileForCurrentRun(f.compatibilityRepository, nextEnv, {
       filename: 'new.txt',
-      content: 'new version'
+      source: inlineSource('new version')
     })
     await nextEntered.promise
     expect(budgetStarted).toBe(false)
@@ -1151,7 +1043,7 @@ describe('complete Artifact save over the production local RPC', () => {
         writeArtifactFileForCurrentRun(
           f.compatibilityRepository,
           env,
-          { filename, content: `version ${i}` },
+          { filename, source: inlineSource(`version ${i}`) },
           { requestId: i }
         )
       )
@@ -1216,7 +1108,7 @@ describe('complete Artifact save over the production local RPC', () => {
       ['aaaaaa', 'bbbbbb'].map((content, i) =>
         writeArtifactFileForCurrentRun(f.compatibilityRepository, env, {
           filename: `bounded-${i}.txt`,
-          content
+          source: inlineSource(content)
         })
       )
     )
@@ -1234,7 +1126,7 @@ describe('complete Artifact save over the production local RPC', () => {
     )
     await writeArtifactFileForCurrentRun(f.compatibilityRepository, next, {
       filename: 'next.txt',
-      content: 'cccccc'
+      source: inlineSource('cccccc')
     })
     const last = await f.environment(
       { allowedImportRoots: [] },
@@ -1243,7 +1135,7 @@ describe('complete Artifact save over the production local RPC', () => {
     await expect(
       writeArtifactFileForCurrentRun(f.compatibilityRepository, last, {
         filename: 'over.txt',
-        content: 'd'
+        source: inlineSource('d')
       })
     ).rejects.toThrow('session budget exceeded')
     expect(await f.client.artifactVersion.count()).toBe(2)

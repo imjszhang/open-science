@@ -39,6 +39,8 @@ const boldGroupDefinition = (text) =>
 const singleEquationKey = (text) =>
   /^(?:Legend:\s*)?([A-Z][A-Z0-9-]{1,11})\s*=\s*\p{Ll}[\p{L} -]{3,79}\.$/u.exec(text.trim())?.[1]
 const statisticDefinition = (text) =>
+  /^Failures are retained as score \d+(?:\.\d+)?\.\s+\p{L}/u.test(text.trim()) ||
+  /^Positive values favou?r [AB]\.\s+\p{L}/iu.test(text.trim()) ||
   doseDefinition(text) ||
   doseTargetDefinition(text) ||
   medianProportionDefinition(text) ||
@@ -176,7 +178,19 @@ const commaDefinitions = (text) => {
     pairs.filter((p) => (p[1].match(/[A-Z]/g) ?? []).length >= 2).length >= 2
   )
 }
+// A complete p-threshold legend can continue an explicit Notes paragraph.
+// The actual original text and all usual column/font/gap checks stay intact.
+const significanceLegend = (text) =>
+  /^(?:∗{1,3}\s*p\s*[<≤=]\s*(?:0?\.\d+|1(?:\.0+)?)\s*(?:[,;]\s*)?)+\.?$/iu.test(text.trim())
+const substantiveStarNote = (text) =>
+  /^∗/u.test(text.trim()) &&
+  !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(text.trim().replace(/^∗+\s*/u, '')) &&
+  (significanceLegend(text) || (text.match(/\p{L}{2,}/gu) ?? []).length >= 2)
+
 const startsNote = (text) =>
+  /^Notes?\.\s+[a-z]\s+(?:is|denotes|represents)\s+(?:the\s+)?(?:standardized\s+)?correlation\b/u.test(
+    text.trim()
+  ) ||
   /^Notes?(?:\s*[—–]\s*\p{L}|\.\s*\([a-z]\)\s*\p{L})/iu.test(text.trim()) ||
   /^Notes?\.\s*[+–−-]{1,3}\s*=\s*\p{L}/iu.test(text.trim()) ||
   /^(?:Values are r coefficients from correlation analyses\.|Generalized estimating equations? \(GEE\)|Multivariable analysis performed controlling for|Presented as mean\s*±\s*standard error\b)/i.test(
@@ -192,6 +206,7 @@ const startsNote = (text) =>
   /^Data are mean \(SD\) or n \(%\), unless otherwise specified\./i.test(text.trim()) ||
   abbreviationLabel(text) ||
   commaDefinitions(text) ||
+  substantiveStarNote(text) ||
   /^(?:[*⁎†‡§¶‖＊＃#]|(?:Footnotes?|Notes?|Annotations?|Sources?)\s*[:：]|注\s*[:：]|註\s*[:：])/i.test(
     text.trim()
   ) ||
@@ -201,7 +216,7 @@ const startsNote = (text) =>
   /^Data from (?:the )?(?:two|both) groups were pooled before analysis\.$/i.test(text.trim()) ||
   /^\+\s*Standard deviation(?:[;,.]|$)/i.test(text.trim()) ||
   /^Notes?\.$/i.test(text.trim()) ||
-  /^(?:Notes?|NOTES?)\.?\s+(?:[＊*†‡＃#]\s*)?\p{Lu}/u.test(text.trim()) ||
+  /^(?:Notes?|NOTES?)\.?\s+(?:[＊*∗†‡＃#]\s*)?\p{Lu}/u.test(text.trim()) ||
   /^Notes?\.\s*[—–-]\s*\p{L}/iu.test(text.trim()) ||
   // Named bibliographic sources can omit the usual Note: prefix.
   /^Modified from\s+\p{Lu}.*\b(?:18|19|20)\d{2}\b/u.test(text.trim()) ||
@@ -264,7 +279,7 @@ function continuedSymbolNotes(table, page, nextPage, cells) {
     )
   )
   const prior = (table.notes ?? []).filter(
-    (note) => (!note.page || note.page === page.pageNumber) && /^[*†‡§¶‖#]+\s/.test(note.text)
+    (note) => (!note.page || note.page === page.pageNumber) && /^[*∗†‡§¶‖#]+\s/.test(note.text)
   )
   if (
     prior.length < 2 ||
@@ -368,7 +383,8 @@ function continuedSymbolNotes(table, page, nextPage, cells) {
 // title. Symbol blocks before the next table retain the original source page.
 export function associateContinuedTableNotes(table, page, nextPage) {
   if (!nextPage || nextPage.pageNumber !== page.pageNumber + 1) return []
-  const cells = (table.parts ?? [table]).flatMap((part) => part.cells ?? [])
+  const parts = Array.isArray(table.parts) ? table.parts : [table]
+  const cells = parts.flatMap((part) => (Array.isArray(part.cells) ? part.cells : []))
   const symbols = continuedSymbolNotes(table, page, nextPage, cells)
   if (symbols.length) return symbols
   const glossary = continuedGlossaryNotes(table, page, nextPage, cells)
@@ -492,7 +508,7 @@ function continuedGlossaryNotes(table, page, nextPage, cells) {
   )
     return []
   const words = new Set(cells.flatMap((c) => c.text.split(/[^A-Za-z0-9-]+/)))
-  const formula = /^[*†‡]?\s*([A-Z])x,\s*percent volume receiving\s*[≥>]\s*x\s*Gy\.$/i.exec(
+  const formula = /^[*∗†‡]?\s*([A-Z])x,\s*percent volume receiving\s*[≥>]\s*x\s*Gy\.$/i.exec(
     first.text
   )
   if (
@@ -508,7 +524,7 @@ function continuedGlossaryNotes(table, page, nextPage, cells) {
     return [{ text: first.text, rect: lineRect(first), page: nextPage.pageNumber }]
   }
   if (!abbreviationLabel(first.text)) return []
-  const start = lines.findIndex((l, n) => n && /^[*†‡]/.test(l.text))
+  const start = lines.findIndex((l, n) => n && /^[*∗†‡]/.test(l.text))
   const definitions = start < 0 ? lines : lines.slice(0, start)
   const text = joinCaptionLines(definitions.map((l) => l.text))
   const keys = [...text.matchAll(/(?:^|[:;]\s*)([A-Z][A-Za-z0-9-]{1,11}),\s*\p{L}/gu)].map(
@@ -1096,8 +1112,8 @@ function recoverCitedRaisedParagraphs(page, tables, rules, lines) {
   })
 }
 
-// Complete only already-owned notes. A shared page center, native closing
-// rule, uniform prose leading and a short terminal line prove the paragraph;
+// Complete only already-owned notes. A shared page or bounded rule center,
+// native closing rule, uniform leading and a short terminal line close the paragraph;
 // the normal indentation gates remain unchanged for other continuations.
 function completeCenteredRuledNotes(page, tables, rules, lines, notes) {
   if (!Number.isFinite(page.width)) return
@@ -1111,25 +1127,24 @@ function completeCenteredRuledNotes(page, tables, rules, lines, notes) {
         center = (first.x + first.right) / 2,
         key = /^([a-z])\s+\p{L}/u.exec(first.text)?.[1]
       if (
-        Math.abs(center - page.width / 2) > h * 0.2 ||
-        (!startsNote(first.text) &&
-          (!key ||
-            !page.lines.some(
-              (l) =>
-                l.text === key &&
-                l.y >= rect[1] - 0.02 &&
-                l.y + l.height <= rect[3] + 0.02 &&
-                l.x >= rect[0] &&
-                l.x + l.width <= rect[2] &&
-                page.lines.some(
-                  (body) =>
-                    body !== l &&
-                    body.fontSize > l.fontSize * 1.2 &&
-                    Math.abs(body.x + body.width - l.x) < body.fontSize * 0.4 &&
-                    body.y + body.height - l.y - l.height > body.fontSize * 0.15 &&
-                    body.y + body.height - l.y - l.height < body.fontSize * 0.8
-                )
-            )))
+        !startsNote(first.text) &&
+        (!key ||
+          !page.lines.some(
+            (l) =>
+              l.text === key &&
+              l.y >= rect[1] - 0.02 &&
+              l.y + l.height <= rect[3] + 0.02 &&
+              l.x >= rect[0] &&
+              l.x + l.width <= rect[2] &&
+              page.lines.some(
+                (body) =>
+                  body !== l &&
+                  body.fontSize > l.fontSize * 1.2 &&
+                  Math.abs(body.x + body.width - l.x) < body.fontSize * 0.4 &&
+                  body.y + body.height - l.y - l.height > body.fontSize * 0.15 &&
+                  body.y + body.height - l.y - l.height < body.fontSize * 0.8
+              )
+          ))
       )
         continue
       const closing = rules.filter(
@@ -1142,6 +1157,15 @@ function completeCenteredRuledNotes(page, tables, rules, lines, notes) {
           Math.abs(r[2] - rect[2]) < h * 2
       )
       if (closing.length !== 1) continue
+      const pageCentered = Math.abs(center - page.width / 2) <= h * 0.2
+      const ruleCentered =
+        statisticDefinition(first.text) &&
+        closing[0][1] >= rect[3] &&
+        first.y - closing[0][1] < h &&
+        Math.abs(center - (closing[0][0] + closing[0][2]) / 2) <= h * 0.05 &&
+        first.x >= closing[0][0] &&
+        first.right <= closing[0][2]
+      if (!pageCentered && !ruleCentered) continue
       const block = [first]
       let spacing
       for (const next of lines.filter((l) => l.y > first.y + 2)) {
@@ -1170,6 +1194,7 @@ function completeCenteredRuledNotes(page, tables, rules, lines, notes) {
         bounds = union(block.map(lineRect))
       if (
         block.length < 3 ||
+        (!pageCentered && block.some((l) => l.x < closing[0][0] || l.right > closing[0][2])) ||
         last.width >= first.width * 0.6 ||
         !/[.!?]$/.test(last.text) ||
         !text.startsWith(note.text) ||
@@ -1207,7 +1232,7 @@ function completeCenteredReferencedTotals(page, tables, rules, lines, notes) {
   for (const [index, { rect }] of tables.entries()) {
     if (!rect.every(Number.isFinite)) continue
     for (const note of notes[index]) {
-      const key = /^([*†‡])\s+\p{L}/u.exec(note.text)?.[1],
+      const key = /^([*∗†‡])\s+\p{L}/u.exec(note.text)?.[1],
         first = lines.find((l) => l.text === note.text && Math.abs(l.y - note.rect[1]) < 1e-8)
       if (!key || !first || !/[.!?]$/.test(first.text)) continue
       const h = first.fontSize,
@@ -1479,7 +1504,7 @@ export function associateTableNotes(page, tables, rules = []) {
   // baseline. Join only a unique tightly adjoining definition below a table,
   // using the full-size prose baseline for note-block spacing.
   for (const marker of [...lines]) {
-    if (!/^(?:[*†‡]{1,3}|[a-z]\))$/.test(marker.text) || !lines.includes(marker)) continue
+    if (!/^(?:[*∗†‡]{1,3}|[a-z]\))$/.test(marker.text) || !lines.includes(marker)) continue
     const bodies = lines.filter(
       (l) =>
         l !== marker &&
@@ -1512,7 +1537,7 @@ export function associateTableNotes(page, tables, rules = []) {
     const next = lines.find(
       (l) =>
         l !== first &&
-        /^(?:[a-z]\)|[*†‡]{1,3})\s/.test(l.text) &&
+        /^(?:[a-z]\)|[*∗†‡]{1,3})\s/.test(l.text) &&
         Math.abs(l.bottom - first.bottom) < 0.1 &&
         Math.abs(l.fontSize - first.fontSize) < 0.1 &&
         l.x >= first.right &&
@@ -1598,7 +1623,7 @@ export function associateTableNotes(page, tables, rules = []) {
     ) &&
     lines.some(
       (next) =>
-        /^[*⁎†‡]/.test(next.text) &&
+        /^[*∗⁎†‡]/.test(next.text) &&
         next.y > start.y &&
         next.y - start.y < start.fontSize * 1.8 &&
         Math.abs(next.x - start.x) < 2 &&
@@ -1811,7 +1836,7 @@ export function associateTableNotes(page, tables, rules = []) {
         line.bottom - part.bottom <= line.fontSize * 0.8
     )
   const citedSymbol = (line, rect) => {
-    const marker = /^[*†‡§¶‖#∆Δ]/.exec(line.text)?.[0]
+    const marker = /^[*∗†‡§¶‖#∆Δ]/.exec(line.text)?.[0]
     return (
       marker &&
       page.lines.some(
@@ -2143,7 +2168,7 @@ export function associateTableNotes(page, tables, rules = []) {
   // caption alignment and table-height bounds.
   const sideNoteRect = (start, rect) => {
     const marker =
-      /^[#*†‡＊＃]\s*\p{L}/u.exec(start.text)?.[0]?.[0] ??
+      /^[#*∗†‡＊＃]\s*\p{L}/u.exec(start.text)?.[0]?.[0] ??
       (raisedMarker(start) ? start.text[0] : undefined)
     if (
       (!marker && !/^[A-Z]{2,8}[,:]?\s+\p{L}/u.test(start.text)) ||
@@ -2302,7 +2327,7 @@ export function associateTableNotes(page, tables, rules = []) {
       }
       continue
     }
-    const parenthesizedMarker = /^\(([*†‡])\)\s+\p{L}/u.exec(start.text)?.[1],
+    const parenthesizedMarker = /^\(([*∗†‡])\)\s+\p{L}/u.exec(start.text)?.[1],
       parenthesizedOwners = tables.map(({ rect }) =>
         Boolean(
           parenthesizedMarker &&
@@ -2490,7 +2515,7 @@ export function associateTableNotes(page, tables, rules = []) {
           (gap >= 0 ||
             (notes[index].length &&
               (raisedMarker(start) ||
-                (/^[*⁎†‡]/.test(start.text) &&
+                (/^[*∗⁎†‡]/.test(start.text) &&
                   Math.abs(start.x - notes[index].at(-1).rect[0]) < 2)) &&
               gap > -start.fontSize * 0.2) ||
             touchesRuledBottom(start, rect)) &&
@@ -2635,7 +2660,7 @@ export function associateTableNotes(page, tables, rules = []) {
     // increasing the gap allowance for all notes and nearby body paragraphs.
     const tail = lines.filter((line) => line.y > start.y + 2).slice(0, 2)
     let doubleSpacedTail =
-      /^[*†‡]/.test(start.text) &&
+      /^[*∗†‡]/.test(start.text) &&
       start.text.length >= 60 &&
       !/[.;:]$/.test(start.text) &&
       tail.length === 2 &&
@@ -2800,8 +2825,11 @@ export function associateTableNotes(page, tables, rules = []) {
             line.right <= candidates[0].rect[2] + 1 &&
             line.text.split(/[^A-Za-z0-9-]+/).includes(equationKey)
         )
+      const significanceContinuation =
+        /^Notes?\s*[.:：]/iu.test(start.text.trim()) && significanceLegend(next.text)
       if (
         (startsNote(next.text) &&
+          !significanceContinuation &&
           !definitionList(next.text) &&
           !(
             commaDefinitions(next.text) &&
@@ -2818,7 +2846,7 @@ export function associateTableNotes(page, tables, rules = []) {
         next.x <
           (outdented
             ? outdented.x - 1
-            : raisedMarker(start) || /^[*⁎†‡§¶‖∆Δ]/.test(start.text)
+            : raisedMarker(start) || /^[*∗⁎†‡§¶‖∆Δ]/.test(start.text)
               ? // An accepted note may start outside an inset table crop. Its own
                 // left edge remains a valid continuation boundary.
                 Math.min(
@@ -3037,4 +3065,20 @@ export function recoverRepeatedRecordFooterNotes(page, proof, rules) {
   )
     return
   return [note]
+}
+
+// A newly recognized symbolic note proves footer ownership, not the body's
+// logical rows. Keep the existing conservative mapping barrier when metadata
+// re-refinement would otherwise remove its last structural warning.
+export function retainUncertifiedSymbolicNoteGrid(previous, refined, notes) {
+  if (
+    !Array.isArray(previous?.issues) ||
+    !previous.issues.length ||
+    !Array.isArray(refined?.issues) ||
+    refined.issues.length ||
+    !Array.isArray(notes) ||
+    !notes.some((note) => typeof note?.text === 'string' && /^∗(?:\s|[.:])/u.test(note.text))
+  )
+    return refined
+  return { ...refined, issues: ['native-table-structure-ambiguous'] }
 }

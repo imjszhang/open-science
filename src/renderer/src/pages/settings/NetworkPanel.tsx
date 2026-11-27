@@ -23,6 +23,7 @@ import {
   type NetworkEditorLeaveState
 } from './NotebookNetworkDomainsForm'
 import { SettingsSection } from './SettingsLayout'
+import { NotebookNetworkAccessSummary } from './NotebookNetworkAccessSummary'
 
 const fieldLabelClassName = 'text-xs font-medium text-muted-foreground'
 
@@ -64,7 +65,6 @@ const NetworkPanel = ({
   const { t } = useTranslation()
   const packageMirror = useSettingsStore((state) => state.packageMirror)
   const networkProxy = useSettingsStore((state) => state.networkProxy)
-  const notebookNetwork = useSettingsStore((state) => state.notebookNetwork)
   const setPackageMirror = useSettingsStore((state) => state.setPackageMirror)
   const isOnline = useNetworkStore((state) => state.isOnline)
   // End-to-end reachability is owned by the network store (probed on startup, recovery,
@@ -301,41 +301,7 @@ const NetworkPanel = ({
       ) : null}
 
       {!isConfiguring && notebookNetworkAvailable ? (
-        <SettingsSection
-          title={t('Notebook network access')}
-          description={t(
-            'Manage public domains and trusted private services for protected Notebook and Shell execution.'
-          )}
-          aria-label={t('Notebook network access')}
-          data-settings-anchor="network.domains"
-        >
-          <div className="rounded-xl border border-border p-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-sm text-foreground">
-                  {t('Public domains and private services')}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {t('{{count}} custom domains allowed', {
-                    count: notebookNetwork.allowedDomains.length,
-                    defaultValue_one: '{{count}} custom domain allowed'
-                  })}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {t('Trusted private services')}{' '}
-                  {notebookNetwork.trustedPrivateDestinations?.length ?? 0}
-                </p>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => onNavigate({ kind: 'domains' })}
-              >
-                {t('Manage access')}
-              </Button>
-            </div>
-          </div>
-        </SettingsSection>
+        <NotebookNetworkAccessSummary onOpen={() => onNavigate({ kind: 'domains' })} />
       ) : null}
 
       {!isConfiguring ? (

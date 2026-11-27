@@ -1,3 +1,4 @@
+import type { ClassifiedFailure } from '../failure/contract'
 import { z } from 'zod'
 import type { AcpContextUsage, AcpTurnTokenUsage } from '../acp-usage-contract'
 import type { PersistedConversationGraph } from '../conversation-graph'
@@ -172,6 +173,10 @@ export type PersistedChatSession = {
   revision?: number
   // Immutable source Session and selected conversation path at Branch or Fork creation.
   // Historical Sessions omit it and remain unrelated.
+  // Stable sidebar parent for a discussion started from an imported Session.
+  parentSessionId?: string
+  /** Local provenance for retained message references after permanent parent deletion. */
+  deletedDiscussionSourceId?: string
   branchSource?: PersistedSessionBranchSource
   title: string
   description?: string
@@ -275,7 +280,7 @@ export type PersistedChatSession = {
   // model error the agent relayed, or one of the app's own actionable reminders); true/absent for an
   // unknown ACP-layer failure. Resolved once when the run fails and persisted so the "Report error"
   // gate survives a reload. Absent on older files — treated as reportable (the prior behavior).
-  errorReportable?: boolean
+  failure?: ClassifiedFailure
   // Identifies the artifact runtime event that owns the current finalization error. Historical
   // Sessions omit it and retain the conservative replay-clearing behavior.
   artifactErrorEventIds?: string[]
@@ -289,6 +294,7 @@ export type PersistedChatSession = {
 // SQLite-backed startup projection. It intentionally excludes messages, activities, runtime
 // context, and artifact payloads; those remain in Session JSON and load only when opened.
 export type SessionSummary = Readonly<{
+  parentSessionId?: string
   number: number
   researchMembership?: ResearchMembership
   importedResearch?: Readonly<{ importId: string }>
@@ -351,6 +357,8 @@ export type SessionConflictRebaseField =
   | 'pinned'
 
 export type SaveSessionOptions = {
+  // Recovery retries must not overwrite an authority that changed after the user's review.
+  expectedRevision?: number
   runtimeWriterToken?: string
   conflictRebaseFields?: SessionConflictRebaseField[]
   conversationCommands?: import('../conversation-command-contract').SessionConversationCommand[]

@@ -1,6 +1,11 @@
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
 import { area, intersection as intersect, union } from './literature-pdf-page-geometry.mjs'
-import { classifyTableRuleEdge, joinHorizontalTableRules } from './literature-pdf-table-rules.mjs'
+import {
+  classifyTableRuleEdge,
+  joinHorizontalTableRules,
+  clusterTableRulePositions
+} from './literature-pdf-table-rules.mjs'
+import { measuredSourceRanges } from './literature-pdf-source-segments.mjs'
 import { inside, isAdjacentTableScript } from './literature-pdf-table-geometry.mjs'
 import { hasWitnessedLineEndHyphen, sourceWordSpellings } from './literature-pdf-caption-group.mjs'
 import { recoverNativeStackedUncertainty } from './literature-pdf-native-stacked-uncertainty.mjs'
@@ -259,7 +264,9 @@ export function rejectNativeLetterFractionScriptMetadata(cells, rules) {
 // Keep this deliberately narrow: only reconstruct lists of scientific-notation
 // values over a letter or integer denominator, with a complete centered bar.
 export function recoverNativeStackedScientificFractions(items, rules, runs) {
-  if (!Array.isArray(items) || !Array.isArray(rules) || !Array.isArray(runs)) return
+  if (!Array.isArray(items) || !Array.isArray(rules) || !rules.length || !Array.isArray(runs))
+    return
+  items = items.filter((item) => item.text.replaceAll(BACKSPACE, '').trim())
   const proofs = []
   for (const [x1, y1, x2, y2] of rules) {
     if (y1 !== y2 || !(x2 > x1)) continue
@@ -296,6 +303,7 @@ export function recoverNativeStackedScientificFractions(items, rules, runs) {
     const numerator = above.map((item) => item.text.trim()).join(''),
       denominator = below[0].text.trim()
     proofs.push({
+      items: [...above, below[0]],
       malformed: [
         ...new Set([
           /^\p{L}$/u.test(denominator)
@@ -311,7 +319,46 @@ export function recoverNativeStackedScientificFractions(items, rules, runs) {
   let text = runs
     .map((run) => run.text)
     .join('')
+    .replaceAll(BACKSPACE, '')
     .replace(/\s+/gu, '')
+  // Reading order may put every numerator before every denominator. Rebuild
+  // complete native fractions as atomic values before horizontal ordering.
+  // Require exact token ownership and character conservation; unrelated text
+  // must never be discarded by this whole-cell serialization.
+  const provedItems = proofs.flatMap((proof) => proof.items)
+  const owned = new Set(provedItems)
+  const punctuation = items.filter((item) => !owned.has(item))
+  // Horizontal order is meaningful only when one horizontal line intersects
+  // every fraction (between its baselines) and every punctuation glyph.
+  const rowTop = Math.max(
+    ...proofs.map((proof) => proof.items[0].baseline),
+    ...punctuation.map((item) => item.rect?.[1])
+  )
+  const rowBottom = Math.min(
+    ...proofs.map((proof) => proof.items.at(-1).baseline),
+    ...punctuation.map((item) => item.rect?.[3])
+  )
+  const characters = (value) => [...value.replace(/\s+/gu, '')].sort().join('')
+  if (
+    rowTop <= rowBottom &&
+    owned.size === provedItems.length &&
+    punctuation.every((item) => /^[[\](),;]+$/u.test(item.text.trim())) &&
+    characters(text) === characters(items.map((item) => item.text).join(''))
+  ) {
+    const values = proofs.map((proof) => ({
+      x: Math.min(...proof.items.map((item) => item.rect[0])),
+      text: proof.corrected
+    }))
+    values.push(...punctuation.map((item) => ({ x: item.rect[0], text: item.text.trim() })))
+    return [
+      {
+        text: values
+          .sort((a, b) => a.x - b.x)
+          .map((value) => value.text)
+          .join('')
+      }
+    ]
+  }
   if (
     proofs.length !==
     (text.match(/(?:\d+e\p{L}[−-]\d+|\d+e[−-]\d+(?:\p{L}|\d{2,}))/gu) ?? []).length
@@ -428,6 +475,247 @@ export function recoverNativeIndexedReciprocal(items, paintBounds, runs) {
   ]
 }
 
+// Two printed tiers occupy only the metric columns. The stub starts at the
+// body divider; the four closed parent faces prove the repeated leaf lanes.
+function reconcileFramedTripletHeaders({
+  cells,
+  rows,
+  columnRects,
+  headerRows,
+  pageItems,
+  rules,
+  unassigned,
+  repairs,
+  measuredRuns
+}) {
+  if (columnRects.length !== 13 || headerRows.length !== 2 || rows.length < 5 || !unassigned.length)
+    return 0
+  const left = columnRects[0][0],
+    right = columnRects.at(-1)[2],
+    metric = columnRects[1][0]
+  const height = rows[0].rect[3] - rows[0].rect[1]
+  if (!(height > 0)) return 0
+  const rulesHorizontal = joinHorizontalTableRules(rules)
+  const partial = rulesHorizontal
+    .filter(
+      (r) =>
+        Math.abs(r[0] - metric) < height * 0.35 &&
+        Math.abs(r[2] - right) < height * 0.35 &&
+        r[1] >= rows[0].rect[1] - height * 0.2 &&
+        r[1] < rows[1].rect[3]
+    )
+    .sort((a, b) => a[1] - b[1])
+  if (
+    partial.length !== 2 ||
+    Math.abs(partial[0][0] - partial[1][0]) > 0.02 ||
+    Math.abs(partial[0][2] - partial[1][2]) > 0.02
+  )
+    return 0
+  const [top, middle] = partial.map((r) => r[1])
+  if (middle - top < height * 0.9 || middle - top > height * 1.5) return 0
+  const dividers = rulesHorizontal.filter(
+    (r) =>
+      Math.abs(r[0] - left) < height &&
+      Math.abs(r[2] - right) < height * 0.35 &&
+      Math.abs(r[1] - (middle + (middle - top))) < 0.02
+  )
+  if (dividers.length !== 1) return 0
+  const bottom = dividers[0][1]
+  const vertical = rules.filter(
+    (r) =>
+      r[0] === r[2] &&
+      r[3] > top &&
+      r[1] < bottom &&
+      r[0] >= partial[0][0] - 1 &&
+      r[0] <= partial[0][2] + 1
+  )
+  const walls = clusterTableRulePositions(vertical.map((r) => r[0]))
+  if (
+    walls.length !== 5 ||
+    Math.abs(walls[0] - partial[0][0]) > 1 ||
+    Math.abs(walls.at(-1) - partial[0][2]) > 1 ||
+    walls.some(
+      (x, i) =>
+        Math.abs(x - (columnRects[1 + i * 3]?.[0] ?? right)) > height * 0.4 ||
+        [top, middle].some(
+          (y, band) =>
+            classifyTableRuleEdge(vertical, 0, x, y + 0.6, [middle, bottom][band] - 0.6) !== 1
+        )
+    )
+  )
+    return 0
+  if (
+    cells.some(
+      (c) =>
+        c.rowSpan !== 1 ||
+        (c.row < 2 &&
+          ((c.text?.trim() && !c.sourceRects?.length) ||
+            (c.sourceRects ?? []).some((r) => r[3] > bottom + 0.05))) ||
+        (c.row >= 2 && (c.sourceRects ?? []).some((r) => r[3] <= bottom))
+    )
+  )
+    return 0
+  const source = pageItems.filter(
+    (i) =>
+      i.text?.trim() &&
+      i.baseline > top &&
+      i.baseline < bottom &&
+      i.rect[2] > left &&
+      i.rect[0] < right
+  )
+  if (
+    !nativeWholeFontOrigins(source) ||
+    source.some(
+      (i) =>
+        !i.horizontal ||
+        i.rect[0] < walls[0] ||
+        i.rect[2] > walls.at(-1) ||
+        Math.abs(i.height - height) > height * 0.05
+    ) ||
+    [...new Set(unassigned)].some(
+      (text) =>
+        source.filter((i) => i.text === text).length <
+        unassigned.filter((value) => value === text).length
+    )
+  )
+    return 0
+  const parents = source.filter((i) => i.baseline < middle).sort((a, b) => a.rect[0] - b.rect[0])
+  const children = source.filter((i) => i.baseline > middle)
+  if (
+    parents.length !== 4 ||
+    !children.length ||
+    parents.some(
+      (i, n) =>
+        Math.abs(i.baseline - parents[0].baseline) > 0.02 ||
+        i.rect[0] < walls[n] ||
+        i.rect[2] > walls[n + 1] ||
+        Math.abs((i.rect[0] + i.rect[2] - walls[n] - walls[n + 1]) / 2) > height * 0.35
+    ) ||
+    children.some((i) => Math.abs(i.baseline - children[0].baseline) > 0.02)
+  )
+    return 0
+  const leaves = []
+  for (const item of children) {
+    const words = item.text.trim().split(/\s+/u)
+    if (words.length === 1) {
+      leaves.push(item)
+      continue
+    }
+    const observed = measuredRuns.filter(
+      (r) =>
+        r.text === item.text &&
+        r.baseline === item.baseline &&
+        r.rect?.length === 4 &&
+        r.rect.every((v, n) => v === item.rect[n])
+    )
+    if (observed.length !== 1) return 0
+    const run = observed[0]
+    const ranges = measuredSourceRanges({ str: item.text, sourceItem: item.sourceItem }, words)
+    if (
+      !ranges ||
+      run.literalGlyphs?.join('') !== words.join('') ||
+      run.glyphRuns?.length !== words.join('').length ||
+      !run.glyphRuns.every(Number.isInteger) ||
+      run.gaps?.length !== words.length - 1
+    )
+      return 0
+    let offset = 0
+    for (let n = 0; n < words.length; n++) {
+      offset += words[n].length
+      const before = run.gaps[n - 1],
+        after = run.gaps[n]
+      const rect = [
+        before?.right ?? item.rect[0],
+        item.rect[1],
+        after?.left ?? item.rect[2],
+        item.rect[3]
+      ]
+      if (
+        !rect.every(Number.isFinite) ||
+        rect[2] <= rect[0] ||
+        (after &&
+          (after.index !== offset || !(after.right > after.left) || after.right > item.rect[2]))
+      )
+        return 0
+      leaves.push({
+        ...item,
+        text: words[n],
+        rect,
+        sourceItem: undefined,
+        sourceToken: item,
+        sourceSegment: { ...ranges[n], rect }
+      })
+    }
+  }
+  leaves.sort((a, b) => a.rect[0] - b.rect[0])
+  if (
+    leaves.length !== 12 ||
+    new Set(leaves.slice(0, 3).map((i) => i.text)).size !== 3 ||
+    leaves.some((i, n) => {
+      const lane = columnRects[n + 1],
+        group = Math.floor(n / 3),
+        x = (i.rect[0] + i.rect[2]) / 2
+      return (
+        !/\p{L}/u.test(i.text) ||
+        i.text !== leaves[n % 3].text ||
+        (n && leaves[n - 1].rect[2] > i.rect[0]) ||
+        i.rect[0] < walls[group] - 0.02 ||
+        i.rect[2] > walls[group + 1] + 0.02 ||
+        x < lane[0] ||
+        x >= lane[2] ||
+        i.rect[0] < lane[0] - height * 0.15 ||
+        i.rect[2] > lane[2] + height * 0.15
+      )
+    })
+  )
+    return 0
+  const make = (row, column, colSpan, item) => {
+    const rect = [
+      columnRects[column][0],
+      [top, middle][row],
+      columnRects[column + colSpan - 1][2],
+      [middle, bottom][row]
+    ]
+    return {
+      row,
+      column,
+      rowSpan: 1,
+      colSpan,
+      text: item.text,
+      rect,
+      sourceTokens: [item],
+      sourceRects: [item.rect],
+      ...(item.sourceSegment
+        ? { sourceSegments: [item.sourceSegment] }
+        : { sourceItems: [item.sourceItem] })
+    }
+  }
+  for (let n = cells.length - 1; n >= 0; n--) if (cells[n].row < 2) cells.splice(n, 1)
+  cells.push(
+    {
+      row: 0,
+      column: 0,
+      rowSpan: 2,
+      colSpan: 1,
+      text: '',
+      rect: [left, top, metric, bottom],
+      sourceTokens: [],
+      sourceRects: []
+    },
+    ...parents.map((i, n) => make(0, 1 + 3 * n, 3, i)),
+    ...leaves.map((i, n) => make(1, 1 + n, 1, i))
+  )
+  rows.splice(
+    0,
+    2,
+    { rect: [left, top, right, middle], origin: 'source-tiered-header' },
+    { rect: [left, middle, right, bottom], origin: 'source-tiered-header' }
+  )
+  unassigned.length = 0
+  repairs.push('native-framed-triplet-headers-recovered')
+  return 1
+}
+
 export function reconcileNativeTieredHeader({
   cells,
   rows,
@@ -443,6 +731,20 @@ export function reconcileNativeTieredHeader({
   measuredRuns = []
 }) {
   if (!rows.length || !columnRects.length || headerRows.some((r, i) => r !== i)) return 0
+  if (
+    reconcileFramedTripletHeaders({
+      cells,
+      rows,
+      columnRects,
+      headerRows,
+      pageItems,
+      rules,
+      unassigned,
+      repairs,
+      measuredRuns
+    })
+  )
+    return 1
   // Preserve an already complete native grouped header. A fallback based on
   // the parent word's width must not narrow its independently proved children.
   const headerCells = cells.filter((c) => headerRows.includes(c.row)),
@@ -607,7 +909,20 @@ export function reconcileNativeTieredHeader({
     // native divider owns only the rows above it; preserve those body cells
     // and their baselines rather than discarding their text with the header.
     count = 0
-    while (count < rows.length && rows[count].rect[1] < plan.headerBottom - 0.05) count++
+    while (count < rows.length && rows[count].rect[1] < plan.headerBottom - 0.05) {
+      if (plan.segmentedDivider) {
+        const textCells = cells.filter((c) => c.row === count && c.text?.trim())
+        if (
+          textCells.length &&
+          textCells.every(
+            (c) =>
+              c.sourceRects?.length && c.sourceRects.every((r) => r[1] > plan.headerBottom + 0.05)
+          )
+        )
+          break
+      }
+      count++
+    }
   }
   if (!count) {
     while (count < rows.length && rows[count].rect[1] < plan.headerBottom) count++
@@ -2646,6 +2961,194 @@ export function recoverNativeMidRowNarrativeTail({
   return true
 }
 
+// A long prose source run can continue below a predicted row while retaining
+// the same cell's left edge. Admit it only when the owner is unique and the
+// gap is free of rules or competing baseline content.
+export function recoverNativeProseContinuation({
+  items,
+  cells,
+  rows,
+  rules,
+  assignments,
+  repairs
+}) {
+  const horizontalRule = (rule) => Math.abs(rule[3] - rule[1]) < 0.05
+  const candidates = []
+  for (const item of items.filter(
+    (candidate) => !assignments.has(candidate) && candidate.horizontal
+  )) {
+    if (item.text.trim().length < 40 || !/\p{L}/u.test(item.text)) continue
+    for (const cell of cells) {
+      if (
+        cell.rowSpan !== 1 ||
+        cell.colSpan !== 1 ||
+        item.rect[0] < cell.rect[0] - 0.5 ||
+        item.rect[2] > cell.rect[2] + 0.5 ||
+        item.rect[1] < cell.rect[1] - item.height * 0.2 ||
+        item.rect[3] > cell.rect[3] + item.height * 0.5
+      )
+        continue
+      const prefixes = items
+        .filter(
+          (prefix) =>
+            assignments.get(prefix) === cell &&
+            prefix.horizontal &&
+            prefix.text.trim().length >= 24 &&
+            /\p{L}/u.test(prefix.text) &&
+            Math.abs(prefix.rect[0] - item.rect[0]) <= item.height * 0.35 &&
+            prefix.rect[3] <= item.rect[1] + item.height * 0.2 &&
+            item.rect[1] - prefix.rect[3] >= -item.height * 0.2 &&
+            item.rect[1] - prefix.rect[3] <= item.height * 1.5
+        )
+        .sort((a, b) => a.rect[3] - b.rect[3])
+      if (!prefixes.length) continue
+      const prefix = prefixes.at(-1)
+      if (
+        rules.some(
+          (rule) =>
+            horizontalRule(rule) &&
+            rule[1] >= prefix.rect[3] - item.height * 0.2 &&
+            rule[1] <= item.rect[1] + item.height * 0.2 &&
+            rule[0] < item.rect[2] &&
+            rule[2] > item.rect[0]
+        )
+      )
+        continue
+      const competing = items.some(
+        (other) =>
+          other !== item &&
+          other.horizontal &&
+          assignments.has(other) &&
+          assignments.get(other) !== cell &&
+          Math.abs(other.baseline - item.baseline) <= item.height * 0.35 &&
+          other.rect[0] < item.rect[2] &&
+          other.rect[2] > item.rect[0]
+      )
+      if (!competing) candidates.push({ item, cell })
+    }
+  }
+  if (candidates.length !== 1) return false
+  const { item, cell } = candidates[0]
+  assignments.set(item, cell)
+  cell.rect[3] = Math.max(cell.rect[3], item.rect[3])
+  if (rows[cell.row]) rows[cell.row].rect[3] = Math.max(rows[cell.row].rect[3], item.rect[3])
+  repairs.push('prose-continuation-recovered')
+  return true
+}
+
+// Native math glyphs can straddle a predicted row edge while remaining part
+// of an already-owned formula. Recover only short math fragments that stay in
+// one leaf cell's horizontal lane, align with an owned math baseline, and have
+// a unique owner. Ordinary prose and standalone formula bands remain untouched.
+export function recoverNativeMathCellFragments({
+  items,
+  cells,
+  rules,
+  assignments,
+  repairs,
+  recordGrid
+}) {
+  if (recordGrid || cells.some((cell) => cell.origin !== 'model-grid')) return 0
+  if (!items.some((item) => assignments.has(item) && /^(?:√|∑)$/u.test(item.text.trim()))) return 0
+  const mathFragment = (text) => {
+    const value = text.trim()
+    return (
+      /^[\p{L}\d+\-=−≤≥√∑πτP]+$/u.test(value) &&
+      value.length <= 3 &&
+      (!/^[A-Z]+$/u.test(value) || /^[LP]$/u.test(value))
+    )
+  }
+  const unassignedMath = items.filter(
+    (candidate) =>
+      !assignments.has(candidate) && candidate.horizontal && mathFragment(candidate.text)
+  )
+  const candidates = []
+  for (const item of unassignedMath) {
+    for (const cell of cells) {
+      if (cell.rowSpan !== 1 || cell.colSpan !== 1 || cell.column <= 0) continue
+      const h = Math.max(item.height, 1)
+      if (
+        item.rect[0] < cell.rect[0] - 0.5 ||
+        item.rect[2] > cell.rect[2] + 0.5 ||
+        item.rect[3] < cell.rect[1] - h ||
+        item.rect[1] > cell.rect[3] + h
+      )
+        continue
+      const siblings = unassignedMath.some((other) => {
+        if (other === item) return false
+        if (other.rect[0] < cell.rect[0] - 0.5 || other.rect[2] > cell.rect[2] + 0.5) return false
+        if (other.rect[3] < cell.rect[1] - h || other.rect[1] > cell.rect[3] + h) return false
+        const horizontalGap = Math.max(
+          0,
+          item.rect[0] - other.rect[2],
+          other.rect[0] - item.rect[2]
+        )
+        const verticalGap = Math.max(0, item.rect[1] - other.rect[3], other.rect[1] - item.rect[3])
+        return horizontalGap <= h * 2 && verticalGap <= h * 1.5
+      })
+      if (!siblings) continue
+      const owned = items.filter(
+        (anchor) =>
+          assignments.get(anchor) === cell &&
+          anchor.horizontal &&
+          mathFragment(anchor.text) &&
+          (() => {
+            const horizontalGap = Math.max(
+              0,
+              item.rect[0] - anchor.rect[2],
+              anchor.rect[0] - item.rect[2]
+            )
+            const verticalGap = Math.max(
+              0,
+              item.rect[1] - anchor.rect[3],
+              anchor.rect[1] - item.rect[3]
+            )
+            return (
+              Math.abs(anchor.baseline - item.baseline) <= Math.max(h * 0.6, anchor.height * 0.6) ||
+              (horizontalGap <= h * 6 && verticalGap <= h * 1.5)
+            )
+          })()
+      )
+      if (!owned.length) continue
+      if (
+        (item.text.trim() === 'L' &&
+          !owned.some((anchor) => ['√', '≤'].includes(anchor.text.trim()))) ||
+        (item.text.trim() === 'P' &&
+          !owned.some((anchor) => ['τ', '=', 'T'].includes(anchor.text.trim())))
+      )
+        continue
+      if (
+        rules.some(
+          (rule) =>
+            Math.abs(rule[3] - rule[1]) < 0.05 &&
+            rule[0] < item.rect[2] &&
+            rule[2] > item.rect[0] &&
+            ((rule[1] > cell.rect[3] && rule[1] < item.rect[1]) ||
+              (rule[1] < cell.rect[1] && rule[1] > item.rect[3]))
+        )
+      )
+        continue
+      candidates.push({ item, cell })
+    }
+  }
+  if (!candidates.length) return 0
+  const byItem = new Map()
+  for (const candidate of candidates) {
+    const owners = byItem.get(candidate.item) ?? []
+    owners.push(candidate.cell)
+    byItem.set(candidate.item, owners)
+  }
+  let recovered = 0
+  for (const [item, owners] of byItem) {
+    if (owners.length !== 1) continue
+    const cell = owners[0]
+    assignments.set(item, cell)
+    recovered += 1
+  }
+  if (recovered) repairs.push('native-math-fragments-recovered')
+  return recovered
+}
+
 // Recover a final task-line that falls immediately below the last assigned
 // line in a native narrative cell.  Some benchmark figures put a short
 // `tNN–NN ...`/`tNN ...` line below the model's last wrapped sentence.  The
@@ -3136,7 +3639,7 @@ export function recoverUnassignedCompleteSourceRows({
   ambiguousAssignments,
   repairs
 }) {
-  if (columnRects.length < 3) return 0
+  if (columnRects.length < 2) return 0
   const heights = items
     .filter((item) => item.horizontal && Number.isFinite(item.height) && item.height > 0)
     .map((item) => item.height)
@@ -3388,7 +3891,7 @@ export function recoverUnassignedInsertedParameterRows({
 }) {
   if (
     columnRects.length !== 3 ||
-    !captions.some((caption) => /\bparameter(?:s)?\b/i.test(caption.lines?.[0] ?? ''))
+    !captions.some((caption) => /\b(?:hyper)?parameter(?:s)?\b/i.test(caption.lines?.[0] ?? ''))
   )
     return 0
   const heights = items
@@ -3410,8 +3913,13 @@ export function recoverUnassignedInsertedParameterRows({
       )
     )
   }
-  const numeric = (text) => /^[<>≤≥−+-]?\d+(?:[.,]\d+)?(?:%|[A-Za-z]{1,3})?$/u.test(text.trim())
-  const parameter = (text) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(text.trim())
+  const parameter = (text) => /^[A-Za-z][A-Za-z0-9_. -]*$/.test(text.trim())
+  const numericValue = (text) => {
+    const value = text.trim()
+    const unit = value.match(/[A-Za-z]{1,3}$/u)
+    const core = (unit ? value.slice(0, -unit[0].length) : value).trimEnd()
+    return /(?=.*\d)^[<>≤≥−+\x2d\d\s.,()\x5b\x5d%±–—\x2f<>=]+$/u.test(core)
+  }
   const groups = []
   for (const item of items
     .filter(
@@ -3419,24 +3927,58 @@ export function recoverUnassignedInsertedParameterRows({
     )
     .sort((a, b) => a.baseline - b.baseline || a.rect[0] - b.rect[0])) {
     const group = groups.at(-1)
-    if (group && Math.abs(group.baseline - item.baseline) <= height * 0.35) {
+    const verticalBand =
+      group &&
+      Number.isFinite(item.rect?.[1]) &&
+      Number.isFinite(item.rect?.[3]) &&
+      item.rect[1] <= group.bottom + height * 0.25 &&
+      item.rect[3] >= group.top - height * 0.25
+    if (
+      group &&
+      (Math.abs(group.baseline - item.baseline) <= height * 0.35 ||
+        (verticalBand && Math.abs(group.baseline - item.baseline) <= height * 0.9))
+    ) {
       group.items.push(item)
       group.baseline = (group.baseline + item.baseline) / 2
-    } else groups.push({ baseline: item.baseline, items: [item] })
+      group.top = Math.min(group.top, item.rect[1])
+      group.bottom = Math.max(group.bottom, item.rect[3])
+    } else
+      groups.push({
+        baseline: item.baseline,
+        items: [item],
+        top: item.rect[1],
+        bottom: item.rect[3]
+      })
   }
   let recovered = 0
   for (const group of groups) {
-    if (group.items.length !== 3) continue
-    const source = group.items.slice().sort((a, b) => a.rect[0] - b.rect[0])
-    const columns = source.map((item) => {
+    const lanes = Array.from({ length: 3 }, () => [])
+    for (const item of group.items) {
       const center = (item.rect[0] + item.rect[2]) / 2
-      return columnRects.findIndex((column) => center >= column[0] && center <= column[2])
-    })
+      const columns = columnRects
+        .map((candidate, index) => (center >= candidate[0] && center <= candidate[2] ? index : -1))
+        .filter((index) => index >= 0)
+      if (columns.length !== 1) {
+        lanes.length = 0
+        break
+      }
+      lanes[columns[0]].push(item)
+    }
+    if (lanes.length !== 3) continue
+    if (lanes[0].length !== 1 || !lanes[1].length || !lanes[2].length) continue
+    const source = lanes.flat().sort((a, b) => a.rect[0] - b.rect[0])
+    const laneText = (lane) =>
+      lane
+        .map((item) => item.text.trim())
+        .join(' ')
+        .replace(/\s+/gu, ' ')
+    const parameterText = laneText(lanes[0])
+    const valueText = laneText(lanes[1])
+    const descriptionText = laneText(lanes[2])
     if (
-      columns.join(',') !== '0,1,2' ||
-      !parameter(source[0].text) ||
-      !numeric(source[1].text) ||
-      !/\p{L}/u.test(source[2].text) ||
+      !parameter(parameterText) ||
+      !numericValue(valueText) ||
+      !/\p{L}/u.test(descriptionText) ||
       source.some((item) => Math.abs(item.baseline - group.baseline) > height * 0.4)
     )
       continue
@@ -3482,10 +4024,12 @@ export function recoverUnassignedInsertedParameterRows({
       items: []
     }))
     cells.push(...inserted)
-    source.forEach((item, column) => {
-      assignments.set(item, inserted[column])
-      ambiguousAssignments?.delete(item)
-    })
+    lanes.forEach((lane, column) =>
+      lane.forEach((item) => {
+        assignments.set(item, inserted[column])
+        ambiguousAssignments?.delete(item)
+      })
+    )
     repairs.push('unassigned-parameter-row-inserted')
     recovered += 1
   }
@@ -3588,6 +4132,106 @@ export function recoverDenseNumericAssignedRows({
     recovered += 1
   }
   return recovered
+}
+
+// A shifted model cut can collect two otherwise independent printed scalars.
+// Three complete, left-aligned records inside the same native rule band
+// establish the column order without guessing through gaps or wrapped text.
+export function recoverNativeAlignedNumericRecords({
+  items,
+  cells,
+  rows,
+  headerRows,
+  assignments,
+  ambiguousAssignments,
+  rules,
+  splitSourceItems,
+  repairs
+}) {
+  const columns = cells.filter((cell) => cell.row === 0).length
+  if (
+    columns < 8 ||
+    rows.length < 4 ||
+    headerRows.length !== 1 ||
+    headerRows[0] !== 0 ||
+    cells.length !== rows.length * columns ||
+    cells.some((cell) => cell.colSpan !== 1 || cell.rowSpan !== 1)
+  )
+    return
+  const [left, top, right] = rows[1].rect
+  const bottom = rows.at(-1).rect[3]
+  const horizontal = joinHorizontalTableRules(rules ?? []).filter(
+    (rule) => Math.min(right, rule[2]) - Math.max(left, rule[0]) >= (right - left) * 0.9
+  )
+  if (
+    !horizontal.some((rule) => rule[1] < top && rule[1] >= rows[0].rect[1]) ||
+    !horizontal.some((rule) => rule[1] > bottom) ||
+    (rules ?? []).some(
+      (rule) =>
+        rule[0] === rule[2] &&
+        rule[0] > left &&
+        rule[0] < right &&
+        Math.min(bottom, rule[3]) - Math.max(top, rule[1]) > 0
+    )
+  )
+    return
+  const numeric = /^[−+-]?(?:\d+(?:[.,]\d+)?|\.\d+)(?:e[−+-]?\d+)?$/iu
+  const derived = new Set(splitSourceItems)
+  const records = []
+  for (const [row, slot] of rows.entries()) {
+    if (!row) continue
+    const values = items
+      .filter(
+        (item) =>
+          Math.min(slot.rect[3], item.rect[3]) - Math.max(slot.rect[1], item.rect[1]) >
+          (item.rect[3] - item.rect[1]) / 2
+      )
+      .sort((a, b) => a.rect[0] - b.rect[0])
+    const leaves = cells.filter((cell) => cell.row === row).sort((a, b) => a.column - b.column)
+    if (
+      values.length !== columns ||
+      slot.rect[1] < rows[row - 1].rect[3] ||
+      leaves.length !== columns ||
+      leaves.some((leaf, index) => leaf.column !== index)
+    )
+      return
+    const { height, baseline } = values[0]
+    if (
+      !(height > 0) ||
+      values.some((item, column) => {
+        const prior = assignments.get(item)
+        const target = leaves[column]
+        return (
+          !item.horizontal ||
+          !numeric.test(item.text.trim()) ||
+          derived.has(item) ||
+          item.sourceItem?.text !== item.text ||
+          Math.abs(item.baseline - baseline) > height * 0.12 ||
+          Math.abs(item.height - height) > height * 0.12 ||
+          (column && item.rect[0] - values[column - 1].rect[2] < height * 0.5) ||
+          (prior && (prior.row !== row || Math.abs(prior.column - column) > 1)) ||
+          (target.rect[0] + target.rect[2]) / 2 < item.rect[0] ||
+          target.rect[0] - item.rect[0] > (target.rect[2] - target.rect[0]) * 0.25 ||
+          (records.length &&
+            Math.abs(item.rect[0] - records[0].values[column].rect[0]) > height * 0.12)
+        )
+      })
+    )
+      return
+    records.push({ values, leaves })
+  }
+  if (
+    !records.some(({ values, leaves }) =>
+      values.some((item, n) => assignments.get(item) !== leaves[n])
+    )
+  )
+    return
+  for (const { values, leaves } of records)
+    for (const [column, item] of values.entries()) {
+      assignments.set(item, leaves[column])
+      ambiguousAssignments.delete(item)
+    }
+  repairs.push('native-aligned-numeric-records-recovered')
 }
 
 // Recover only two source gaps whose target is uniquely determined by the
@@ -4072,6 +4716,112 @@ export function populateTableCellText({
         continue
       splitWideRuns.push({ original: item, parts, repair: 'native-measured-header-run-split' })
       continue
+    }
+    const whitespaceBoundaries = new Set()
+    let nonspace = 0
+    for (const word of item.text.trim().split(/\s+/u).slice(0, -1)) {
+      nonspace += Array.from(word).length
+      whitespaceBoundaries.add(nonspace)
+    }
+    // A large native TJ gap can separate cells while ordinary spaces stay
+    // inside one value. Measure complete leaves before the legacy word path;
+    // character proportions cannot distinguish a unit from the next column.
+    const observed = measuredRuns.filter(
+      (run) =>
+        run.text === item.text &&
+        Array.isArray(run.rect) &&
+        run.rect.length === 4 &&
+        run.rect.every((n, axis) => Number.isFinite(n) && n === item.rect[axis])
+    )
+    const run = observed.length === 1 ? observed[0] : undefined,
+      source = item.sourceItem,
+      boundaries = new Set()
+    let glyphCount = 0
+    for (const literal of Array.isArray(run?.literalGlyphs) ? run.literalGlyphs : []) {
+      glyphCount += typeof literal === 'string' ? Array.from(literal).length : 0
+      boundaries.add(glyphCount)
+    }
+    const validRun =
+        run &&
+        Array.isArray(run.gaps) &&
+        Array.isArray(run.glyphRuns) &&
+        run.glyphRuns.every((n) => Number.isInteger(n) && n >= 0) &&
+        Array.isArray(run.literalGlyphs) &&
+        run.literalGlyphs.every((s) => typeof s === 'string' && s) &&
+        run.gaps.every(
+          (gap, index) =>
+            gap &&
+            Number.isInteger(gap.index) &&
+            boundaries.has(gap.index) &&
+            whitespaceBoundaries.has(gap.index) &&
+            gap.index > 0 &&
+            gap.index < run.glyphRuns.length &&
+            Number.isFinite(gap.left) &&
+            Number.isFinite(gap.right) &&
+            gap.left < gap.right &&
+            gap.left >= item.rect[0] &&
+            gap.right <= item.rect[2] &&
+            (!index ||
+              (gap.index > run.gaps[index - 1].index && gap.left > run.gaps[index - 1].right))
+        ),
+      measured = validRun && splitNativeMeasuredFields(item, [run], item.height)
+    if (
+      validRun &&
+      source &&
+      source.text === item.text &&
+      Number.isSafeInteger(source.pageNumber) &&
+      source.pageNumber > 0 &&
+      Number.isSafeInteger(source.index) &&
+      source.index >= 0 &&
+      !item.sourceSegment &&
+      !item.sourceToken &&
+      !item.sourceItems &&
+      !item.sourceSegments &&
+      pageItems.filter(
+        (t) =>
+          t.sourceItem?.pageNumber === source.pageNumber && t.sourceItem?.index === source.index
+      ).length === 1 &&
+      run?.baseline === item.baseline &&
+      run.height === item.height &&
+      run.rect.length === 4 &&
+      run.horizontal !== false &&
+      measured?.length >= 2 &&
+      measured.length === slots.length
+    ) {
+      const parts = measured.map((part) => {
+        const owners = cells.filter((cell) =>
+          part.rect.every((n, axis) => (axis < 2 ? n >= cell.rect[axis] : n <= cell.rect[axis]))
+        )
+        return { item: part, owner: owners.length === 1 ? owners[0] : undefined }
+      })
+      if (
+        parts.every(
+          ({ item: part, owner }, index) =>
+            owner &&
+            owner === slots[index] &&
+            owner.row === slots[0].row &&
+            part.rect.every(Number.isFinite) &&
+            (!index ||
+              (owner.column === slots[index - 1].column + 1 &&
+                Math.abs(owner.rect[0] - slots[index - 1].rect[2]) < 1e-6)) &&
+            !pageItems.some(
+              (other) =>
+                other !== item &&
+                intersect(other.rect, owner.rect) > 1e-6 &&
+                (other.horizontal !== true ||
+                  !Number.isFinite(other.height) ||
+                  !Number.isFinite(other.baseline) ||
+                  Math.abs(other.height - item.height) > 0.02 ||
+                  (other.rect[1] < item.rect[3] &&
+                    other.rect[3] > item.rect[1] &&
+                    Math.abs(other.baseline - item.baseline) > 0.02))
+            ) &&
+            !pageItems.some((other) => other !== item && intersect(other.rect, part.rect) > 1e-6)
+        )
+      ) {
+        splitWideRuns.push({ original: item, parts, repair: 'native-measured-body-run-split' })
+        continue
+      }
     }
     if (
       slots.length < 2 ||
@@ -5238,6 +5988,12 @@ export function populateTableCellText({
       if (
         !recordGrid.ownedTokens.has(item) &&
         !(
+          splitSourceItems.includes(item) &&
+          forcedCells.has(item) &&
+          item.sourceToken &&
+          recordGrid.ownedTokens.has(item.sourceToken)
+        ) &&
+        !(
           anchor &&
           recordGrid.ownedTokens.has(anchor) &&
           (isAdjacentTableScript(item, anchor) || nativeRadicals.has(item))
@@ -5271,6 +6027,7 @@ export function populateTableCellText({
       repairs.push('multi-glyph-script-recovered')
     }
   }
+  recoverNativeMathCellFragments({ items, cells, rules, assignments, repairs, recordGrid })
   // A captionless continuation can be rasterized upright only after the page
   // is rotated. Its source boxes may still straddle two predicted columns by
   // a fraction of a glyph, leaving otherwise unambiguous numeric fragments
@@ -5438,6 +6195,7 @@ export function populateTableCellText({
     bottom,
     repairs
   })
+  recoverNativeProseContinuation({ items, cells, rows, rules, assignments, repairs })
   recoverNativeTerminalTaskTail({
     items,
     cells,
@@ -5794,6 +6552,18 @@ export function populateTableCellText({
       rows,
       headerRows,
       assignments,
+      splitSourceItems,
+      repairs
+    })
+  if (!rotatedContinuation)
+    recoverNativeAlignedNumericRecords({
+      items,
+      cells,
+      rows,
+      headerRows,
+      assignments,
+      ambiguousAssignments,
+      rules,
       splitSourceItems,
       repairs
     })

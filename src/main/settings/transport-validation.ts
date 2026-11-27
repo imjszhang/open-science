@@ -1,16 +1,16 @@
 import type { ReasoningEffort } from '../../shared/model-preference-contract'
+import { isAgentFrameworkId } from '../../shared/agent-framework-id'
 import { isPermissionProfileId, type PermissionProfileId } from '../../shared/permission-profiles'
-import {
-  isAppIconVariant,
-  isReasoningEffort,
-  type AppIconVariant,
-  type ProjectFilesFilterPreference,
-  type ReviewerModelConfiguration,
-  type SessionDetailsModelConfiguration,
-  type SetAgentRoutingRequest,
-  type SubagentModelConfiguration,
-  type VisionModelConfiguration
+import type {
+  AppIconVariant,
+  ProjectFilesFilterPreference,
+  ReviewerModelConfiguration,
+  SessionDetailsModelConfiguration,
+  SetAgentRoutingRequest,
+  SubagentModelConfiguration,
+  VisionModelConfiguration
 } from '../../shared/settings'
+import { isAppIconVariant, isReasoningEffort } from '../../shared/settings-runtime'
 import type { CloseActionPreference } from '../../shared/window-controls'
 import { PROVIDER_RESOURCE_LIMITS } from './provider-resource-limits'
 
@@ -95,10 +95,7 @@ const readAgentRouting = (request: unknown): SetAgentRoutingRequest => {
   if (!Object.keys(value).every((key) => ['framework', 'reviewer', 'subagent'].includes(key))) {
     throw new Error('Invalid Agent routing update.')
   }
-  if (
-    value.framework !== undefined &&
-    !['claude-code', 'opencode', 'codex', 'codebuddy'].includes(String(value.framework))
-  ) {
+  if (value.framework !== undefined && !isAgentFrameworkId(value.framework)) {
     throw new Error(`Unknown Agent Framework: ${String(value.framework)}`)
   }
   return {

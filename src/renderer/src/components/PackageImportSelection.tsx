@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { PackageWebOmissions } from './PackageWebOmissions'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, FolderPlus, GalleryVerticalEnd, PackageOpen, Plus } from 'lucide-react'
 import { ProjectPicker } from '@/components/ProjectPicker'
@@ -21,12 +22,14 @@ import {
 
 export const PackageImportSelection = ({
   operation,
+  currentProjectId,
   notice,
   error,
   onCancel,
   onContinue
 }: {
   operation: PackageOperationSnapshot
+  currentProjectId?: string
   notice?: React.ReactNode
   error?: string
   onCancel: () => void
@@ -35,7 +38,7 @@ export const PackageImportSelection = ({
   const { t } = useTranslation()
   const { projects, loadProjects, loadError, isLoaded } = useProjectStore()
   const [search, setSearch] = useState('')
-  const [selected, setSelected] = useState('')
+  const [selected, setSelected] = useState(currentProjectId ?? '')
   const [name, setName] = useState('')
   const [creatingProject, setCreatingProject] = useState(false)
   const createFormId = useId()
@@ -44,35 +47,18 @@ export const PackageImportSelection = ({
   const wasCreating = useRef(false)
   const [pending, setPending] = useState(false)
   const [localError, setError] = useState<string>()
-  const [loadingProjects, setLoadingProjects] = useState(false)
-  const projectLoadInFlight = useRef(false)
   const preview = operation.importPreview
-  const reloadProjects = useCallback(async (): Promise<void> => {
-    if (projectLoadInFlight.current) return
-    projectLoadInFlight.current = true
-    setLoadingProjects(true)
-    try {
-      await loadProjects()
-    } finally {
-      projectLoadInFlight.current = false
-      setLoadingProjects(false)
-    }
-  }, [loadProjects])
   useEffect(() => {
-    let active = true
-    queueMicrotask(() => {
-      if (active) void reloadProjects()
-    })
-    return () => {
-      active = false
-    }
-  }, [reloadProjects])
+    void loadProjects().catch(() => undefined)
+  }, [loadProjects])
   useEffect(() => {
     if (creatingProject) nameRef.current?.focus()
     else if (wasCreating.current) createButtonRef.current?.focus()
     wasCreating.current = creatingProject
   }, [creatingProject])
-  const available = projects.filter((project) => project.archivedAt === undefined)
+  const available = projects
+    .filter((project) => project.archivedAt === undefined)
+    .sort((a, b) => Number(b.id === currentProjectId) - Number(a.id === currentProjectId))
   const selectedProject = available.find((project) => project.id === selected)
   const destination = projects.find((project) => project.id === operation.importTarget?.projectId)
   const create = async (): Promise<void> => {
@@ -90,10 +76,10 @@ export const PackageImportSelection = ({
   return (
     <>
       <div
-        data-package-body
+        data-workflow-body
         className={`${dialogBodyClassName} min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]`}
       >
-        <div data-package-content className="space-y-4">
+        <div data-workflow-content className="space-y-4">
           {notice}
           {preview ? (
             <>
@@ -146,6 +132,7 @@ export const PackageImportSelection = ({
                   </dd>
                 </div>
               </dl>
+              <PackageWebOmissions omissions={preview.webOmissions} />
               {preview.omissions.length ? (
                 <details className="border-t border-border pt-4 text-sm">
                   <summary className="w-fit cursor-pointer rounded-sm py-1 focus-visible:outline-2 focus-visible:outline-ring">
@@ -208,7 +195,7 @@ export const PackageImportSelection = ({
                 />
               </div>
             </form>
-          ) : loadError && available.length === 0 ? null : (
+          ) : (
             <>
               <ProjectPicker
                 projects={available}
@@ -245,20 +232,12 @@ export const PackageImportSelection = ({
               />
             </>
           )}
-          {error || localError ? (
-            <ErrorNotice inline role="alert" tone="amber" description={error ?? localError} />
-          ) : null}
-          {loadError ? (
+          {error || localError || loadError ? (
             <ErrorNotice
               inline
               role="alert"
               tone="amber"
-              description={t('Open-Science could not load projects. Retry to continue.')}
-              primaryButton={{
-                label: t('Retry'),
-                onClick: () => void reloadProjects(),
-                loading: loadingProjects
-              }}
+              description={error ?? localError ?? loadError}
             />
           ) : null}
         </div>

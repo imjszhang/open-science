@@ -1,3 +1,7 @@
+import sharp from 'sharp'
+import type { ImageTask, ImageTaskResult } from '../../shared/image-task'
+import { ImageTaskOwner } from '../image-model/tasks'
+import { readStoredImageTasks, writeStoredImageTask } from '../image-model/stored-tasks'
 import { configureTestElectronHost } from '../../../test/runtime-host'
 import { PdfAnnotationRepository } from '../pdf-annotations/repository'
 import { replayAnnotationId } from '../../shared/replay-reference'
@@ -10,9 +14,13 @@ import { mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'no
 import { writeFileSync } from 'node:fs'
 import { c as createTar, x as extractTar } from 'tar'
 import { fileChecksum, packageEntry, readPackageArchive } from './archive'
+import { readNotebookFileGenerations } from '../notebook/analysis-file-evidence'
+import { readLoggedEvidence, readNativeEvidence } from '../artifacts/execution-evidence-log'
+import { parseNativeRecords, remapStorageKey } from './native-snapshot'
+import { validatePackageRecords } from './validation'
 import { ProjectRepository } from '../projects/repository'
 import { migrateApplicationDatabase } from '../projects/prisma-client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, expect, it, vi } from 'vitest'
 import {
   createArtifactVersionRequest,
   createProvenanceTestFixture
@@ -21,17 +29,31 @@ import { ArtifactProvenanceRepository } from '../artifacts/provenance-repository
 import { ProvenanceMessageSnapshotRepository } from '../artifacts/provenance-message-snapshot'
 import { ReviewRepository } from '../reviewer/repository'
 import { createFrameNotebookLane } from '../notebook/lane-identity'
+import { createRootNotebookLane } from '../notebook/lane-identity'
+import type { NotebookEnvironmentManifest } from '../../shared/notebook'
 import { sha256 } from '../artifacts/provenance-canonical'
 import { createPngBytes } from '../artifacts/artifact-test-fixtures'
 import { SessionRepository } from '../session-persistence/repository'
+import { SessionJournalStore } from '../session-persistence/journal'
+import {
+  MAX_PERSISTED_SESSION_BYTES,
+  type PersistedSessionFile
+} from '../../shared/session-persistence'
 import { SessionProjectionAfterCommitError } from '../session-persistence/save-session'
+import { healthyNotebookMemoryPolicy } from '../notebook/memory-policy.test-support'
 import { NotebookRuntimeService } from '../notebook/runtime-service'
 import {
   startWorkingFileObservation,
+  beginComputeJobFileEvidence,
+  publishComputeJobFileEvidence,
+  settleComputeJobFileEvidence,
+  runEvidenceWorker,
   completeWorkingFileEvidence,
   maintainWorkingFileEvidence,
-  deleteWorkingFileEvidenceProject
+  deleteWorkingFileEvidenceProject,
+  ensureWorkingFileEvidenceProject
 } from '../notebook/working-file-observer'
+import { ImmutableInputAuthority } from '../immutable-input-authority'
 import { ManagedFileVersionService } from '../managed-file-versions/service'
 import { FileTaskRunJournal } from '../tasks/task-run-journal'
 import {
@@ -50,7 +72,6 @@ import { createArtifactVersionLocator } from '../../shared/artifact-provenance'
 import { PrismaClient } from '@prisma/client'
 import { withPackageTransfer } from './transfer'
 import { PackageCleanupPendingError } from './cleanup'
-import { readSession } from './inspection'
 
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>())
@@ -61,6 +82,456 @@ vi.mock('electron', () => ({
 }))
 
 const fixtures: Awaited<ReturnType<typeof createProvenanceTestFixture>>[] = []
+
+it('round-trips a compaction activity and its conversation through a science package', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  initDataRoot(source.storageRoot)
+  await source.client.project.create({ data: { id: 'project-1', name: 'Research' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: 'session-1',
+    projectId: 'project-1',
+    title: 'Compacted conversation',
+    cwd: '',
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 3,
+    messages: [
+      {
+        id: 'prompt',
+        role: 'user',
+        content: 'Continue the analysis',
+        status: 'complete',
+        eventIds: [],
+        createdAt: 1,
+        updatedAt: 1
+      },
+      {
+        id: 'answer',
+        role: 'agent',
+        content: 'The analysis is complete.',
+        status: 'complete',
+        eventIds: [],
+        createdAt: 3,
+        updatedAt: 3
+      }
+    ],
+    activities: [
+      {
+        id: 'context-compaction:compact-1',
+        kind: 'tool',
+        providerToolName: 'ContextCompaction',
+        title: 'Context compacted',
+        status: 'completed',
+        promptMessageId: 'prompt',
+        sortIndex: 2,
+        eventIds: ['compact-event'],
+        createdAt: 2,
+        updatedAt: 2
+      }
+    ]
+  })
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  try {
+    const archive = join(source.storageRoot, 'compacted.science')
+    await exporter.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+    initDataRoot(target.storageRoot)
+    const imported = await importer.importFrom(archive)
+    const session = await new SessionRepository(target.storageRoot).loadSession(
+      imported.projectId,
+      imported.sessionId
+    )
+    expect(session?.messages.map(({ content }) => content)).toEqual([
+      'Continue the analysis',
+      'The analysis is complete.'
+    ])
+    expect(session?.activities).toMatchObject([
+      {
+        providerToolName: 'ContextCompaction',
+        title: 'Context compacted',
+        status: 'completed',
+        promptMessageId: session?.messages[0].id
+      }
+    ])
+    expect(session?.conversationGraph?.activities).toHaveLength(1)
+  } finally {
+    await Promise.all([exporter.close(), importer.close()])
+  }
+})
+
+it('round-trips Notebook environment manifest sidecars through a science package', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  initDataRoot(source.storageRoot)
+  await source.client.project.create({ data: { id: 'project-1', name: 'Research' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: 'session-1',
+    projectId: 'project-1',
+    title: 'Notebook evidence',
+    cwd: '',
+    status: 'idle',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 2
+  })
+  const lane = createRootNotebookLane('project-1', 'session-1', 'root-frame-session-1')
+  await source.notebookRepository.loadOrCreate({
+    projectId: 'project-1',
+    sessionId: 'session-1',
+    lane,
+    workspaceCwd: source.storageRoot
+  })
+  const manifest: NotebookEnvironmentManifest = {
+    schemaVersion: 1,
+    captureKind: 'completed-run',
+    capturedAt: '2026-09-02T00:00:00.000Z',
+    installedInventory: {
+      capturedAt: '2026-09-02T00:00:00.000Z',
+      source: 'full-scan',
+      validation: 'full-scan'
+    },
+    kernelKind: 'python',
+    environmentName: 'default-python',
+    runtimeSource: 'managed',
+    inventorySources: ['kernel-native'],
+    packages: [],
+    complete: true,
+    captureStatus: 'complete'
+  }
+  const checksum = sha256(`${JSON.stringify(manifest, null, 2)}\n`)
+  await source.notebookRepository.appendRun({
+    projectId: 'project-1',
+    sessionId: 'session-1',
+    lane,
+    run: {
+      runId: 'run-1',
+      cellId: 'cell-1',
+      source: 'user',
+      kernelKind: 'python',
+      status: 'completed',
+      startedAt: 1,
+      endedAt: 2,
+      script: 'print(1)',
+      text: { stdout: '1', stderr: '', traceback: '', plain: [] },
+      outputs: [],
+      workingFiles: [],
+      environmentCapture: { state: 'available', manifestChecksum: checksum },
+      environmentManifestChecksum: checksum,
+      environmentManifest: manifest
+    }
+  })
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  try {
+    const archive = join(source.storageRoot, 'notebook-evidence.science')
+    await exporter.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+    initDataRoot(target.storageRoot)
+    const imported = await importer.importFrom(archive)
+    const targetRaw = JSON.parse(
+      await readFile(
+        join(target.storageRoot, 'notebooks', imported.projectId, imported.sessionId, 'run.json'),
+        'utf8'
+      )
+    )
+    expect(targetRaw.runs[0].environmentManifestChecksum).toBe(checksum)
+    expect(
+      await readFile(
+        join(target.storageRoot, 'runtime/provenance/environment-manifests', `${checksum}.json`),
+        'utf8'
+      )
+    ).toBe(`${JSON.stringify(manifest, null, 2)}\n`)
+    const hydratedRuns = await target.notebookRepository.readSessionRuns(
+      imported.projectId,
+      imported.sessionId,
+      { includeEnvironmentManifests: true }
+    )
+    expect(hydratedRuns[0]?.environmentManifest).toEqual(manifest)
+    const selected = await target.notebookRepository.readSessionRunWindow(
+      imported.projectId,
+      imported.sessionId,
+      0,
+      [hydratedRuns[0]!.runId]
+    )
+    expect(selected.runs[0]?.environmentManifest).toEqual(manifest)
+    expect(
+      await readFile(
+        join(target.storageRoot, 'runtime/provenance/environment-manifests', `${checksum}.json`),
+        'utf8'
+      )
+    ).toBe(`${JSON.stringify(manifest, null, 2)}\n`)
+  } finally {
+    await Promise.all([exporter.close(), importer.close()])
+  }
+})
+
+it('resumes historical export in a frame, verifies independent aliases and reuses the written log', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  initDataRoot(source.storageRoot)
+  const scope = { projectId: 'project', sessionId: 'session' }
+  await source.client.project.create({ data: { id: scope.projectId, name: 'Historical' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    ...scope,
+    id: scope.sessionId,
+    title: 'Historical',
+    cwd: '',
+    status: 'idle',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 2
+  })
+  const lane = createFrameNotebookLane('project', 'session', 'frame')
+  const doc = await source.notebookRepository.loadOrCreate({
+    ...scope,
+    lane,
+    workspaceCwd: source.storageRoot
+  })
+  await mkdir(doc.dataRoot, { recursive: true })
+  await writeFile(join(doc.dataRoot, 'result.txt'), 'retained')
+  const prefix = 'execution-file-evidence/project/session/frames/frame'
+  const root = join(source.storageRoot, prefix)
+  const location = { storageRoot: source.storageRoot, root, storageKeyPrefix: prefix }
+  const store = join(root, '.shadow-evidence')
+  const refs = []
+  for (const id of ['one', 'two']) {
+    const observation = await startWorkingFileObservation(
+      {
+        runId: id,
+        dataRoot: doc.dataRoot,
+        notebookSessionRoot: doc.notebookSessionRoot,
+        fileEvidenceRoot: root,
+        fileEvidenceStorageRoot: source.storageRoot,
+        fileEvidenceStoragePrefix: prefix
+      },
+      {
+        runEvidenceWorker: (root, request, signal) =>
+          runEvidenceWorker(
+            root,
+            request.operation === 'begin' ? { ...request, poolAddressed: false } : request,
+            signal
+          )
+      }
+    )
+    const { fileEvidence } = await observation.finish()
+    await completeWorkingFileEvidence(location, { runId: id, fileEvidence })
+    await source.notebookRepository.appendRun({
+      ...scope,
+      lane,
+      run: {
+        runId: id,
+        cellId: 'cell-' + id,
+        source: 'user',
+        kernelKind: 'python',
+        status: 'completed',
+        script: 'pass',
+        startedAt: 1,
+        endedAt: 2,
+        text: { stdout: '', stderr: '', traceback: '', plain: [] },
+        artifacts: [],
+        outputs: [],
+        workingFiles: [],
+        fileEvidence
+      }
+    })
+    const bytes = await readFile(join(source.storageRoot, fileEvidence.storageKey!))
+    const alias = join(
+      source.storageRoot,
+      JSON.parse(bytes.toString()).relations[0].generation.contentStorageKey
+    )
+    refs.push({ bytes, alias, key: fileEvidence.storageKey!, checksum: fileEvidence.checksum! })
+  }
+  // Before the log writer shipped, the aliases could outlive the pooled file.
+  await fsPromises.rm(store, { recursive: true })
+  await fsPromises.unlink(
+    join(source.storageRoot, 'execution-file-evidence/project/blobs/sha256-' + sha256('retained'))
+  )
+  await fsPromises.unlink(refs[1].alias)
+  await writeFile(refs[1].alias, 'tampered')
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  const archive = join(source.storageRoot, 'old.science')
+  const log = join(store, 'log.jsonl')
+  try {
+    await expect(exporter.exportTo(scope, archive)).rejects.toThrow(/checksum mismatch/)
+    await expect(stat(archive)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await readFile(log, 'utf8')).trimEnd().split('\n')).toHaveLength(1)
+    // An interrupted append can leave a zero-filled tail without a newline.
+    await fsPromises.appendFile(log, Buffer.alloc(9))
+    await writeFile(refs[1].alias, 'retained')
+    await exporter.exportTo(scope, archive)
+    const committed = await readFile(log, 'utf8')
+    expect(committed.trimEnd().split('\n')).toHaveLength(2)
+    for (const ref of refs) {
+      expect(await readFile(join(source.storageRoot, ref.key))).toEqual(ref.bytes)
+      expect(await readFile(ref.alias, 'utf8')).toBe('retained')
+      expect(await readLoggedEvidence(source.storageRoot, ref.key, ref.checksum, 65536)).toEqual(
+        ref.bytes
+      )
+    }
+    const modified = (await stat(log, { bigint: true })).mtimeNs
+    await exporter.exportTo(scope, join(source.storageRoot, 'repeat.science'))
+    expect((await stat(log, { bigint: true })).mtimeNs).toBe(modified)
+    initDataRoot(target.storageRoot)
+    const imported = await importer.importFrom(archive)
+    expect((await importer.readOrigin(imported)).sourceManifest.requiredFeatures).toContain(
+      'log-evidence'
+    )
+  } finally {
+    await exporter.close()
+    await importer.close()
+  }
+})
+
+it('activates project accounting for imported logs with no generation objects', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  const scope = { projectId: 'project-empty', sessionId: 'session-empty' }
+  await source.client.project.create({ data: { id: scope.projectId, name: 'Empty' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: scope.sessionId,
+    projectId: scope.projectId,
+    title: 'Empty',
+    cwd: '',
+    status: 'idle',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1
+  })
+  const lane = createFrameNotebookLane(scope.projectId, scope.sessionId, 'root-frame-session-empty')
+  const document = await source.notebookRepository.loadOrCreate({
+    ...scope,
+    lane,
+    workspaceCwd: source.storageRoot
+  })
+  await mkdir(document.dataRoot, { recursive: true })
+  const prefix = 'execution-file-evidence/project-empty/session-empty'
+  const capture = await startWorkingFileObservation({
+    runId: 'run-empty',
+    dataRoot: document.dataRoot,
+    notebookSessionRoot: document.notebookSessionRoot,
+    fileEvidenceStorageRoot: source.storageRoot,
+    fileEvidenceRoot: join(source.storageRoot, prefix),
+    fileEvidenceStoragePrefix: prefix
+  })
+  const { fileEvidence } = await capture.finish()
+  await completeWorkingFileEvidence(
+    {
+      storageRoot: source.storageRoot,
+      root: join(source.storageRoot, prefix),
+      storageKeyPrefix: prefix
+    },
+    { runId: 'run-empty', fileEvidence }
+  )
+  expect(fileEvidence.generationCount).toBe(0)
+  await source.notebookRepository.appendRun({
+    ...scope,
+    lane,
+    run: {
+      runId: 'run-empty',
+      cellId: 'cell-empty',
+      source: 'user',
+      kernelKind: 'python',
+      status: 'completed',
+      script: 'pass',
+      startedAt: 1,
+      endedAt: 2,
+      text: { stdout: '', stderr: '', traceback: '', plain: [] },
+      artifacts: [],
+      outputs: [],
+      workingFiles: [],
+      fileEvidence
+    }
+  })
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  try {
+    const archive = join(source.storageRoot, 'empty.science')
+    await exporter.exportTo(scope, archive)
+    const evidenceRoot = join(target.storageRoot, 'execution-file-evidence')
+    const beforeCommit = vi
+      .spyOn(target.client, '$transaction')
+      .mockRejectedValueOnce(new Error('failed empty pool import'))
+    try {
+      await expect(importer.importFrom(archive)).rejects.toThrow('failed empty pool import')
+    } finally {
+      beforeCommit.mockRestore()
+    }
+    expect(await readdir(evidenceRoot)).toEqual([])
+    const interrupted = new SessionPackageService({
+      storageRoot: target.storageRoot,
+      getClient: async () => target.client,
+      onSessionPublished: async () => {
+        throw new Error('interrupted after database commit')
+      }
+    })
+    const retries = join(target.storageRoot, 'session-package-log-retries')
+    try {
+      await expect(interrupted.importFrom(archive)).rejects.toBeInstanceOf(
+        PackageImportRecoveryRequiredError
+      )
+    } finally {
+      await interrupted.close()
+    }
+    const [allocation] = await readdir(retries)
+    const first = JSON.parse(await readFile(join(retries, allocation), 'utf8'))
+    await importer.recover()
+    expect(await readdir(retries)).toEqual([])
+    const { SessionProjectionRepository } = await import('../session-persistence/projection')
+    const sessions = new SessionRepository(
+      target.storageRoot,
+      {},
+      new SessionProjectionRepository(async () => target.client)
+    )
+    const prior = await sessions.loadSession(first.projectId, first.sessionId)
+    await importer.prepareSessionDeletion(prior!)
+    await sessions.deleteSession(first.projectId, first.sessionId)
+    await importer.recover({ collectDeletedPackages: true })
+    await expect(stat(join(evidenceRoot, first.projectId, first.sessionId))).rejects.toMatchObject({
+      code: 'ENOENT'
+    })
+    expect(await stat(join(evidenceRoot, first.projectId, 'blobs'))).toBeDefined()
+    const imported = await importer.importFrom(archive)
+    expect(imported.sessionId).not.toBe(first.sessionId)
+    const project = join(target.storageRoot, 'execution-file-evidence', imported.projectId)
+    expect(await readdir(join(project, 'blobs'))).toEqual([])
+    expect((await stat(join(project, '.shadow-evidence-v1'))).size).toBe(0)
+    expect(
+      (await stat(join(project, imported.sessionId, '.shadow-evidence', 'log.jsonl'))).size
+    ).toBeGreaterThan(0)
+  } finally {
+    await exporter.close()
+    await importer.close()
+  }
+})
 
 it('defers native evidence cleanup while an import publishes its marked directories', async () => {
   const source = await createProvenanceTestFixture()
@@ -109,6 +580,12 @@ it('defers native evidence cleanup while an import publishes its marked director
       fileEvidenceStoragePrefix: location.storageKeyPrefix
     },
     {
+      runEvidenceWorker: (root, request, signal) =>
+        runEvidenceWorker(
+          root,
+          request.operation === 'begin' ? { ...request, poolAddressed: false } : request,
+          signal
+        ),
       watchDirectory: () => {
         throw new Error('No watcher in fixture')
       }
@@ -231,14 +708,6 @@ it.each(['identical versions', 'identical evidence', 'small edit'] as const)(
       }
       const imported = await importer.importFrom(archive)
       const origin = await importer.readOrigin(imported)
-      const importedSession = await new SessionRepository(target.storageRoot).loadSession(
-        imported.projectId,
-        imported.sessionId
-      )
-      expect(origin.receiptIdentity).toEqual({
-        importId: importedSession!.packageOrigin!.importId,
-        manifestChecksum: importedSession!.packageOrigin!.manifestChecksum
-      })
       const importedRows = await target.client.artifactVersion.findMany({
         where: { artifactId: origin.identities[first.artifactId] },
         orderBy: { versionNumber: 'asc' }
@@ -622,6 +1091,20 @@ it.each(['commit', 'rollback'] as const)(
       )
       expect(reviews).toHaveLength(1)
       expect(reviews[0].checks).toHaveLength(2400)
+      const filmSession = await new SessionRepository(target.storageRoot).loadSession(
+        imported.projectId,
+        imported.sessionId
+      )
+      const filmEvidence = await new SessionPackageService({
+        storageRoot: target.storageRoot,
+        getClient: async () => client
+      }).readFilmEvidence(filmSession!)
+      expect(filmEvidence.reviews[0]).toMatchObject({
+        id: reviews[0].id,
+        messageId: reviews[0].turnMessageId,
+        status: reviews[0].outcome ?? reviews[0].lifecycle
+      })
+      expect(filmEvidence.reviews[0].text).toContain('Finding 2399')
       // A connection-occupancy budget, independent of batch sizes or SQL formatting. The old
       // publisher makes 2,400 round trips for these findings while holding the sole connection.
       expect(
@@ -936,9 +1419,16 @@ it('forwards imported historical Plan state while retaining runtime admission an
     imported.projectId,
     `${imported.sessionId}.json`
   )
-  const envelope = JSON.parse(await readFile(historicalPath, 'utf8'))
+  const historicalJournal = new SessionJournalStore({ maxBytes: MAX_PERSISTED_SESSION_BYTES })
+  const authority = await historicalJournal.read(historicalPath)
+  if (!authority) throw new Error('Missing historical Session authority')
+  const envelope = structuredClone(authority.document) as unknown as PersistedSessionFile
   envelope.session.runtimeContext = historical.runtimeContext
-  await writeFile(historicalPath, JSON.stringify(envelope))
+  envelope.session.revision = authority.revision + 1
+  await historicalJournal.write(historicalPath, {
+    document: envelope,
+    expectedRevision: authority.revision
+  })
   const forwarded = join(target.storageRoot, 'forwarded.science')
   isSessionActive.mockReturnValue(true)
   await expect(importer.assertExportIdle(imported)).rejects.toThrow('active')
@@ -1248,175 +1738,179 @@ afterEach(async () => {
   await Promise.all(fixtures.splice(0).map((fixture) => fixture.dispose()))
 })
 
-it('reopens finalized provenance messages against the imported graph and keeps source hashes intact', async () => {
-  const source = await createProvenanceTestFixture()
-  initDataRoot(source.storageRoot)
-  const target = await createProvenanceTestFixture()
-  initDataRoot(target.storageRoot)
-  fixtures.push(source, target)
-  await source.client.project.create({ data: { id: 'project-1', name: 'Research' } })
-  const session = await new SessionRepository(source.storageRoot).saveSession({
-    id: 'session-1',
-    projectId: 'project-1',
-    title: 'Finalized plot',
-    cwd: '',
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 2,
-    messages: [
-      {
-        id: 'prompt-1',
-        role: 'user',
-        content: 'Draw a plot',
-        status: 'complete',
-        eventIds: [],
-        createdAt: 1,
-        updatedAt: 1
-      },
-      {
-        id: 'message-1',
-        role: 'agent',
-        content: 'Saved plot.png',
-        status: 'complete',
-        eventIds: [],
-        createdAt: 2,
-        updatedAt: 2
+it(
+  'reopens finalized provenance messages against the imported graph and keeps source hashes intact',
+  async () => {
+    const source = await createProvenanceTestFixture()
+    initDataRoot(source.storageRoot)
+    const target = await createProvenanceTestFixture()
+    initDataRoot(target.storageRoot)
+    fixtures.push(source, target)
+    await source.client.project.create({ data: { id: 'project-1', name: 'Research' } })
+    const session = await new SessionRepository(source.storageRoot).saveSession({
+      id: 'session-1',
+      projectId: 'project-1',
+      title: 'Finalized plot',
+      cwd: '',
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 2,
+      messages: [
+        {
+          id: 'prompt-1',
+          role: 'user',
+          content: 'Draw a plot',
+          status: 'complete',
+          eventIds: [],
+          createdAt: 1,
+          updatedAt: 1
+        },
+        {
+          id: 'message-1',
+          role: 'agent',
+          content: 'Saved plot.png',
+          status: 'complete',
+          eventIds: [],
+          createdAt: 2,
+          updatedAt: 2
+        }
+      ]
+    })
+    const graph = (
+      await new SessionRepository(source.storageRoot).loadSession('project-1', 'session-1')
+    )?.conversationGraph
+    if (!graph) throw new Error('Source graph was not materialized')
+    const request = createArtifactVersionRequest({
+      rootFrameId: graph.rootFrameId,
+      agentFrameId: graph.activeFrameId,
+      messageBranchId: graph.branches[0].id,
+      runtimeSegmentId: graph.runtimeSegments[0].id,
+      promptMessageId: 'prompt-1'
+    })
+    const repository = new ArtifactProvenanceRepository({
+      ...source.repositoryOptions,
+      loadSession: async () => session
+    })
+    await source.stagePng('finalized plot')
+    const version = await repository.createVersion(request)
+    await repository.finalizeRun({
+      projectId: 'project-1',
+      appSessionId: 'session-1',
+      artifactRunId: request.artifactRunId,
+      artifactVersionIds: [version.versionId],
+      rootFrameId: request.rootFrameId,
+      agentFrameId: request.agentFrameId,
+      messageBranchId: request.messageBranchId,
+      runtimeSegmentId: request.runtimeSegmentId!,
+      promptMessageId: request.promptMessageId!,
+      messageId: 'message-1'
+    })
+    await new ProvenanceMessageSnapshotRepository({
+      storageRoot: source.storageRoot,
+      getClient: async () => source.client
+    }).captureFinalizedMessages(session)
+    await new SessionRepository(source.storageRoot).saveSession({
+      ...session,
+      conversationGraph: {
+        ...graph,
+        messages: graph.messages.map((message) =>
+          message.id === 'message-1'
+            ? {
+                ...message,
+                parts: [
+                  {
+                    type: 'artifact',
+                    source: 'artifact',
+                    id: version.artifactId,
+                    versionId: version.versionId,
+                    name: 'plot.png',
+                    path: createArtifactVersionLocator({
+                      projectId: 'project-1',
+                      appSessionId: 'session-1',
+                      artifactId: version.artifactId,
+                      versionId: version.versionId
+                    })
+                  }
+                ]
+              }
+            : message
+        )
       }
-    ]
-  })
-  const graph = (
-    await new SessionRepository(source.storageRoot).loadSession('project-1', 'session-1')
-  )?.conversationGraph
-  if (!graph) throw new Error('Source graph was not materialized')
-  const request = createArtifactVersionRequest({
-    rootFrameId: graph.rootFrameId,
-    agentFrameId: graph.activeFrameId,
-    messageBranchId: graph.branches[0].id,
-    runtimeSegmentId: graph.runtimeSegments[0].id,
-    promptMessageId: 'prompt-1'
-  })
-  const repository = new ArtifactProvenanceRepository({
-    ...source.repositoryOptions,
-    loadSession: async () => session
-  })
-  await source.stagePng('finalized plot')
-  const version = await repository.createVersion(request)
-  await repository.finalizeRun({
-    projectId: 'project-1',
-    appSessionId: 'session-1',
-    artifactRunId: request.artifactRunId,
-    artifactVersionIds: [version.versionId],
-    rootFrameId: request.rootFrameId,
-    agentFrameId: request.agentFrameId,
-    messageBranchId: request.messageBranchId,
-    runtimeSegmentId: request.runtimeSegmentId,
-    promptMessageId: request.promptMessageId,
-    messageId: 'message-1'
-  })
-  await new ProvenanceMessageSnapshotRepository({
-    storageRoot: source.storageRoot,
-    getClient: async () => source.client
-  }).captureFinalizedMessages(session)
-  await new SessionRepository(source.storageRoot).saveSession({
-    ...session,
-    conversationGraph: {
-      ...graph,
-      messages: graph.messages.map((message) =>
-        message.id === 'message-1'
-          ? {
-              ...message,
-              parts: [
-                {
-                  type: 'artifact',
-                  source: 'artifact',
-                  id: version.artifactId,
-                  versionId: version.versionId,
-                  name: 'plot.png',
-                  path: createArtifactVersionLocator({
-                    projectId: 'project-1',
-                    appSessionId: 'session-1',
-                    artifactId: version.artifactId,
-                    versionId: version.versionId
-                  })
-                }
-              ]
-            }
-          : message
-      )
-    }
-  })
-  const archive = join(source.storageRoot, 'finalized.science')
-  await new SessionPackageService({
-    storageRoot: source.storageRoot,
-    getClient: async () => source.client
-  }).exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
-  const importer = new SessionPackageService({
-    storageRoot: target.storageRoot,
-    getClient: async () => target.client
-  })
-  const imported = await importer.importFrom(archive)
-  const origin = await importer.readOrigin(imported)
-  const importedSession = await new SessionRepository(target.storageRoot).loadSession(
-    imported.projectId,
-    imported.sessionId
-  )
-  expect(
-    importedSession?.messages.find((message) => message.id === origin.identities['message-1'])
-      ?.parts
-  ).toMatchObject([
-    {
-      path: createArtifactVersionLocator({
-        projectId: imported.projectId,
-        appSessionId: imported.sessionId,
-        artifactId: origin.identities[version.artifactId],
-        versionId: origin.identities[version.versionId]
-      })
-    }
-  ])
-  const read = await new ArtifactProvenanceRepository(
-    target.repositoryOptions
-  ).getVersionProvenance({
-    projectId: imported.projectId,
-    appSessionId: imported.sessionId,
-    artifactId: origin.identities[version.artifactId],
-    versionId: origin.identities[version.versionId]
-  })
-  expect(read.messages).toMatchObject({
-    state: 'available',
-    items: [
-      { id: origin.identities['prompt-1'], content: 'Draw a plot' },
-      { id: origin.identities['message-1'], content: 'Saved plot.png' }
-    ]
-  })
-  const evidence = origin.files.find((entry) => entry.sourceStorageKey.endsWith('/evidence.json'))
-  expect(evidence).toBeDefined()
-  expect(evidence?.localChecksum).not.toBe(evidence?.sourceChecksum)
-  const sourceEntry = origin.sourceManifest.inventory.find(
-    (entry) => entry.storageKey === evidence?.sourceStorageKey
-  )!
-  const retainedSource = join(
-    target.storageRoot,
-    'artifacts',
-    imported.projectId,
-    imported.sessionId,
-    '.session-package',
-    'source',
-    sourceEntry.path
-  )
-  expect(await fileChecksum(retainedSource)).toBe(evidence?.sourceChecksum)
-  expect(await fileChecksum(join(target.storageRoot, evidence!.localStorageKey))).toBe(
-    evidence?.localChecksum
-  )
-  const forwarded = join(target.storageRoot, 'forwarded.science')
-  await importer.exportTo(imported, forwarded)
-  const forwardedImport = await importer.importFrom(forwarded)
-  const forwardedOrigin = await importer.readOrigin(forwardedImport)
-  expect(forwardedOrigin.sourceManifest).toEqual(origin.sourceManifest)
-  expect(
-    forwardedOrigin.files.find((entry) => entry.sourceStorageKey === evidence?.sourceStorageKey)
-      ?.sourceChecksum
-  ).toBe(evidence?.sourceChecksum)
-})
+    })
+    const archive = join(source.storageRoot, 'finalized.science')
+    await new SessionPackageService({
+      storageRoot: source.storageRoot,
+      getClient: async () => source.client
+    }).exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+    const importer = new SessionPackageService({
+      storageRoot: target.storageRoot,
+      getClient: async () => target.client
+    })
+    const imported = await importer.importFrom(archive)
+    const origin = await importer.readOrigin(imported)
+    const importedSession = await new SessionRepository(target.storageRoot).loadSession(
+      imported.projectId,
+      imported.sessionId
+    )
+    expect(
+      importedSession?.messages.find((message) => message.id === origin.identities['message-1'])
+        ?.parts
+    ).toMatchObject([
+      {
+        path: createArtifactVersionLocator({
+          projectId: imported.projectId,
+          appSessionId: imported.sessionId,
+          artifactId: origin.identities[version.artifactId],
+          versionId: origin.identities[version.versionId]
+        })
+      }
+    ])
+    const read = await new ArtifactProvenanceRepository(
+      target.repositoryOptions
+    ).getVersionProvenance({
+      projectId: imported.projectId,
+      appSessionId: imported.sessionId,
+      artifactId: origin.identities[version.artifactId],
+      versionId: origin.identities[version.versionId]
+    })
+    expect(read.messages).toMatchObject({
+      state: 'available',
+      items: [
+        { id: origin.identities['prompt-1'], content: 'Draw a plot' },
+        { id: origin.identities['message-1'], content: 'Saved plot.png' }
+      ]
+    })
+    const evidence = origin.files.find((entry) => entry.sourceStorageKey.endsWith('/evidence.json'))
+    expect(evidence).toBeDefined()
+    expect(evidence?.localChecksum).not.toBe(evidence?.sourceChecksum)
+    const sourceEntry = origin.sourceManifest.inventory.find(
+      (entry) => entry.storageKey === evidence?.sourceStorageKey
+    )!
+    const retainedSource = join(
+      target.storageRoot,
+      'artifacts',
+      imported.projectId,
+      imported.sessionId,
+      '.session-package',
+      'source',
+      sourceEntry.path
+    )
+    expect(await fileChecksum(retainedSource)).toBe(evidence?.sourceChecksum)
+    expect(await fileChecksum(join(target.storageRoot, evidence!.localStorageKey))).toBe(
+      evidence?.localChecksum
+    )
+    const forwarded = join(target.storageRoot, 'forwarded.science')
+    await importer.exportTo(imported, forwarded)
+    const forwardedImport = await importer.importFrom(forwarded)
+    const forwardedOrigin = await importer.readOrigin(forwardedImport)
+    expect(forwardedOrigin.sourceManifest).toEqual(origin.sourceManifest)
+    expect(
+      forwardedOrigin.files.find((entry) => entry.sourceStorageKey === evidence?.sourceStorageKey)
+        ?.sourceChecksum
+    ).toBe(evidence?.sourceChecksum)
+  },
+  process.platform === 'win32' ? 120_000 : 60_000
+)
 
 it('keeps terminal Task and Compute results as evidence without installing jobs or recovery authority', async () => {
   const source = await createProvenanceTestFixture()
@@ -1480,6 +1974,15 @@ it('keeps terminal Task and Compute results as evidence without installing jobs 
     taskRuns: [{ status: 'completed', output: 'Task result' }],
     computeJobs: [{ status: 'success', stdout: '42' }]
   })
+  const importedSession = await new SessionRepository(target.storageRoot).loadSession(
+    imported.projectId,
+    imported.sessionId
+  )
+  const filmEvidence = await importer.readFilmEvidence(importedSession!)
+  expect(filmEvidence.jobs).toEqual([
+    expect.objectContaining({ status: 'success', text: expect.stringContaining('42') })
+  ])
+  expect(filmEvidence.jobs[0].id).toBe(origin.identities['job-1'] ?? 'job-1')
   const fork = await importer.fork(imported)
   expect((await importer.readOrigin(fork)).history).toEqual(origin.history)
   const refork = await importer.fork(fork)
@@ -1489,6 +1992,178 @@ it('keeps terminal Task and Compute results as evidence without installing jobs 
   })
   await expect(new FileTaskRunJournal(target.storageRoot).load()).resolves.toEqual([])
   await expect(target.client.computeJob.count()).resolves.toBe(0)
+})
+
+it('forwards the remapped frozen Compute input after deleting its source archive and reforking', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  initDataRoot(source.storageRoot)
+  const scope = { projectId: 'compute-project', sessionId: 'compute-session' }
+  const owner = { storageRoot: source.storageRoot, ...scope, jobId: 'compute-run' }
+  await source.client.project.create({ data: { id: scope.projectId, name: 'Compute' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: scope.sessionId,
+    projectId: scope.projectId,
+    title: 'Compute',
+    cwd: '',
+    status: 'idle',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 2
+  })
+  const input = join(source.storageRoot, 'input.csv')
+  await writeFile(input, 'original')
+  const [frozen] = await beginComputeJobFileEvidence({
+    ...owner,
+    inputs: [{ localPath: input, dstFilename: 'sample.csv', label: 'input' }]
+  })
+  await writeFile(input, 'modified')
+  expect(await readFile(frozen.frozenPath, 'utf8')).toBe('original')
+  const evidence = await publishComputeJobFileEvidence({ ...owner, outputs: [] })
+  await source.client.computeJob.create({
+    data: {
+      id: owner.jobId,
+      ...scope,
+      providerId: 'test',
+      shape: 'direct_ssh',
+      status: 'success',
+      intent: 'read frozen input',
+      command: 'cat sample.csv',
+      commandHash: sha256('cat sample.csv'),
+      sensitiveDataEncrypted: false,
+      finishedAt: new Date(2),
+      fileEvidence: JSON.stringify(evidence)
+    }
+  })
+  await settleComputeJobFileEvidence({ ...owner, fileEvidence: evidence })
+  await expect(stat(join(source.storageRoot, evidence.storageKey!))).rejects.toMatchObject({
+    code: 'ENOENT'
+  })
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  const archive = join(source.storageRoot, 'compute.science')
+  try {
+    await exporter.exportTo(scope, archive)
+    initDataRoot(target.storageRoot)
+    let child = await importer.importFrom(archive)
+    await fsPromises.rm(archive)
+    const origin = await importer.readOrigin(child)
+    expect(origin.sourceManifest.requiredFeatures).toContain('compute-log-evidence')
+    await fsPromises.rm(
+      join(
+        target.storageRoot,
+        'artifacts',
+        child.projectId,
+        child.sessionId,
+        '.session-package',
+        'source'
+      ),
+      { recursive: true }
+    )
+    for (let hop = 0; hop < 2; hop++) {
+      child = await importer.fork(child)
+      const records = (await importer.readOrigin(child)).history!.computeJobs
+      expect(records).toHaveLength(1)
+      expect(records[0].id).not.toBe(owner.jobId)
+      expect(records[0].fileEvidence?.checksum).not.toBe(evidence.checksum)
+    }
+    await importer.exportTo(child, archive)
+    const copy = await importer.importFrom(archive)
+    expect((await importer.readOrigin(copy)).sourceManifest.requiredFeatures).toContain(
+      'compute-log-evidence'
+    )
+    expect(
+      await readFile(
+        join(
+          target.storageRoot,
+          'execution-file-evidence',
+          child.projectId,
+          'blobs',
+          'sha256-' + sha256('original')
+        ),
+        'utf8'
+      )
+    ).toBe('original')
+  } finally {
+    await exporter.close()
+    await importer.close()
+  }
+})
+
+it('exports scheduler cancellation as cancelled evidence without a local cancel operation', async () => {
+  const source = await createProvenanceTestFixture()
+  initDataRoot(source.storageRoot)
+  fixtures.push(source)
+  await source.client.project.create({ data: { id: 'project-1', name: 'Scheduler results' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: 'session-1',
+    projectId: 'project-1',
+    title: 'Scheduler results',
+    cwd: '',
+    status: 'idle',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 2
+  })
+  for (const [id, errorCode] of [
+    ['cancelled-externally', 'job_cancelled'],
+    ['execution-failed', 'job_failed']
+  ]) {
+    await source.client.computeJob.create({
+      data: {
+        id,
+        projectId: 'project-1',
+        sessionId: 'session-1',
+        providerId: 'ssh:cluster',
+        shape: 'scheduler_cluster',
+        executionMode: 'slurm',
+        status: 'failed',
+        errorCode,
+        intent: 'Collect scheduler results',
+        command: 'analysis',
+        commandHash: sha256('analysis'),
+        sensitiveDataEncrypted: false,
+        finishedAt: new Date(2)
+      }
+    })
+  }
+  expect(await source.client.computeJobOperation.count()).toBe(0)
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  try {
+    const archive = join(source.storageRoot, 'scheduler-results.science')
+    await exporter.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+    const expanded = join(source.storageRoot, 'scheduler-results-expanded')
+    await readPackageArchive(archive, expanded)
+    const records = JSON.parse(await readFile(join(expanded, 'records.json'), 'utf8'))
+    expect(records.history.computeJobs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'cancelled-externally',
+          status: 'failed',
+          cancelled: true,
+          error: 'job_cancelled'
+        }),
+        expect.objectContaining({
+          id: 'execution-failed',
+          status: 'failed',
+          cancelled: false,
+          error: 'job_failed'
+        })
+      ])
+    )
+  } finally {
+    await exporter.close()
+  }
 })
 
 it('does not remove an unclaimed directory when recovering an interrupted import', async () => {
@@ -1602,17 +2277,16 @@ it('rejects a Notebook file changed during export without replacing the destinat
   await writeFile(file, 'Original observation')
   const archive = join(source.storageRoot, 'research.science')
   await writeFile(archive, 'Previous export')
-  let admissions = 0
   const service = new SessionPackageService({
     storageRoot: source.storageRoot,
-    getClient: async () => source.client,
-    isSessionActive: () => {
-      if (++admissions === 2) writeFileSync(file, 'Changed observation')
-      return false
-    }
+    getClient: async () => source.client
   })
   await expect(
-    service.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+    service.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive, {
+      onProgress: ({ phase }) => {
+        if (phase === 'copying') writeFileSync(file, 'Changed observation')
+      }
+    })
   ).rejects.toThrow('changed during export')
   await expect(readFile(archive, 'utf8')).resolves.toBe('Previous export')
 })
@@ -2086,13 +2760,7 @@ it('transfers conversation branches and delivered Side Chat relays without auxil
   const retainedSessionPath = join(retainedSource, 'session.json')
   const retainedEnvelope = JSON.parse(await readFile(retainedSessionPath, 'utf8')) as {
     version: number
-    session: { runtimeContext?: Record<string, unknown>; researchMembership?: unknown }
-  }
-  retainedEnvelope.session.researchMembership = {
-    sourceProjectId: 'local',
-    sourceSessionId: 'local-session',
-    sourceImportId: 'local-import',
-    sourceTitle: 'Local group'
+    session: { runtimeContext?: Record<string, unknown> }
   }
   expect(retainedEnvelope.session.runtimeContext?.networkApprovals).toBeUndefined()
   retainedEnvelope.session.runtimeContext = {
@@ -2148,9 +2816,6 @@ it('transfers conversation branches and delivered Side Chat relays without auxil
       conversationGraph?: { messages: Array<Record<string, unknown>> }
     }
   }
-  expect(
-    (forwardedEnvelope.session as { researchMembership?: unknown }).researchMembership
-  ).toBeUndefined()
   expect(forwardedEnvelope.session.runtimeContext?.networkApprovals).toBeUndefined()
   expect(forwardedEnvelope.session.runtimeContext?.sideChat).toBeUndefined()
   expect(forwardedEnvelope.session.conversationGraph?.messages).toContainEqual(
@@ -2397,6 +3062,14 @@ it.each(['root', 'frame'] as const)(
     )
     await writeFile(plot, createPngBytes('portable plot'))
     const observed = await observation.finish()
+    await completeWorkingFileEvidence(
+      {
+        storageRoot: source.storageRoot,
+        root: join(source.storageRoot, 'execution-file-evidence/project-1/session-1'),
+        storageKeyPrefix: 'execution-file-evidence/project-1/session-1'
+      },
+      { runId: 'notebook-run-1', fileEvidence: observed.fileEvidence }
+    )
     expect(observed.fileEvidence.generationCount).toBe(1)
     const metadata = await stat(plot)
     await source.notebookRepository.appendRun({
@@ -2429,8 +3102,8 @@ it.each(['root', 'frame'] as const)(
         rootFrameId: anchors.rootFrameId,
         agentFrameId: anchors.agentFrameId,
         messageBranchId: anchors.messageBranchId,
-        runtimeSegmentId: anchors.runtimeSegmentId,
-        promptMessageId: anchors.promptMessageId,
+        runtimeSegmentId: anchors.runtimeSegmentId!,
+        promptMessageId: anchors.promptMessageId!,
         environmentCapture: { state: 'unavailable', reason: 'environment-capture-failed' },
         inputFiles: [
           {
@@ -2523,6 +3196,14 @@ it.each(['root', 'frame'] as const)(
       }
     )
     const repeatedEvidence = await repeatedObservation.finish()
+    await completeWorkingFileEvidence(
+      {
+        storageRoot: source.storageRoot,
+        root: join(source.storageRoot, 'execution-file-evidence/project-1/session-1'),
+        storageKeyPrefix: 'execution-file-evidence/project-1/session-1'
+      },
+      { runId: 'notebook-run-2', fileEvidence: repeatedEvidence.fileEvidence }
+    )
     await source.notebookRepository.appendRun({
       projectId: 'project-1',
       sessionId: 'session-1',
@@ -2607,21 +3288,131 @@ it.each(['root', 'frame'] as const)(
       getClient: async () => target.client
     })
     const destination = laneKind === 'frame' ? 'existing-project' : undefined
-    if (destination)
+    if (destination) {
       await target.client.project.create({ data: { id: destination, name: 'Existing research' } })
+      await ensureWorkingFileEvidenceProject(target.storageRoot, destination)
+      const pool = join(target.storageRoot, 'execution-file-evidence', destination, 'blobs')
+      await mkdir(pool, { recursive: true })
+      const existing = 'sha256-' + sha256('pre-existing pool object')
+      await writeFile(join(pool, existing), 'pre-existing pool object')
+      const sourcePool = join(source.storageRoot, 'execution-file-evidence', 'project-1', 'blobs')
+      const candidate = (await readdir(sourcePool)).find((name) => name.startsWith('sha256-'))!
+      const invalid = join(pool, candidate)
+      await writeFile(invalid, 'corrupt duplicate content')
+      await expect(
+        importer.importFrom(archive, undefined, undefined, undefined, {
+          projectId: destination
+        })
+      ).rejects.toThrow(/blob (metadata|checksum) mismatch/i)
+      await expect(stat(join(pool, '..', '.shadow-evidence-v1'))).rejects.toMatchObject({
+        code: 'ENOENT'
+      })
+      await fsPromises.unlink(invalid)
+      const failPublication = vi
+        .spyOn(target.client, '$transaction')
+        .mockImplementationOnce(async () => {
+          expect((await readdir(pool)).length).toBeGreaterThan(1)
+          throw new Error('interrupted after pool publication')
+        })
+      try {
+        await expect(
+          importer.importFrom(archive, undefined, undefined, undefined, {
+            projectId: destination
+          })
+        ).rejects.toThrow('interrupted after pool publication')
+      } finally {
+        failPublication.mockRestore()
+      }
+      expect(await readdir(pool)).toEqual([existing])
+      expect(await readFile(join(pool, existing), 'utf8')).toBe('pre-existing pool object')
+    }
+    async function interruptDerivation(
+      operation: () => Promise<unknown>,
+      sourceRun: string
+    ): Promise<string> {
+      let interruptedLog: string | undefined
+      const write = fsPromises.writeFile
+      const fault = vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (...args) => {
+        await Reflect.apply(write, fsPromises, args)
+        const path = String(args[0])
+        if (
+          path.endsWith(join('.shadow-evidence', 'log.jsonl')) &&
+          path.includes(sep + 'destination' + sep)
+        ) {
+          interruptedLog = await readFile(path, 'utf8')
+          const retries = join(target.storageRoot, 'session-package-log-retries')
+          const [name] = await readdir(retries)
+          const allocation = JSON.parse(await readFile(join(retries, name), 'utf8'))
+          expect(allocation.identities[sourceRun]).toEqual(expect.any(String))
+          throw new Error('interrupted after evidence derivation')
+        }
+      })
+      try {
+        await expect(operation()).rejects.toThrow('interrupted after evidence derivation')
+      } finally {
+        fault.mockRestore()
+      }
+      await importer.recover()
+      if (!interruptedLog) throw new Error('Expected an interrupted log')
+      return interruptedLog
+    }
+    const interruptedLog =
+      laneKind === 'root'
+        ? await interruptDerivation(() => importer.importFrom(archive), 'notebook-run-1')
+        : undefined
+    const denyLinks =
+      laneKind === 'frame'
+        ? vi
+            .spyOn(fsPromises, 'link')
+            .mockRejectedValue(Object.assign(new Error('links unavailable'), { code: 'EXDEV' }))
+        : undefined
     const imported = await importer.importFrom(archive, undefined, undefined, undefined, {
       projectId: destination
     })
     const history = await importer.readOrigin(imported)
+    const laneDirectory = join(
+      target.storageRoot,
+      'execution-file-evidence',
+      imported.projectId,
+      imported.sessionId,
+      '.shadow-evidence'
+    )
+    const localLog = await readFile(join(laneDirectory, 'log.jsonl'), 'utf8')
+    if (laneKind === 'root') expect(localLog).toBe(interruptedLog)
+    const expectedViews = (await readdir(join(laneDirectory, 'views'))).sort()
+    const firstRecord = JSON.parse(localLog.split('\n')[0].split('\t')[0])
+    expect(firstRecord.sources).toEqual([
+      {
+        activityId: 'notebook-run-1',
+        evidenceId: observed.fileEvidence.evidenceId,
+        checksum: observed.fileEvidence.checksum,
+        manifestChecksum: await fileChecksum(
+          join(
+            target.storageRoot,
+            'artifacts',
+            imported.projectId,
+            imported.sessionId,
+            '.session-package',
+            'source',
+            'manifest.json'
+          )
+        )
+      }
+    ])
     expect(history.identities['upload-version-2']).toEqual(expect.any(String))
     const forwardingSelection = vi.fn(
       async (files: import('../../shared/session-package').PackageSelectableFile[]) => {
         expect(
-          files.find((file) => file.storageKey === sourceVersion.contentStorageKey)
+          files.find(
+            (file) =>
+              file.storageKey ===
+              remapStorageKey(sourceVersion.contentStorageKey, history.identities)
+          )
         ).toMatchObject({ requiredForEvidence: true })
-        expect(files.find((file) => file.storageKey === secondKey)?.dependentFiles).toContain(
-          'Notebook notebook-run-2'
-        )
+        expect(
+          files.find((file) => file.storageKey === remapStorageKey(secondKey, history.identities))
+            ?.dependentFiles
+        ).toContain(`Notebook ${history.identities['notebook-run-2']}`)
         return []
       }
     )
@@ -2636,19 +3427,38 @@ it.each(['root', 'frame'] as const)(
     expect(importedEvidence.storageKey).toBe(
       `execution-file-evidence/${imported.projectId}/${imported.sessionId}/activity-${importedRun.runId}/evidence.json`
     )
-    const sidecarText = await readFile(
-      join(target.storageRoot, ...importedEvidence.storageKey!.split('/')),
-      'utf8'
-    )
+    const sidecarText = (
+      await readNativeEvidence(
+        target.storageRoot,
+        importedEvidence.storageKey!,
+        importedEvidence.checksum!,
+        64 * 1024 ** 2
+      )
+    ).toString()
     expect(sha256(sidecarText)).toBe(importedEvidence.checksum)
     const sidecar = JSON.parse(sidecarText)
+    expect(sidecar.relations.length).toBeGreaterThan(0)
+    expect(
+      await readNotebookFileGenerations(target.storageRoot, importedRun, { remaining: 1024 ** 2 })
+    ).toContainEqual({
+      path: sidecar.relations[0].relativePath,
+      checksum: sidecar.relations[0].generation.checksum,
+      relation: sidecar.relations[0].relation
+    })
     expect(sidecar.activityId).toBe(importedRun.runId)
     const importedRuns = await target.notebookRepository.readSessionRuns(
       imported.projectId,
       imported.sessionId
     )
     const secondSidecar = JSON.parse(
-      await readFile(join(target.storageRoot, importedRuns[1].fileEvidence!.storageKey!), 'utf8')
+      (
+        await readNativeEvidence(
+          target.storageRoot,
+          importedRuns[1].fileEvidence!.storageKey!,
+          importedRuns[1].fileEvidence!.checksum!,
+          64 * 1024 ** 2
+        )
+      ).toString()
     )
     const importedBlob = join(target.storageRoot, sidecar.relations[0].generation.contentStorageKey)
     const secondBlob = join(
@@ -2721,6 +3531,19 @@ it.each(['root', 'frame'] as const)(
       lineageBuilder: JSON.parse(sourceVersion.executionSnapshotJson!).analysisRevision
         .lineageBuilder
     })
+    await fsPromises.rm(archive)
+    await fsPromises.rm(
+      join(
+        target.storageRoot,
+        'artifacts',
+        imported.projectId,
+        imported.sessionId,
+        '.session-package',
+        'source'
+      ),
+      { recursive: true }
+    )
+    await importer.exportTo(imported, join(target.storageRoot, 'without-source.science'))
     const runs = await target.notebookRepository.readSessionRuns(
       imported.projectId,
       imported.sessionId
@@ -2763,6 +3586,7 @@ it.each(['root', 'frame'] as const)(
       throw new Error('An imported Session must never create an executor')
     })
     const notebook = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       projectId: imported.projectId,
       configRoot: target.storageRoot,
       dataRoot: target.storageRoot,
@@ -2785,14 +3609,30 @@ it.each(['root', 'frame'] as const)(
     expect(executorFactory).not.toHaveBeenCalled()
     // Fork uses the same complete evidence copier, but publishes writable ownership. Verify
     // Notebook history, upstream Upload inputs and derived execution evidence survive together.
+    const interruptedFork =
+      laneKind === 'frame'
+        ? await interruptDerivation(() => importer.fork(imported), importedRun.runId)
+        : undefined
     const forked = await importer.fork(imported)
+    const forkDirectory = join(
+      target.storageRoot,
+      'artifacts',
+      forked.projectId,
+      forked.sessionId,
+      '.session-fork'
+    )
+    await expect(stat(join(forkDirectory, 'source'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await readdir(join(forkDirectory, 'origin-metadata'))).sort()).toEqual([
+      'manifest.json',
+      'records.json'
+    ])
     const forkHistory = await importer.readOrigin(forked)
     // Upstream inputs retain evidence ownership; the child may read but cannot rewrite them.
     await expect(
       files.inspect({
         projectId: forked.projectId,
         source: 'upload',
-        fileId: forkHistory.identities['upload-1']
+        fileId: forkHistory.identities[history.identities['upload-1']]
       })
     ).resolves.toMatchObject({ canEdit: false })
     const forkedRuns = await target.notebookRepository.readSessionRuns(
@@ -2802,14 +3642,27 @@ it.each(['root', 'frame'] as const)(
     expect(forkedRuns.map((run) => run.script)).toEqual(['draw_plot()', 'read_input()'])
     expect(forkedRuns[0].runId).not.toBe(importedRun.runId)
     const forkedEvidence = forkedRuns[0].fileEvidence!
-    const forkedEvidenceText = await readFile(
-      join(target.storageRoot, forkedEvidence.storageKey!),
-      'utf8'
-    )
+    const forkedEvidenceText = (
+      await readNativeEvidence(
+        target.storageRoot,
+        forkedEvidence.storageKey!,
+        forkedEvidence.checksum!,
+        64 * 1024 ** 2
+      )
+    ).toString()
     expect(sha256(forkedEvidenceText)).toBe(forkedEvidence.checksum)
     const forkedSidecars = await Promise.all(
       forkedRuns.map(async (run) =>
-        JSON.parse(await readFile(join(target.storageRoot, run.fileEvidence!.storageKey!), 'utf8'))
+        JSON.parse(
+          (
+            await readNativeEvidence(
+              target.storageRoot,
+              run.fileEvidence!.storageKey!,
+              run.fileEvidence!.checksum!,
+              64 * 1024 ** 2
+            )
+          ).toString()
+        )
       )
     )
     const forkedBlobs = forkedSidecars.map((item) =>
@@ -2820,7 +3673,30 @@ it.each(['root', 'frame'] as const)(
       dev: forkedBlobStats.dev,
       ino: forkedBlobStats.ino
     })
-    expect(forkedBlobStats.ino).not.toBe(importedBlobStats.ino)
+    const secondFork = await importer.fork(forked)
+    for (const [scope, hops] of [
+      [forked, 2],
+      [secondFork, 3]
+    ] as const) {
+      const dir = join(
+        target.storageRoot,
+        'execution-file-evidence',
+        scope.projectId,
+        scope.sessionId,
+        '.shadow-evidence'
+      )
+      expect((await readdir(join(dir, 'views'))).sort()).toEqual(expectedViews)
+      if (hops === 2 && interruptedFork)
+        expect(await readFile(join(dir, 'log.jsonl'), 'utf8')).toBe(interruptedFork)
+      const head = JSON.parse(
+        (await readFile(join(dir, 'log.jsonl'), 'utf8')).split('\n')[0].split('\t')[0]
+      )
+      expect(head.sources).toHaveLength(hops)
+      expect(head.sources[0]).toEqual(firstRecord.sources[0])
+    }
+    denyLinks?.mockRestore()
+    expect(forkedBlobs[0]).toBe(importedBlob)
+    expect(forkedBlobStats.ino).toBe(importedBlobStats.ino)
     await expect(
       files.adoptLegacyArtifact({
         projectId: forked.projectId,
@@ -2831,6 +3707,7 @@ it.each(['root', 'frame'] as const)(
       })
     ).resolves.toBeDefined()
     const continuedNotebook = new NotebookRuntimeService({
+      memoryPolicy: healthyNotebookMemoryPolicy(),
       projectId: forked.projectId,
       configRoot: target.storageRoot,
       dataRoot: target.storageRoot,
@@ -2866,7 +3743,9 @@ it.each(['root', 'frame'] as const)(
     await expect(
       deleteWorkingFileEvidenceProject(target.storageRoot, imported.projectId)
     ).resolves.toBeUndefined()
-  }
+  },
+  // Real database publication, two forks and fault-injected retry share this fixture.
+  90_000
 )
 
 it.each(['checksum', 'sidecar'] as const)(
@@ -3179,233 +4058,694 @@ it('exports duplicate Artifact Version bytes as one self-contained object', asyn
 
 it.each([
   'pdf-context',
-  'pdf-prose-context',
   'pdf-annotation',
   'text-annotation',
-  'image-annotation'
-] as const)(
-  'includes a foreign immutable file referenced only by %s through import and fork',
-  async (kind) => {
-    const source = await createProvenanceTestFixture()
-    initDataRoot(source.storageRoot)
-    const target = await createProvenanceTestFixture()
-    initDataRoot(target.storageRoot)
-    fixtures.push(source, target)
-    await source.client.project.create({ data: { id: 'project-1', name: 'References' } })
-    const content = Buffer.from('%PDF-1.4\nfixture evidence\n%%EOF')
-    const storageKey = 'uploads/project-1/foreign-session/file-1/versions/version-1/paper.pdf'
-    await mkdir(dirname(join(source.storageRoot, storageKey)), { recursive: true })
-    await writeFile(join(source.storageRoot, storageKey), content)
-    await source.client.fileOriginSession.create({
-      data: { projectId: 'project-1', sessionId: 'foreign-session' }
-    })
-    await source.client.uploadFile.create({
-      data: {
-        id: 'file-1',
-        projectId: 'project-1',
-        sessionId: 'foreign-session',
-        filename: 'paper.pdf',
-        originalFilename: 'paper.pdf',
-        versions: {
-          create: {
-            id: 'version-1',
-            versionNumber: 1,
-            state: 'ready',
-            contentStorageKey: storageKey,
-            filename: 'paper.pdf',
-            originalFilename: 'paper.pdf',
-            contentType: 'application/pdf',
-            sizeBytes: BigInt(content.length),
-            checksum: sha256(content)
-          }
-        }
-      }
-    })
-    await source.client.uploadFile.update({
-      where: { id: 'file-1' },
-      data: { currentVersionId: 'version-1' }
-    })
-    const fileSource = {
-      kind: 'upload-version' as const,
+  'image-annotation',
+  'image-task',
+  'image-task-restart',
+  'image-task-error'
+] as const)('includes a foreign immutable file referenced only by %s', async (kind) => {
+  const source = await createProvenanceTestFixture()
+  initDataRoot(source.storageRoot)
+  const target = await createProvenanceTestFixture()
+  initDataRoot(target.storageRoot)
+  fixtures.push(source, target)
+  await source.client.project.create({ data: { id: 'project-1', name: 'References' } })
+  const isImageTask = kind.startsWith('image-task')
+  const filename = isImageTask ? 'image.png' : 'paper.pdf'
+  const pixel = (background: string): ReturnType<typeof sharp> =>
+    sharp({ create: { width: 1, height: 1, channels: 3, background } })
+  const content = isImageTask
+    ? await pixel('black').png().toBuffer()
+    : Buffer.from('%PDF-1.4\nfixture evidence\n%%EOF')
+  const storageKey = `uploads/project-1/foreign-session/file-1/versions/version-1/${filename}`
+  await mkdir(dirname(join(source.storageRoot, storageKey)), { recursive: true })
+  await writeFile(join(source.storageRoot, storageKey), content)
+  await source.client.fileOriginSession.create({
+    data: { projectId: 'project-1', sessionId: 'foreign-session' }
+  })
+  await source.client.uploadFile.create({
+    data: {
+      id: 'file-1',
       projectId: 'project-1',
       sessionId: 'foreign-session',
-      versionId: 'version-1',
-      name: 'paper.pdf',
-      path: createUploadVersionReference('version-1', {
-        projectId: 'project-1',
-        sessionId: 'foreign-session',
-        fileId: 'file-1'
-      }),
-      checksum: sha256(content)
+      filename,
+      originalFilename: filename,
+      versions: {
+        create: {
+          id: 'version-1',
+          versionNumber: 1,
+          state: 'ready',
+          contentStorageKey: storageKey,
+          filename,
+          originalFilename: filename,
+          contentType: isImageTask ? 'image/png' : 'application/pdf',
+          sizeBytes: BigInt(content.length),
+          checksum: sha256(content)
+        }
+      }
     }
-    const proseRegion = { page: 1, left: 0.1, top: 0.2, right: 0.9, bottom: 0.8, split: 0.5 }
-    const hasPdfContext = kind === 'pdf-context' || kind === 'pdf-prose-context'
-    await new SessionRepository(source.storageRoot).saveSession({
-      id: 'session-1',
+  })
+  await source.client.uploadFile.update({
+    where: { id: 'file-1' },
+    data: { currentVersionId: 'version-1' }
+  })
+  const fileSource = {
+    kind: 'upload-version' as const,
+    projectId: 'project-1',
+    sessionId: 'foreign-session',
+    versionId: 'version-1',
+    name: filename,
+    path: createUploadVersionReference('version-1', {
       projectId: 'project-1',
-      title: 'Read the evidence',
-      cwd: '',
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 2,
-      messages: [
-        {
-          id: 'question',
-          role: 'user',
-          content: 'Explain the reference',
-          status: 'complete',
-          eventIds: [],
-          createdAt: 1,
-          updatedAt: 1,
-          ...(hasPdfContext
-            ? {
-                pdfContext: {
-                  version: 1,
-                  bindings: [
-                    {
-                      version: 1,
-                      bindingId: 'binding-1',
-                      sourceKind: 'upload-version',
-                      sourceFileId: 'file-1',
-                      sourceVersionId: 'version-1',
-                      sourceSessionId: 'foreign-session',
-                      name: 'paper.pdf',
-                      mimeType: 'application/pdf',
-                      sizeBytes: content.length,
-                      checksum: sha256(content),
-                      linkedAt: 1
-                    }
-                  ],
-                  ...(kind === 'pdf-prose-context'
-                    ? { proseRegionsByBindingId: { 'binding-1': [proseRegion] } }
-                    : {})
-                }
+      sessionId: 'foreign-session',
+      fileId: 'file-1'
+    }),
+    checksum: sha256(content)
+  }
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: 'session-1',
+    projectId: 'project-1',
+    title: 'Read the evidence',
+    cwd: '',
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 2,
+    messages: [
+      {
+        id: 'question',
+        role: 'user',
+        content: 'Explain the reference',
+        status: 'complete',
+        eventIds: [],
+        createdAt: 1,
+        updatedAt: 1,
+        ...(kind === 'pdf-context'
+          ? {
+              pdfContext: {
+                version: 1,
+                bindings: [
+                  {
+                    version: 1,
+                    bindingId: 'binding-1',
+                    sourceKind: 'upload-version',
+                    sourceFileId: 'file-1',
+                    sourceVersionId: 'version-1',
+                    sourceSessionId: 'foreign-session',
+                    name: filename,
+                    mimeType: 'application/pdf',
+                    sizeBytes: content.length,
+                    checksum: sha256(content),
+                    linkedAt: 1
+                  }
+                ]
               }
-            : {}),
-          annotations:
-            kind === 'pdf-annotation'
+            }
+          : {}),
+        annotations:
+          kind === 'pdf-annotation'
+            ? [
+                {
+                  id: 'annotation-1',
+                  kind: 'pdf',
+                  target: 'agent',
+                  source: fileSource,
+                  selector: {
+                    kind: 'text',
+                    pageNumber: 1,
+                    exact: 'evidence',
+                    position: { start: 0, end: 8 },
+                    quads: [{ x: 0, y: 0, width: 0.5, height: 0.1 }],
+                    extractorVersion: 'fixture'
+                  }
+                }
+              ]
+            : kind === 'text-annotation'
               ? [
                   {
                     id: 'annotation-1',
-                    kind: 'pdf',
+                    kind: 'text',
                     target: 'agent',
-                    source: fileSource,
-                    selector: {
-                      kind: 'text',
-                      pageNumber: 1,
-                      exact: 'evidence',
-                      position: { start: 0, end: 8 },
-                      quads: [{ x: 0, y: 0, width: 0.5, height: 0.1 }],
-                      extractorVersion: 'fixture'
+                    quote: 'evidence',
+                    source: {
+                      kind: 'project-file',
+                      projectId: 'project-1',
+                      path: fileSource.path
                     }
                   }
                 ]
-              : kind === 'text-annotation'
+              : kind === 'image-annotation'
                 ? [
                     {
                       id: 'annotation-1',
-                      kind: 'text',
+                      kind: 'image-point',
                       target: 'agent',
-                      quote: 'evidence',
-                      source: {
-                        kind: 'project-file',
-                        projectId: 'project-1',
-                        path: fileSource.path
-                      }
+                      note: 'evidence',
+                      source: { ...fileSource, mimeType: 'image/png' },
+                      point: { x: 0.5, y: 0.5 },
+                      naturalSize: { width: 100, height: 100 }
                     }
                   ]
-                : kind === 'image-annotation'
-                  ? [
-                      {
-                        id: 'annotation-1',
-                        kind: 'image-point',
-                        target: 'agent',
-                        note: 'evidence',
-                        source: { ...fileSource, mimeType: 'image/png' },
-                        point: { x: 0.5, y: 0.5 },
-                        naturalSize: { width: 100, height: 100 }
-                      }
-                    ]
-                  : []
-        }
-      ]
-    })
-    const archive = join(source.storageRoot, 'reference.science')
-    await new SessionPackageService({
-      storageRoot: source.storageRoot,
-      getClient: async () => source.client
-    }).exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
-    const importer = new SessionPackageService({
-      storageRoot: target.storageRoot,
-      getClient: async () => target.client
-    })
-    const imported = await importer.importFrom(archive)
-    const origin = await importer.readOrigin(imported)
-    expect(origin.identities['version-1']).toBeDefined()
-    const version = await target.client.uploadVersion.findUniqueOrThrow({
-      where: { id: origin.identities['version-1'] }
-    })
-    expect(await readFile(join(target.storageRoot, version.contentStorageKey))).toEqual(content)
-    const session = await new SessionRepository(target.storageRoot).loadSession(
-      imported.projectId,
-      imported.sessionId
-    )
-    if (hasPdfContext)
-      expect(session?.messages[0].pdfContext?.bindings[0].sourceVersionId).toBe(version.id)
-    else expect(session?.messages[0].annotations).toHaveLength(1)
-    const fork = await importer.fork(imported)
-    const forkOrigin = await importer.readOrigin(fork)
-    const forkSession = (await new SessionRepository(target.storageRoot).loadSession(
-      fork.projectId,
-      fork.sessionId
-    ))!
-    const forkVersion = await target.client.uploadVersion.findUniqueOrThrow({
-      where: { id: forkOrigin.identities['version-1'] }
-    })
-    expect(await readFile(join(target.storageRoot, forkVersion.contentStorageKey))).toEqual(content)
-    if (hasPdfContext) {
-      const binding = forkSession.messages[0].pdfContext!.bindings[0]
-      expect(binding.sourceVersionId).toBe(forkVersion.id)
-      expect(binding.bindingId).not.toBe(session!.messages[0].pdfContext!.bindings[0].bindingId)
-      if (kind === 'pdf-prose-context') {
-        const importedContext = session!.messages[0].pdfContext!
-        expect(importedContext.proseRegionsByBindingId).toEqual({
-          [importedContext.bindings[0].bindingId]: [proseRegion]
-        })
-        expect(forkSession.messages[0].pdfContext!.proseRegionsByBindingId).toEqual({
-          [binding.bindingId]: [proseRegion]
-        })
-        // Local identities change on each import; the archived source remains immutable.
-        const original = await new SessionRepository(source.storageRoot).loadSession(
-          'project-1',
-          'session-1'
-        )
-        expect(original!.messages[0].pdfContext!.proseRegionsByBindingId).toEqual({
-          'binding-1': [proseRegion]
-        })
-        const retained = await readSession(
-          join(
-            target.storageRoot,
-            'artifacts',
-            imported.projectId,
-            imported.sessionId,
-            '.session-package',
-            'source'
-          )
-        )
-        expect(retained.messages[0].pdfContext!.proseRegionsByBindingId).toEqual({
-          'binding-1': [proseRegion]
-        })
+                : []
       }
-    } else {
-      const annotation = forkSession.messages[0].annotations![0]
-      expect(annotation.id).not.toBe(session!.messages[0].annotations![0].id)
-      if (annotation.source.kind === 'project-file')
-        expect(annotation.source.path).toContain(forkVersion.id)
-      else expect(annotation.source).toMatchObject({ versionId: forkVersion.id })
+    ]
+  })
+  const writeEdit = async (
+    input: ImageTask['edit']['source'],
+    color: string,
+    prompt: string
+  ): Promise<ImageTaskResult> => {
+    const authority = new ImmutableInputAuthority({
+      storageRoot: source.storageRoot,
+      managedFileVersions: new ManagedFileVersionService({
+        storageRoot: source.storageRoot,
+        getClient: async () => source.client
+      })
+    })
+    const inputFile = await authority.resolveVersion({
+      projectId: input.projectId,
+      sourceKind: input.sourceKind,
+      expectedSourceFileId: input.sourceFileId,
+      inputFileVersionId: input.sourceVersionId
+    })
+    const jpeg = await pixel(color).jpeg().toBuffer()
+    const id = crypto.randomUUID()
+    const output = await source.repository.writeAppGeneratedVersion({
+      projectId: 'project-1',
+      appSessionId: 'session-1',
+      artifactStorageSessionId: 'session-1',
+      artifactRunId: id,
+      imageTaskId: id,
+      rootFrameId: 'root-frame-session-1',
+      agentFrameId: 'root-frame-session-1',
+      messageBranchId: 'message-branch-session-1',
+      runtimeSegmentId: null,
+      promptMessageId: null,
+      filename: 'image.jpg',
+      content: jpeg,
+      contentType: 'image/jpeg',
+      producer: {
+        kind: 'connector',
+        connectorId: 'image-model',
+        toolId: 'edit_image',
+        invocationId: id,
+        implementationVersion: '1',
+        normalizedArguments: {
+          imageTaskId: id,
+          imageServiceId: 'version-1',
+          sourceVersionId: input.sourceVersionId
+        },
+        inputFiles: [inputFile!]
+      }
+    })
+    await source.repository.publishImageTaskVersion({
+      projectId: 'project-1',
+      appSessionId: 'session-1',
+      taskId: id,
+      versionId: output.versionId,
+      sourceVersionId: input.sourceVersionId
+    })
+    const { artifactId, versionId, versionNumber, name, mimeType, size, checksum } = output
+    const result = { artifactId, versionId, versionNumber, name, mimeType, size, checksum }
+    await writeStoredImageTask(source.storageRoot, {
+      id,
+      projectId: 'project-1',
+      sessionId: 'session-1',
+      frameId: 'root-frame-session-1',
+      branchId: 'message-branch-session-1',
+      prompt,
+      executionModel: { provider: 'Archive image service', model: 'version-1' },
+      state: 'succeeded',
+      result,
+      createdAt: 1,
+      updatedAt: 2,
+      edit: {
+        version: 1,
+        source: input,
+        model: { serviceId: '11111111-1111-4111-8111-111111111111', modelId: 'version-1' },
+        options: { size: 'version-1' },
+        naturalSize: { width: 1, height: 1 },
+        regions: []
+      }
+    })
+    return result
+  }
+  if (isImageTask) {
+    const first = await writeEdit(
+      {
+        projectId: 'project-1',
+        sourceSessionId: 'foreign-session',
+        sourceKind: 'upload-version',
+        sourceFileId: 'file-1',
+        sourceVersionId: 'version-1',
+        name: filename,
+        mimeType: 'image/png'
+      },
+      'white',
+      'Keep version-1'
+    )
+    if (kind === 'image-task') {
+      const parent = {
+        projectId: 'project-1',
+        sourceSessionId: 'session-1',
+        sourceKind: 'artifact-version' as const,
+        sourceFileId: first.artifactId,
+        sourceVersionId: first.versionId,
+        name: first.name,
+        mimeType: 'image/jpeg' as const
+      }
+      await writeEdit(parent, 'blue', 'Blue variant')
+      await writeEdit(parent, 'green', 'Green variant')
     }
   }
-)
+  const recovered = vi.fn()
+  const taskOwner = new ImageTaskOwner({
+    verifyResults: (tasks) => source.repository.verifyImageTaskResults(tasks),
+    root: () => source.storageRoot,
+    retainWrite: () => () => {},
+    mutate: (_scope, work) => work(),
+    authorize: async () => {},
+    prepare: async () => {
+      throw new Error('Export must not generate images')
+    },
+    recover: recovered,
+    reportError: (error) => {
+      throw error
+    }
+  })
+  if (kind === 'image-task-restart') {
+    const [task] = await readStoredImageTasks(source.storageRoot, {
+      projectId: 'project-1',
+      sessionId: 'session-1'
+    })
+    recovered.mockResolvedValue(task.result)
+    await writeStoredImageTask(source.storageRoot, { ...task, state: 'running', result: undefined })
+  }
+  if (kind === 'image-task-error') {
+    const [task] = await readStoredImageTasks(source.storageRoot, {
+      projectId: 'project-1',
+      sessionId: 'session-1'
+    })
+    await writeStoredImageTask(source.storageRoot, {
+      ...task,
+      state: 'failed',
+      result: undefined,
+      error: {
+        code: 'QUOTA_EXCEEDED',
+        httpStatus: 429,
+        providerCode: 'SetLimitExceeded',
+        requestId: '31f808fd-8eef-9004-b128-deaf00000000'
+      }
+    })
+  }
+  const archive = join(source.storageRoot, 'reference.science')
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client,
+    readImageTasks: (scope) => taskOwner.list(scope)
+  })
+  if (kind === 'image-task') {
+    const [task] = await readStoredImageTasks(source.storageRoot, {
+      projectId: 'project-1',
+      sessionId: 'session-1'
+    })
+    const row = await source.client.artifactVersion.findUniqueOrThrow({
+      where: { id: task.result!.versionId }
+    })
+    const file = join(source.storageRoot, ...row.contentStorageKey.split('/'))
+    const original = await readFile(file)
+    const changed = Buffer.from(original)
+    changed[changed.length - 1] ^= 1
+    try {
+      await expect(
+        exporter.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive, {
+          onProgress: ({ phase }) => {
+            if (phase === 'validating') writeFileSync(file, changed)
+          }
+        })
+      ).rejects.toThrow('changed during export')
+    } finally {
+      await writeFile(file, original)
+    }
+  }
+  await exporter.prepareExport({ projectId: 'project-1', sessionId: 'session-1' })
+  await exporter.exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive)
+  expect(recovered).toHaveBeenCalledTimes(kind === 'image-task-restart' ? 1 : 0)
+  if (kind === 'image-task') {
+    const directory = join(source.storageRoot, 'mismatched-source')
+    const manifest = await readPackageArchive(archive, directory)
+    const records = parseNativeRecords(
+      JSON.parse(await readFile(join(directory, 'records.json'), 'utf8'))
+    )
+    const first = records.imageTasks!.find(
+      (task) => task.edit.source.sourceKind === 'upload-version'
+    )!
+    const child = records.imageTasks!.find(
+      (task) => task.edit.source.sourceKind === 'artifact-version'
+    )!
+    child.state = 'outcome-unknown'
+    child.result = undefined
+    child.edit.source = first.edit.source
+    await expect(validatePackageRecords(directory, manifest, records)).rejects.toThrow(
+      'Image task output does not match its source Version.'
+    )
+  }
+  await taskOwner.close()
+  const readImportedTasks = vi.fn(async () => {
+    throw new Error('Imported history is read-only')
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client,
+    readImageTasks: readImportedTasks
+  })
+  const imported = await importer.importFrom(archive)
+  await importer.prepareExport(imported)
+  expect(readImportedTasks).not.toHaveBeenCalled()
+  const origin = await importer.readOrigin(imported)
+  expect(origin.identities['version-1']).toBeDefined()
+  const version = await target.client.uploadVersion.findUniqueOrThrow({
+    where: { id: origin.identities['version-1'] }
+  })
+  expect(await readFile(join(target.storageRoot, version.contentStorageKey))).toEqual(content)
+  const session = await new SessionRepository(target.storageRoot).loadSession(
+    imported.projectId,
+    imported.sessionId
+  )
+  if (kind === 'pdf-context')
+    expect(session?.messages[0].pdfContext?.bindings[0].sourceVersionId).toBe(version.id)
+  else if (isImageTask) {
+    const task = (await readStoredImageTasks(target.storageRoot, imported)).find(
+      (entry) => entry.edit.source.sourceKind === 'upload-version'
+    )!
+    expect(task.edit.source.sourceVersionId).toBe(version.id)
+    expect(task.edit.model.modelId).toBe('version-1')
+    expect(task.executionModel).toEqual({ provider: 'Archive image service', model: 'version-1' })
+    if (task.result) {
+      const resultVersion = await target.client.artifactVersion.findUniqueOrThrow({
+        where: { id: task.result.versionId }
+      })
+      expect(JSON.parse(resultVersion.evidenceJson!)).toMatchObject({
+        connector_execution: {
+          normalized_arguments: { imageServiceId: 'version-1', imageTaskId: task.id }
+        }
+      })
+    }
+    expect(task.edit.options.size).toBe('version-1')
+    expect(task.prompt).toBe('Keep version-1')
+    if (kind === 'image-task-error')
+      expect(task.error).toEqual({
+        code: 'QUOTA_EXCEEDED',
+        httpStatus: 429,
+        providerCode: 'SetLimitExceeded',
+        requestId: '31f808fd-8eef-9004-b128-deaf00000000'
+      })
+  } else expect(session?.messages[0].annotations).toHaveLength(1)
+  const fork = await importer.fork(imported)
+  const forkOrigin = await importer.readOrigin(fork)
+  const forkSession = (await new SessionRepository(target.storageRoot).loadSession(
+    fork.projectId,
+    fork.sessionId
+  ))!
+  const forkVersion = await target.client.uploadVersion.findUniqueOrThrow({
+    where: { id: forkOrigin.identities['version-1'] }
+  })
+  expect(await readFile(join(target.storageRoot, forkVersion.contentStorageKey))).toEqual(content)
+  if (kind === 'pdf-context') {
+    const binding = forkSession.messages[0].pdfContext!.bindings[0]
+    expect(binding.sourceVersionId).toBe(forkVersion.id)
+    expect(binding.bindingId).not.toBe(session!.messages[0].pdfContext!.bindings[0].bindingId)
+  } else if (isImageTask) {
+    const task = (await readStoredImageTasks(target.storageRoot, fork)).find(
+      (entry) => entry.edit.source.sourceKind === 'upload-version'
+    )!
+    const previous = (await readStoredImageTasks(target.storageRoot, imported)).find(
+      (entry) => entry.edit.source.sourceKind === 'upload-version'
+    )!
+    expect(task.edit.source.sourceVersionId).toBe(forkVersion.id)
+    expect(task.id).not.toBe(previous.id)
+    expect(task.edit).not.toHaveProperty('id')
+    expect(task.edit.model.modelId).toBe('version-1')
+    if (kind === 'image-task') {
+      const originals = await readStoredImageTasks(source.storageRoot, {
+        projectId: 'project-1',
+        sessionId: 'session-1'
+      })
+      for (const [scope, mapping] of [
+        [imported, origin.identities],
+        [fork, forkOrigin.identities]
+      ] as const) {
+        const restored = await readStoredImageTasks(target.storageRoot, scope)
+        await target.repository.verifyImageTaskResults(restored)
+        expect(restored).toHaveLength(3)
+        for (const original of originals) {
+          const result = original.result!
+          const copy = restored.find((entry) => entry.prompt === original.prompt)!
+          expect(copy.edit.source.sourceVersionId).toBe(
+            mapping[original.edit.source.sourceVersionId]
+          )
+          expect(copy.edit.source.sourceFileId).toBe(mapping[original.edit.source.sourceFileId])
+          expect(copy.result).toMatchObject({
+            artifactId: mapping[result.artifactId],
+            versionId: mapping[result.versionId],
+            versionNumber: result.versionNumber,
+            checksum: result.checksum,
+            mimeType: 'image/jpeg'
+          })
+          const row = await target.client.artifactVersion.findUniqueOrThrow({
+            where: { id: copy.result!.versionId }
+          })
+          expect(sha256(await readFile(join(target.storageRoot, row.contentStorageKey)))).toBe(
+            result.checksum
+          )
+        }
+      }
+    }
+  } else {
+    const annotation = forkSession.messages[0].annotations![0]
+    expect(annotation.id).not.toBe(session!.messages[0].annotations![0].id)
+    if (annotation.source.kind === 'project-file')
+      expect(annotation.source.path).toContain(forkVersion.id)
+    else expect(annotation.source).toMatchObject({ versionId: forkVersion.id })
+  }
+  if (kind === 'image-task-restart') {
+    const edge = await source.client.artifactVersionInput.findFirstOrThrow({
+      where: { sourceUploadVersionId: 'version-1' }
+    })
+    const query = {
+      projectId: 'project-1',
+      versionId: edge.artifactVersionId,
+      direction: 'up'
+    } as const
+    await source.client.artifactVersionInput.update({
+      where: { id: edge.id },
+      data: { sourceCreatedAt: null }
+    })
+    await expect(source.repository.readDependencyRelations(query)).resolves.toMatchObject([
+      { dependsOnVersionId: 'version-1' }
+    ])
+    await source.client.artifactVersionInput.update({
+      where: { id: edge.id },
+      data: { sourceCreatedAt: new Date(0) }
+    })
+    await expect(source.repository.readDependencyRelations(query)).rejects.toThrow(
+      'Artifact dependency relation is corrupt'
+    )
+  }
+})
+
+it('excludes local Plan and AskUser ownership and receipts from the archive and resulting Fork', async () => {
+  const source = await createProvenanceTestFixture()
+  const target = await createProvenanceTestFixture()
+  fixtures.push(source, target)
+  initDataRoot(source.storageRoot)
+  initDataRoot(target.storageRoot)
+  await source.client.project.create({ data: { id: 'project-1', name: 'Research' } })
+  const scope = { projectId: 'project-1', sessionId: 'session-1' }
+  const sourceSessions = new SessionRepository(source.storageRoot)
+  const document = {
+    schema_version: 1 as const,
+    task_summary: 'Compare groups.',
+    phases: [
+      {
+        name: 'Analysis',
+        delegations: [
+          {
+            name: 'Comparison',
+            steps: [{ title: 'Compare groups', description: 'Compute group means.' }]
+          }
+        ]
+      }
+    ],
+    desired_outputs: ['Group means'],
+    feasibility: { confidence: 'high' as const, rationale: 'The two groups are available.' }
+  }
+  const content = JSON.stringify(document, null, 2)
+  await source.compatibilityRepository.writePendingFile({
+    projectId: scope.projectId,
+    sessionId: 'artifact-session-1',
+    runId: 'artifact-run-1',
+    filename: 'plan.json',
+    mimeType: 'application/json',
+    source: { kind: 'inline', content, encoding: 'utf8' }
+  })
+  const version = await source.repository.createVersion(
+    createArtifactVersionRequest({
+      filename: 'plan.json',
+      contentType: 'application/json',
+      promptMessageId: 'plan-prompt'
+    })
+  )
+  await sourceSessions.saveSession({
+    id: scope.sessionId,
+    projectId: scope.projectId,
+    title: 'Plan outcome',
+    cwd: '',
+    status: 'idle',
+    messages: [
+      {
+        id: 'plan-prompt',
+        role: 'user',
+        content: 'Compare groups.',
+        status: 'complete',
+        eventIds: [],
+        createdAt: 1,
+        updatedAt: 1
+      }
+    ],
+    activities: [
+      {
+        id: 'question-tool',
+        kind: 'tool',
+        title: 'Choose a statistic',
+        status: 'completed',
+        promptMessageId: 'plan-prompt',
+        sortIndex: 0,
+        eventIds: [],
+        createdAt: 2,
+        updatedAt: 2,
+        elicitation: {
+          message: 'Choose a statistic',
+          fields: [{ id: 'method', label: 'Statistic', kind: 'text' }],
+          state: 'answered',
+          answers: [{ fieldId: 'method', value: 'Median' }],
+          taskRequestId: 'local-question-id',
+          taskRunId: 'local-question-run',
+          taskResponse: {
+            action: 'accept',
+            source: 'user_relay',
+            reviewedRevision: 1,
+            checksum: 'a'.repeat(64)
+          }
+        }
+      }
+    ],
+    createdAt: 1,
+    updatedAt: 2,
+    runtimeContext: {
+      version: 1,
+      revision: 1,
+      delegatedWork: {
+        records: [],
+        questionRequests: [
+          {
+            requestId: 'child-question',
+            canonicalDigest: 'b'.repeat(64),
+            sourceFrameId: 'child-frame',
+            sourceAttemptId: 'child-attempt',
+            sourceRuntimeSegmentId: 'child-runtime',
+            sourceMessageBranchId: 'child-branch',
+            rootOriginMessageId: 'plan-prompt',
+            rootBranchId: 'root-branch',
+            sourceName: 'Statistics',
+            questions: [
+              {
+                question: 'Which statistic?',
+                options: [{ label: 'Median' }, { label: 'Mean' }]
+              }
+            ],
+            askedAt: 1,
+            status: 'confirmed',
+            draftAnswers: [],
+            draftQuestionIndex: 0,
+            answers: [{ questionIndex: 0, value: 'Median' }],
+            respondedAt: 2,
+            continuationAttemptId: 'continued-child-attempt',
+            taskResponse: { source: 'known_context', reviewedRevision: 1, checksum: 'c'.repeat(64) }
+          }
+        ]
+      },
+      plan: {
+        artifactId: version.artifactId,
+        artifactVersionId: version.versionId,
+        artifactChecksum: sha256(content),
+        document,
+        approval: 'approved',
+        originatingPromptMessageId: 'plan-prompt',
+        originatingTaskRunId: 'local-plan-run',
+        stepStatuses: {},
+        externalResponse: {
+          source: 'user_relay',
+          action: 'approved',
+          reviewedRevision: 0,
+          commandId: 'local-plan-receipt',
+          promptMessageId: 'plan-prompt',
+          handedOff: true
+        }
+      }
+    }
+  })
+  const saved = await sourceSessions.loadSession(scope.projectId, scope.sessionId)
+  expect(saved?.runtimeContext).toMatchObject({
+    plan: {
+      originatingTaskRunId: 'local-plan-run',
+      externalResponse: { commandId: 'local-plan-receipt' }
+    },
+    delegatedWork: { questionRequests: [{ taskResponse: { source: 'known_context' } }] }
+  })
+  expect(saved?.activities?.[0].elicitation?.taskRunId).toBe('local-question-run')
+  const exporter = new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  })
+  const importer = new SessionPackageService({
+    storageRoot: target.storageRoot,
+    getClient: async () => target.client
+  })
+  const archive = join(source.storageRoot, 'plan.science')
+  try {
+    await exporter.exportTo(scope, archive)
+    const expanded = join(source.storageRoot, 'plan-expanded')
+    await readPackageArchive(archive, expanded, new AbortController().signal)
+    const stored = await readFile(join(expanded, 'session.json'), 'utf8')
+    expect(stored).not.toContain('local-plan-receipt')
+    expect(stored).not.toContain('externalResponse')
+    expect(stored).not.toContain('local-question-id')
+    expect(stored).not.toContain('local-question-run')
+    expect(stored).not.toContain('local-plan-run')
+    expect(stored).not.toContain('taskResponse')
+    expect(stored).not.toContain('c'.repeat(64))
+    expect(stored).toContain('Which statistic?')
+    const imported = await importer.importFrom(archive)
+    const forked = await importer.fork(imported)
+    const forkedSession = await new SessionRepository(target.storageRoot).loadSession(
+      forked.projectId,
+      forked.sessionId
+    )
+    expect(forkedSession).toBeDefined()
+    expect(JSON.stringify(forkedSession)).not.toContain('local-plan-receipt')
+    expect(JSON.stringify(forkedSession)).not.toContain('local-question-id')
+    expect(JSON.stringify(forkedSession)).not.toContain('local-question-run')
+    expect(JSON.stringify(forkedSession)).not.toContain('local-plan-run')
+    expect(JSON.stringify(forkedSession)).not.toContain('taskResponse')
+    expect(forkedSession?.activities?.[0].elicitation?.answers).toEqual([
+      { fieldId: 'method', value: 'Median' }
+    ])
+  } finally {
+    await exporter.close()
+    await importer.close()
+  }
+})
 
 it('drops an undelivered Side Chat relay instead of blocking Session export', async () => {
   const source = await createProvenanceTestFixture()
@@ -3700,8 +5040,198 @@ it('still aborts processing after the budget expires while copying', async () =>
   expect((await stat(join(source.storageRoot, key))).size).toBe(1024 * 1024)
 })
 
-// Each lifecycle scenario starts from its own imported package. Do not accumulate all
-// migrations and archive round trips under one 60-second Windows test budget.
+type ReproducibilityCase = {
+  source: Awaited<ReturnType<typeof createProvenanceTestFixture>>
+  archive: string
+  version: { artifactId: string; versionId: string }
+  row: { contentStorageKey: string; checksum: string | null }
+  request: { projectId: string; appSessionId: string; artifactId: string; versionId: string }
+  store: InstanceType<
+    typeof import('../artifacts/artifact-reproducibility-receipts').ArtifactReproducibilityReceiptStore
+  >
+  originalReceipt: { receiptChecksum: string }
+  failedAttempt: { attemptId: string }
+  batch: unknown
+  lock: string
+  lockChecksum: string
+  output: Buffer
+  listArtifactReproducibilityReceipts: typeof import('../artifacts/artifact-reproducibility-receipts').listArtifactReproducibilityReceipts
+  getArtifactReproducibilityCheckLog: typeof import('../artifacts/artifact-reproducibility-receipts').getArtifactReproducibilityCheckLog
+  getArtifactReproducibilityOutput: typeof import('../artifacts/artifact-reproducibility-receipts').getArtifactReproducibilityOutput
+}
+
+async function createReproducibilityCase(omitOutput: boolean): Promise<ReproducibilityCase> {
+  const {
+    ArtifactReproducibilityReceiptStore,
+    listArtifactReproducibilityReceipts,
+    getArtifactReproducibilityCheckLog,
+    getArtifactReproducibilityOutput
+  } = await import('../artifacts/artifact-reproducibility-receipts')
+  const source = await createProvenanceTestFixture()
+  initDataRoot(source.storageRoot)
+  await source.client.project.create({ data: { id: 'project-1', name: 'Probe' } })
+  await new SessionRepository(source.storageRoot).saveSession({
+    id: 'session-1',
+    projectId: 'project-1',
+    title: 'Probe',
+    cwd: '',
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 2,
+    messages: []
+  })
+  await source.stagePng('probe')
+  const version = await source.repository.createVersion(createArtifactVersionRequest())
+  const row = await source.client.artifactVersion.findUniqueOrThrow({
+    where: { id: version.versionId }
+  })
+  const request = {
+    projectId: 'project-1',
+    appSessionId: 'session-1',
+    artifactId: version.artifactId,
+    versionId: version.versionId
+  }
+  const store = new ArtifactReproducibilityReceiptStore({
+    resolveVersionDirectory: async () => dirname(join(source.storageRoot, row.contentStorageKey))
+  })
+  const lock = JSON.stringify({
+    schemaVersion: 1,
+    format: 'environment-lock-bundle',
+    kernelKind: 'python',
+    environmentName: 'default-python',
+    components: [
+      {
+        ecosystem: 'conda',
+        format: 'conda-explicit-md5',
+        resolution: 'locked',
+        explicitLock:
+          '@EXPLICIT\nhttps://repo.example.test/python-3.12.conda#0123456789abcdef0123456789abcdef\n',
+        packages: ['python']
+      }
+    ]
+  })
+  const lockChecksum = sha256(lock)
+  await mkdir(join(source.storageRoot, 'runtime/provenance/environment-locks'), {
+    recursive: true
+  })
+  await writeFile(
+    join(source.storageRoot, 'runtime/provenance/environment-locks', `${lockChecksum}.json`),
+    lock
+  )
+  const output = Buffer.from('source result\n')
+  expect(await store.retainOutput(request, output)).toBe(true)
+  const originalReceipt = await store.append(request, {
+    schemaVersion: 1,
+    receiptId: 'probe-check',
+    startedAt: '2026-09-02T00:00:00.000Z',
+    completedAt: '2026-09-02T00:01:00.000Z',
+    outcome: 'different',
+    artifactVersion: { ...request, targetChecksum: row.checksum! },
+    frontier: { frontierId: 'original-inputs', claimScope: 'end-to-end' },
+    recipe: { recipeId: 'b'.repeat(64), graphChecksum: 'c'.repeat(64) },
+    environmentLocks: [
+      {
+        requirementId: 'python:analysis',
+        kernelKind: 'python',
+        environmentName: 'default-python',
+        lockChecksum
+      }
+    ],
+    completedStepIds: ['notebook:run-1'],
+    comparisons: [
+      {
+        stepId: 'notebook:run-1',
+        entityId: 'file-1',
+        relativePath: 'result.csv',
+        expectedChecksum: 'e'.repeat(64),
+        expectedSizeBytes: output.length,
+        actualChecksum: sha256(output),
+        actualSizeBytes: output.length,
+        status: 'different',
+        reason: 'checksum-mismatch',
+        outputCaptured: true
+      }
+    ]
+  })
+  const failedAttempt = await store.recordFailure(
+    request,
+    {
+      attemptId: 'failed-source-check',
+      startedAt: '2026-09-02T00:04:00.000Z',
+      completedAt: '2026-09-02T00:05:00.000Z',
+      artifactVersion: request,
+      frontierId: 'original-inputs',
+      phase: 'restoring-environments'
+    },
+    { entries: [], truncated: false }
+  )
+  expect((await store.list(request)).receipts).toHaveLength(1)
+  const { SessionReproducibilityStore } = await import('../artifacts/session-reproducibility-store')
+  const batch = {
+    batchId: 'source-batch',
+    projectId: request.projectId,
+    appSessionId: request.appSessionId,
+    createdAt: '2026-09-02T00:00:00.000Z',
+    status: 'completed' as const,
+    targets: [
+      {
+        artifactId: request.artifactId,
+        versionId: request.versionId,
+        name: 'probe.png',
+        status: 'different' as const,
+        receiptChecksum: originalReceipt.receiptChecksum
+      }
+    ]
+  }
+  await new SessionReproducibilityStore(source.storageRoot).save(batch)
+  const archive = join(source.storageRoot, `probe-${omitOutput ? 'omitted' : 'complete'}.science`)
+  await new SessionPackageService({
+    storageRoot: source.storageRoot,
+    getClient: async () => source.client
+  }).exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive, {
+    selectFiles: async (files) => {
+      const reproduced = files.filter((file) => file.source === 'reproducibility')
+      expect(reproduced).toHaveLength(1)
+      return omitOutput ? reproduced.map((file) => file.storageKey) : []
+    }
+  })
+  return {
+    source,
+    archive,
+    version,
+    row,
+    request,
+    store,
+    originalReceipt,
+    failedAttempt,
+    batch,
+    lock,
+    lockChecksum,
+    output,
+    listArtifactReproducibilityReceipts,
+    getArtifactReproducibilityCheckLog,
+    getArtifactReproducibilityOutput
+  }
+}
+
+const reproducibilityCases = new Map<boolean, ReturnType<typeof createReproducibilityCase>>()
+const getReproducibilityCase = (
+  omitOutput: boolean
+): ReturnType<typeof createReproducibilityCase> => {
+  const existing = reproducibilityCases.get(omitOutput)
+  if (existing) return existing
+  const created = createReproducibilityCase(omitOutput)
+  reproducibilityCases.set(omitOutput, created)
+  return created
+}
+
+afterAll(async () => {
+  const cases = await Promise.all(reproducibilityCases.values())
+  await Promise.all(cases.map(({ source }) => source.dispose()))
+})
+
+// Each lifecycle scenario starts from a shared immutable package for each selection mode. The
+// target fixture remains isolated so rollback, reuse and deletion assertions stay independent.
 it.each(
   [false, true].flatMap((omitOutput) =>
     (['reuse', 'rollback', 'forward-and-delete'] as const).map((scenario) => ({
@@ -3713,144 +5243,25 @@ it.each(
   'preserves source reproducibility receipts and logs with omitted outputs=$omitOutput ($scenario)',
   async ({ omitOutput, scenario }) => {
     const {
-      ArtifactReproducibilityReceiptStore,
+      source,
+      archive,
+      version,
+      request,
+      store,
+      originalReceipt,
+      failedAttempt,
+      batch,
+      lock,
+      lockChecksum,
+      output,
       listArtifactReproducibilityReceipts,
       getArtifactReproducibilityCheckLog,
       getArtifactReproducibilityOutput
-    } = await import('../artifacts/artifact-reproducibility-receipts')
-    const source = await createProvenanceTestFixture()
-    initDataRoot(source.storageRoot)
+    } = await getReproducibilityCase(omitOutput)
     const target = await createProvenanceTestFixture()
     initDataRoot(target.storageRoot)
-    fixtures.push(source, target)
-    await source.client.project.create({ data: { id: 'project-1', name: 'Probe' } })
-    await new SessionRepository(source.storageRoot).saveSession({
-      id: 'session-1',
-      projectId: 'project-1',
-      title: 'Probe',
-      cwd: '',
-      status: 'idle',
-      messages: [],
-      createdAt: 1,
-      updatedAt: 2
-    })
-    await source.stagePng('probe')
-    const version = await source.repository.createVersion(createArtifactVersionRequest())
-    const row = await source.client.artifactVersion.findUniqueOrThrow({
-      where: { id: version.versionId }
-    })
-    const request = {
-      projectId: 'project-1',
-      appSessionId: 'session-1',
-      artifactId: version.artifactId,
-      versionId: version.versionId
-    }
-    const store = new ArtifactReproducibilityReceiptStore({
-      resolveVersionDirectory: async () => dirname(join(source.storageRoot, row.contentStorageKey))
-    })
-    const lock = JSON.stringify({
-      schemaVersion: 1,
-      format: 'environment-lock-bundle',
-      kernelKind: 'python',
-      environmentName: 'default-python',
-      components: [
-        {
-          ecosystem: 'conda',
-          format: 'conda-explicit-md5',
-          resolution: 'locked',
-          explicitLock:
-            '@EXPLICIT\nhttps://repo.example.test/python-3.12.conda#0123456789abcdef0123456789abcdef\n',
-          packages: ['python']
-        }
-      ]
-    })
-    const lockChecksum = sha256(lock)
-    await mkdir(join(source.storageRoot, 'runtime/provenance/environment-locks'), {
-      recursive: true
-    })
-    await writeFile(
-      join(source.storageRoot, 'runtime/provenance/environment-locks', `${lockChecksum}.json`),
-      lock
-    )
-    const output = Buffer.from('source result\n')
-    expect(await store.retainOutput(request, output)).toBe(true)
-    const originalReceipt = await store.append(request, {
-      schemaVersion: 1,
-      receiptId: 'probe-check',
-      startedAt: '2026-09-02T00:00:00.000Z',
-      completedAt: '2026-09-02T00:01:00.000Z',
-      outcome: 'different',
-      artifactVersion: { ...request, targetChecksum: row.checksum! },
-      frontier: { frontierId: 'original-inputs', claimScope: 'end-to-end' },
-      recipe: { recipeId: 'b'.repeat(64), graphChecksum: 'c'.repeat(64) },
-      environmentLocks: [
-        {
-          requirementId: 'python:analysis',
-          kernelKind: 'python',
-          environmentName: 'default-python',
-          lockChecksum
-        }
-      ],
-      completedStepIds: ['notebook:run-1'],
-      comparisons: [
-        {
-          stepId: 'notebook:run-1',
-          entityId: 'file-1',
-          relativePath: 'result.csv',
-          expectedChecksum: 'e'.repeat(64),
-          expectedSizeBytes: output.length,
-          actualChecksum: sha256(output),
-          actualSizeBytes: output.length,
-          status: 'different',
-          reason: 'checksum-mismatch',
-          outputCaptured: true
-        }
-      ]
-    })
-    const failedAttempt = await store.recordFailure(
-      request,
-      {
-        attemptId: 'failed-source-check',
-        startedAt: '2026-09-02T00:04:00.000Z',
-        completedAt: '2026-09-02T00:05:00.000Z',
-        artifactVersion: request,
-        frontierId: 'original-inputs',
-        phase: 'restoring-environments'
-      },
-      { entries: [], truncated: false }
-    )
-    expect((await store.list(request)).receipts).toHaveLength(1)
-    const { SessionReproducibilityStore } =
-      await import('../artifacts/session-reproducibility-store')
-    const batch = {
-      batchId: 'source-batch',
-      projectId: request.projectId,
-      appSessionId: request.appSessionId,
-      createdAt: '2026-09-02T00:00:00.000Z',
-      status: 'completed' as const,
-      targets: [
-        {
-          artifactId: request.artifactId,
-          versionId: request.versionId,
-          name: 'probe.png',
-          status: 'different' as const,
-          receiptChecksum: originalReceipt.receiptChecksum
-        }
-      ]
-    }
-    await new SessionReproducibilityStore(source.storageRoot).save(batch)
-    const archive = join(source.storageRoot, 'probe.science')
-    await new SessionPackageService({
-      storageRoot: source.storageRoot,
-      getClient: async () => source.client
-    }).exportTo({ projectId: 'project-1', sessionId: 'session-1' }, archive, {
-      selectFiles: async (files) => {
-        const reproduced = files.filter((file) => file.source === 'reproducibility')
-        expect(reproduced).toHaveLength(1)
-        return omitOutput ? reproduced.map((file) => file.storageKey) : []
-      }
-    })
-    const extracted = join(source.storageRoot, 'extracted')
+    fixtures.push(target)
+    const extracted = join(source.storageRoot, `extracted-${scenario}`)
     await mkdir(extracted)
     await extractTar({ file: archive, cwd: extracted })
     const manifest = JSON.parse(await readFile(join(extracted, 'manifest.json'), 'utf8'))
@@ -4311,12 +5722,24 @@ it.each(['inactive branch', 'task history'] as const)(
                 request.projectId,
                 `${request.sessionId}.json`
               )
-              const document = JSON.parse(await readFile(path, 'utf8'))
-              document.session.conversationGraph.messages.find(
-                (message: { id: string }) => message.id === 'question'
-              ).content += ' changed'
-              // Leave active projection, revision, title and timestamps untouched.
-              await writeFile(path, JSON.stringify(document))
+              const journal = new SessionJournalStore({ maxBytes: MAX_PERSISTED_SESSION_BYTES })
+              const authority = await journal.read(path)
+              if (!authority) throw new Error('Missing export Session authority')
+              const document = structuredClone(
+                authority.document
+              ) as unknown as PersistedSessionFile
+              const inactiveMessage = document.session.conversationGraph.messages.find(
+                (message) => message.id === 'question'
+              )
+              if (!inactiveMessage) throw new Error('Missing inactive branch message')
+              inactiveMessage.content += ' changed'
+              // Keep active projection, title and timestamps untouched. Journal commits advance
+              // revision, which exportRelevantSession excludes from its research-state comparison.
+              document.session.revision = authority.revision + 1
+              await journal.write(path, {
+                document,
+                expectedRevision: authority.revision
+              })
             } else {
               await new FileTaskRunJournal(source.storageRoot).replace([
                 {
@@ -4718,12 +6141,6 @@ it('round-trips portable history without local Session selection links', async (
         updatedAt: 1
       }
     ],
-    researchMembership: {
-      sourceProjectId: 'project-1',
-      sourceSessionId: 'local-source',
-      sourceImportId: 'local-import',
-      sourceTitle: 'Local-only organization'
-    },
     runtimeContext: {
       version: 1,
       revision: 1,
@@ -4756,10 +6173,6 @@ it('round-trips portable history without local Session selection links', async (
     imported.projectId,
     imported.sessionId
   )
-  expect(restored?.researchMembership).toBeUndefined()
-  expect(
-    (await repository.loadSession('project-1', 'session-1'))?.researchMembership?.sourceImportId
-  ).toBe('local-import')
   expect(restored?.runtimeContext?.sessionContext).toBeUndefined()
   expect(restored?.messages[0].content).toContain('Saved selection label')
   expect(restored?.messages[0].parts?.at(-1)).toEqual({

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { sanitizeSettings } from './document-codec'
-import { providerValidationFailed } from '../../shared/settings'
+import { providerValidationFailed } from '../../shared/settings-runtime'
 import { CONNECTOR_RESOURCE_LIMITS } from './connector-resource-limits'
 import { SettingsDocumentStore } from './document-store'
 import { SettingsRepository } from './repository'
@@ -56,6 +56,128 @@ afterEach(async () => {
 })
 
 describe('settings repository', () => {
+  it('preserves a concurrent catalog refresh on ordinary saves and applies an explicit draft', async () => {
+    const repository = new SettingsRepository(await createStorageRoot())
+    const saved = provider({
+      type: 'official',
+      vendorId: 'deepseek',
+      modelCatalog: { fetchedAt: 1, models: [{ id: 'old' }] },
+      fetchedModels: ['old']
+    })
+    await repository.upsertProvider(saved)
+    const refreshed = { fetchedAt: 2, models: [{ id: 'new' }] }
+    await repository.updateProviderModelCatalogIfTargetMatches(saved, ['new'], {
+      modelCatalog: refreshed
+    })
+    await repository.upsertProvider({ ...saved, name: 'Renamed' }, saved.id, {
+      expectedConfigRevision: 0
+    })
+    expect((await repository.getSettings()).providers[0]).toMatchObject({
+      modelCatalog: refreshed,
+      fetchedModels: ['new']
+    })
+    await repository.upsertProvider(saved, saved.id, {
+      catalogBaseline: {
+        fetchedModels: ['old'],
+        modelCatalog: saved.modelCatalog,
+        modelCatalogStatus: undefined
+      },
+      expectedConfigRevision: 1
+    })
+    expect((await repository.getSettings()).providers[0].fetchedModels).toEqual(['new'])
+    await repository.upsertProvider(saved, saved.id, {
+      catalogBaseline: {
+        fetchedModels: ['new'],
+        modelCatalog: refreshed,
+        modelCatalogStatus: undefined
+      },
+      expectedConfigRevision: 2
+    })
+    expect((await repository.getSettings()).providers[0]).toMatchObject({
+      modelCatalog: saved.modelCatalog,
+      fetchedModels: ['old']
+    })
+  })
+
+  it('retires only health evidence for moved catalog routes, including on a later stale form save', async () => {
+    const dir = await createStorageRoot()
+    const repository = new SettingsRepository(dir)
+    const moved = { model: 'model-a', endpoint: 'responses' } as const
+    const stable = { model: 'model-b', endpoint: 'messages' } as const
+    const other = { id: stable.model, routes: { messages: 'https://opencode.ai/stable' } }
+    const saved = provider({
+      type: 'official',
+      vendorId: 'opencode',
+      modelCatalog: {
+        fetchedAt: 1,
+        models: [{ id: moved.model, routes: { responses: 'https://opencode.ai/old' } }, other]
+      },
+      lastValidatedAt: 1,
+      lastValidatedTarget: moved,
+      lastValidationFailure: {
+        at: 2,
+        category: 'model-not-found',
+        status: 404,
+        target: moved,
+        targets: [moved, stable]
+      }
+    })
+    await repository.upsertProvider(saved)
+    await repository.updateProviderModelCatalogIfTargetMatches(saved, [moved.model, stable.model], {
+      modelCatalog: {
+        fetchedAt: 3,
+        models: [{ id: moved.model, routes: { responses: 'https://opencode.ai/new' } }, other]
+      }
+    })
+    await repository.upsertProvider({ ...saved, name: 'Renamed' }, saved.id, {
+      expectedConfigRevision: 0
+    })
+    const current = (await new SettingsRepository(dir).getSettings()).providers[0]
+    expect(current.lastValidatedAt).toBeUndefined()
+    expect(current.lastValidationFailure).toEqual({
+      at: 2,
+      category: 'model-not-found',
+      target: stable
+    })
+    expect(providerValidationFailed(current, moved)).toBe(false)
+    expect(providerValidationFailed(current, stable)).toBe(true)
+  })
+
+  it('publishes only committed provider changes and isolates observers', async () => {
+    const repository = new SettingsRepository(await createStorageRoot())
+    const first = vi.fn(() => {
+      throw new Error('observer failed')
+    })
+    const second = vi.fn()
+    const detachFirst = repository.subscribeProviders(first)
+    const detachSecond = repository.subscribeProviders(second)
+    await repository.upsertProvider(provider())
+    expect(second).toHaveBeenCalledWith([
+      { id: 'p1', current: expect.objectContaining({ id: 'p1' }) }
+    ])
+    await repository.upsertProvider(provider())
+    await repository.markPathsNormalized(1)
+    expect(second).toHaveBeenCalledTimes(1)
+    await expect(repository.upsertProvider(provider(), 'deleted')).rejects.toThrow()
+    expect(second).toHaveBeenCalledTimes(1)
+    await repository.deleteProvider('p1')
+    expect(second).toHaveBeenLastCalledWith([{ id: 'p1', current: undefined }])
+    detachFirst()
+    detachSecond()
+    await repository.upsertProvider(provider())
+    expect(second).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not notify provider observers when durable publication fails', async () => {
+    const store = new SettingsDocumentStore(await createStorageRoot())
+    const repository = new SettingsRepository(store)
+    const listener = vi.fn()
+    repository.subscribeProviders(listener)
+    vi.spyOn(store, 'mutate').mockRejectedValueOnce(new Error('write failed'))
+    await expect(repository.upsertProvider(provider())).rejects.toThrow('write failed')
+    expect(listener).not.toHaveBeenCalled()
+  })
+
   it('does not rewrite a concurrently saved legacy data-root pointer', async () => {
     const dir = await createStorageRoot()
     const legacyRoot = join(dir, 'OpenScience')
@@ -977,6 +1099,27 @@ describe('settings repository', () => {
     expect(settings.activeProviderId).toBeUndefined()
   })
 
+  it('restores the active pointer only when the deleted provider is still selected', async () => {
+    const repository = new SettingsRepository(await createStorageRoot())
+    await repository.upsertProvider(provider())
+    await repository.upsertProvider(provider({ id: 'p2', model: 'm2' }))
+    await repository.setActiveProvider('p1')
+
+    const restored = await repository.deleteProvider('p1', 'preserve', {
+      restoreActive: { providerId: 'p2', model: 'm2' }
+    })
+    expect(restored.activeProviderId).toBe('p2')
+    expect(restored.activeModel).toBe('m2')
+
+    await repository.upsertProvider(provider({ id: 'p1' }))
+    await repository.setActiveProvider('p2', 'm2')
+    const userChoice = await repository.deleteProvider('p1', 'preserve', {
+      restoreActive: { providerId: 'p1', model: 'm' }
+    })
+    expect(userChoice.activeProviderId).toBe('p2')
+    expect(userChoice.activeModel).toBe('m2')
+  })
+
   it('atomically resets every affected scenario while deleting a provider', async () => {
     const root = await createStorageRoot()
     const repository = new SettingsRepository(root)
@@ -992,6 +1135,7 @@ describe('settings repository', () => {
     await repository.setReviewerModel(fixed)
     await repository.setSessionDetailsModel(fixed)
     await repository.setVisionModel(fixed)
+    await repository.setPromptOptimizationModel(fixed)
 
     const settings = await repository.deleteProvider('p1', 'inherit')
 
@@ -999,6 +1143,7 @@ describe('settings repository', () => {
       providers: [],
       subagentModel: { mode: 'inherit' },
       reviewerModel: { mode: 'inherit' },
+      promptOptimizationModel: { mode: 'inherit' },
       sessionDetailsModel: { mode: 'inherit', reasoningEffort: 'high' }
     })
     expect(settings.visionModel).toBeUndefined()
@@ -1006,6 +1151,7 @@ describe('settings repository', () => {
       providers: [],
       subagentModel: { mode: 'inherit' },
       reviewerModel: { mode: 'inherit' },
+      promptOptimizationModel: { mode: 'inherit' },
       sessionDetailsModel: { mode: 'inherit', reasoningEffort: 'high' }
     })
   })
@@ -1020,11 +1166,43 @@ describe('settings repository', () => {
       reasoningEffort: 'high'
     })
 
+    await repository.setPromptOptimizationModel({
+      mode: 'fixed',
+      providerId: 'builtin-claude-shared',
+      model: 'claude-sonnet-4-5',
+      reasoningEffort: 'high'
+    })
+
     const settings = await repository.deleteProvider('builtin-claude-isolated', 'inherit')
 
     expect(settings.providers).toEqual([])
     expect(settings.reviewerModel).toEqual({ mode: 'inherit' })
+    expect(settings.promptOptimizationModel).toEqual({ mode: 'inherit' })
   })
+
+  it.each(['preserve', 'inherit'] as const)(
+    'preserves an unrelated optimization model when deleting a provider with %s',
+    async (handling) => {
+      const repository = new SettingsRepository(await createStorageRoot())
+      await repository.upsertProvider(provider())
+      await repository.upsertProvider(provider({ id: 'p2' }))
+      const fixed = {
+        mode: 'fixed' as const,
+        providerId: 'p2',
+        model: 'm',
+        reasoningEffort: 'high' as const
+      }
+      await repository.setPromptOptimizationModel(fixed)
+      expect((await repository.deleteProvider('p1', handling)).promptOptimizationModel).toEqual(
+        fixed
+      )
+      if (handling === 'preserve') {
+        expect((await repository.deleteProvider('p2', handling)).promptOptimizationModel).toEqual(
+          fixed
+        )
+      }
+    }
+  )
 
   it('ignores an active pointer that references an unknown provider', async () => {
     const repository = new SettingsRepository(await createStorageRoot())
@@ -1984,5 +2162,28 @@ describe('settings repository: Local Shell runtime', () => {
       activatedWslSelection: active,
       wslSelection: candidate
     })
+  })
+})
+
+it('persists Modal source changes atomically alongside unrelated preferences', async () => {
+  const root = await createStorageRoot()
+  const repository = new SettingsRepository(root)
+  await Promise.all([
+    repository.setComputePythonRuntime('modal', {
+      kind: 'custom',
+      pythonPath: '/missing/venv/bin/python'
+    }),
+    repository.setNotificationsEnabled(false),
+    repository.setComputePythonRuntime('hugging-face', { kind: 'custom', pythonPath: '/hf/python' })
+  ])
+  const restored = await new SettingsRepository(root).getSettings()
+  expect(restored.huggingFaceRuntime).toEqual({ kind: 'custom', pythonPath: '/hf/python' })
+  expect(restored.modalRuntime).toEqual({ kind: 'custom', pythonPath: '/missing/venv/bin/python' })
+  expect(restored.notificationsEnabled).toBe(false)
+  await repository.setComputePythonRuntime('modal', { kind: 'managed' })
+  expect((await repository.getSettings()).modalRuntime).toEqual({ kind: 'managed' })
+  expect((await repository.getSettings()).huggingFaceRuntime).toEqual({
+    kind: 'custom',
+    pythonPath: '/hf/python'
   })
 })

@@ -15,14 +15,12 @@ import {
   selectProjectSessionReviewSnapshot,
   useReviewStore
 } from '@/stores/review-store'
+import { workbenchPreviewGuardScope } from '@/stores/preview-leave-guard'
 import { useNavigationStore } from '@/stores/navigation-store'
 import type { PreviewToolItem } from '@/stores/preview-workbench-contract'
 import { usePreviewWorkbenchStore } from '@/stores/preview-workbench-store'
 import type { ChatSession } from '@/stores/session-store-contract'
 import { type SessionStore, useSessionStore } from '@/stores/session-store'
-import { useRunObservationQuestionStore } from '@/stores/run-observation-question-store'
-import { useObservationQuestionRecovery } from '../replay/use-observation-question-recovery'
-import { ReplaySourceBar } from '../replay/ReplaySourceBar'
 
 import { NotebookPreview } from '../NotebookPreview'
 import type { NotebookPreviewItem } from '../NotebookPreview'
@@ -34,11 +32,13 @@ import { respondToSessionPlan } from '../session-plan/respond-to-session-plan'
 import { PlanPreviewSurface, type RestoredPlanResponder } from '../session-plan/SessionPlanSurfaces'
 
 const LibraryPreview = lazy(() => import('./LibraryPreview'))
+const MarketplacePreview = lazy(() =>
+  import('../../marketplace/SharingMarketplacePage').then((module) => ({
+    default: module.SharingMarketplacePage
+  }))
+)
 const SessionReplayPreview = lazy(() =>
   import('../SessionReplayPreview').then((module) => ({ default: module.SessionReplayPreview }))
-)
-const RunObservationPreview = lazy(() =>
-  import('../RunObservationPreview').then((module) => ({ default: module.RunObservationPreview }))
 )
 
 const isNotebookPreviewItem = (item: PreviewToolItem): item is NotebookPreviewItem =>
@@ -322,89 +322,28 @@ export const PreviewToolContent = ({
 }): React.JSX.Element | null => {
   const activeProjectId = useNavigationStore((state) => state.activeProjectId)
   const { t } = useTranslation()
-  const questionRecovery = useObservationQuestionRecovery(
-    item.replayRecordingTarget ?? item.replayRunTarget
-  )
-  const retainInteractedReplay = (): void => {
-    const store = usePreviewWorkbenchStore.getState()
-    if (store.activeItemId === item.id) store.activateItem(item.id)
-  }
+  useEffect(() => {
+    if (!isActive || item.toolKind !== 'schedule' || !activeProjectId) return
+    if (usePreviewWorkbenchStore.getState().removeItem(item.id))
+      useNavigationStore.getState().openSchedule(activeProjectId)
+  }, [activeProjectId, isActive, item.id, item.toolKind])
 
   if (item.toolKind === 'replay')
     return (
-      <div
-        className="flex h-full min-h-0 flex-col"
-        onPointerDownCapture={retainInteractedReplay}
-        onClickCapture={retainInteractedReplay}
-        onKeyDownCapture={retainInteractedReplay}
-        onWheelCapture={retainInteractedReplay}
+      <Suspense
+        fallback={
+          <div role="status" className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
+            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+            {t('Loading…')}
+          </div>
+        }
       >
-        {item.replayRecordingTarget || item.replayRunTarget ? (
-          <ReplaySourceBar item={item} />
-        ) : null}
-        <div className="min-h-0 flex-1">
-          <Suspense
-            fallback={
-              <div
-                role="status"
-                className="flex items-center gap-2 p-4 text-sm text-muted-foreground"
-              >
-                <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-                {t('Loading…')}
-              </div>
-            }
-          >
-            {item.replayRecordingTarget ? (
-              <RunObservationPreview
-                key={item.id}
-                mode="recorded"
-                format={item.replayRecordingFormat}
-                target={item.replayRecordingTarget}
-                questionRecovery={questionRecovery}
-                title={item.title}
-                isActive={isActive}
-                onAskBrowserMoment={(selection) => {
-                  if (!useRunObservationQuestionStore.getState().askRecorded(selection))
-                    throw new Error('Discussion unavailable')
-                }}
-                onAskArchiveFile={(selection) => {
-                  if (!useRunObservationQuestionStore.getState().askRecorded(selection))
-                    throw new Error('Discussion unavailable')
-                }}
-                onAskArchiveSelection={(selection) => {
-                  if (!useRunObservationQuestionStore.getState().askRecorded(selection))
-                    throw new Error(
-                      t(
-                        'Open an editable Session in this Project, or use Discuss from the imported research, to ask about this step.'
-                      )
-                    )
-                }}
-              />
-            ) : item.replayRunTarget ? (
-              <RunObservationPreview
-                key={item.id}
-                target={item.replayRunTarget}
-                questionRecovery={questionRecovery}
-                title={item.title}
-                isActive={isActive}
-                allowInteraction
-                allowCancel
-                allowCapture
-                onAskSelection={(selection) => {
-                  if (!useRunObservationQuestionStore.getState().ask(selection))
-                    throw new Error(t('Open the recorded Session to ask about this step.'))
-                }}
-              />
-            ) : (
-              <SessionReplayPreview
-                key={`${item.projectId}:${item.sessionId}`}
-                item={item}
-                isActive={isActive}
-              />
-            )}
-          </Suspense>
-        </div>
-      </div>
+        <SessionReplayPreview
+          key={`${item.projectId}:${item.sessionId}`}
+          item={item}
+          isActive={isActive}
+        />
+      </Suspense>
     )
 
   // Remount the Files tool per project so its transient dialog cannot outlive the project it opened.
@@ -425,8 +364,24 @@ export const PreviewToolContent = ({
     )
   }
 
+  if (item.toolKind === 'marketplace') {
+    return (
+      <Suspense fallback={null}>
+        <div className="flex h-full min-h-0 flex-col overflow-hidden">
+          <MarketplacePreview
+            key={activeProjectId ?? 'no-active-project'}
+            embedded
+            skillDetailRequest={item.skillDetailRequest}
+            previewScope={workbenchPreviewGuardScope(activeProjectId, item.id)}
+          />
+        </div>
+      </Suspense>
+    )
+  }
+
+  if (item.toolKind === 'schedule') return null
   if (item.toolKind === 'compute') {
-    return <ProjectComputeInbox key={activeProjectId ?? 'no-active-project'} />
+    return <ProjectComputeInbox key={activeProjectId ?? 'no-active-project'} isActive={isActive} />
   }
 
   if (item.toolKind === 'reviewer') {
@@ -449,5 +404,5 @@ export const PreviewToolContent = ({
 
   if (!isNotebookPreviewItem(item)) return null
 
-  return <NotebookPreview item={item} />
+  return <NotebookPreview item={item} isActive={isActive} />
 }

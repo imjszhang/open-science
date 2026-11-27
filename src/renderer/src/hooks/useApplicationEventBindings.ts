@@ -43,7 +43,10 @@ const isPendingNotificationCommandUnavailable = (error: unknown): boolean =>
   (/(?:No handler registered for|Unknown application command:|Unknown Web RPC channel:).*notifications:(?:peek|take)-pending-open-session/i.test(
     error.message
   ) ||
-    error.message.endsWith('Desktop is recovering. This operation was not submitted.'))
+    error.message.endsWith('Desktop is recovering. This operation was not submitted.') ||
+    error.message.endsWith(
+      'DesktopRuntimeWriteNotSubmittedError: Desktop runtime is disconnected.'
+    ))
 
 type ApplicationEventBindingsInput = Readonly<{
   startupView: StartupView | undefined
@@ -70,6 +73,7 @@ type ApplicationEventProjection = Readonly<{
   allowsArchiveUndoShortcut: () => boolean
   navigation: Readonly<{
     view: NavigationView
+    openSession: (projectId: string, sessionId: string) => void
   }>
   globalSearch: Readonly<{
     open: () => void
@@ -535,7 +539,12 @@ const useApplicationEventBindings = ({
       dismissUnavailable: () => setUnavailableNotificationToken(undefined)
     },
     allowsArchiveUndoShortcut,
-    navigation: { view },
+    navigation: {
+      view,
+      openSession: (projectId, sessionId) => {
+        useNavigationStore.getState().openSession(projectId, sessionId, 'user')
+      }
+    },
     globalSearch: {
       open: openGlobalSearch,
       setOpen: setGlobalSearchOpen,

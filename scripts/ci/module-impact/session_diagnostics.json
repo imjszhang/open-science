@@ -10,6 +10,8 @@
     "src/main/session-diagnostics/desktop.ts",
     "src/main/session-diagnostics/desktop-log-paths.ts",
     "src/main/session-diagnostics/desktop-log-paths.test.ts",
+    "src/main/session-diagnostics/electron-fallback.ts",
+    "src/main/session-diagnostics/electron-fallback.test.ts",
     "src/main/session-diagnostics/detail.test.ts",
     "src/main/session-diagnostics/detail.ts",
     "src/main/session-diagnostics/environment.test.ts",
@@ -18,7 +20,9 @@
     "src/main/session-diagnostics/notebook.ts",
     "src/main/session-diagnostics/projection.test.ts",
     "src/main/session-diagnostics/projection.ts",
-    "src/main/session-diagnostics/worker-entry.ts"
+    "src/main/session-diagnostics/worker-entry.ts",
+    "src/main/session-diagnostics/resources.ts",
+    "src/main/session-diagnostics/resources.test.ts"
   ],
   "interfacePaths": [
     "src/renderer/src/lib/session-diagnostics.ts",
@@ -32,7 +36,9 @@
     "src/main/session-diagnostics/notebook.ts",
     "src/main/session-diagnostics/projection.ts",
     "src/main/session-diagnostics/worker-entry.ts",
-    "src/shared/session-diagnostics.ts"
+    "src/main/session-diagnostics/electron-fallback.ts",
+    "src/shared/session-diagnostics.ts",
+    "src/main/session-diagnostics/resources.ts"
   ],
   "consumerModules": [],
   "testFiles": {
@@ -44,11 +50,13 @@
       "src/main/session-diagnostics/collector.test.ts",
       "src/main/session-diagnostics/database.test.ts",
       "src/main/session-diagnostics/desktop.test.ts",
+      "src/main/session-diagnostics/electron-fallback.test.ts",
       "src/main/session-diagnostics/detail.test.ts",
       "src/main/session-diagnostics/environment.test.ts",
       "src/main/session-diagnostics/notebook.test.ts",
       "src/main/session-diagnostics/projection.test.ts",
-      "src/main/session-diagnostics/desktop-log-paths.test.ts"
+      "src/main/session-diagnostics/desktop-log-paths.test.ts",
+      "src/main/session-diagnostics/resources.test.ts"
     ],
     "contract": [
       "src/main/data-content-application-commands.test.ts",
@@ -124,16 +132,10 @@
       "src/main/desktop-runtime-session-size.integration.test.ts",
       "src/main/notebook-payload.integration.test.ts",
       "src/main/web-service/session-payload.integration.test.ts",
-      "src/main/composition/session-packages.test.ts",
-      "src/main/composition/session-packages.lifecycle.test.ts",
-      "src/main/composition/managed-execution.integration.test.ts",
-      "src/main/composition/handoff.test.ts",
-      "src/main/composition/artifact-surfaces.test.ts",
-      "src/main/research-demos/owner.macos.integration.test.ts",
-      "src/main/notebook/managed-research-acceptance.macos.integration.test.ts"
+      "src/main/composition/session-packages.test.ts"
     ]
   },
   "capabilityOverlays": ["e2e_regressions", "windows_sensitive"],
   "fallbackCapability": "main_runtime",
-  "fullTestReason": "The session_diagnostics owner retains 6 explicit research consumer obligations beyond its reviewed source-derived edges, including session-packages.lifecycle.test.ts, managed-execution.integration.test.ts, handoff.test.ts. 6 consumer cones have opaque runtime access, so their process, IPC, filesystem or renderer effects cannot be proven independent. Retain full main_runtime validation until these research consumer boundaries are reviewed; preserve all existing contracts and platform lanes."
+  "fullTestReason": "Opt-in resource journal export adds a filesystem snapshot owner beyond the reviewed diagnostics boundary; retain complete CI validation until the expanded sources and application export contracts are reviewed and reclassified."
 }
