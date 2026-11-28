@@ -492,18 +492,16 @@ ${fixtureSource}`
       command: process.execPath,
       entry,
       packaged: true,
-      credentialInventory: [{ kind: 'application', value: Buffer.from('snapshot-ciphertext') }],
+      credentialInventory: [Buffer.from('snapshot-ciphertext')],
       timeoutMs: 10000
     })
     const observed = JSON.parse(await readFile(join(root, 'inventory-observed.json'), 'utf8'))
     expect(observed).toMatchObject({
       inventory: {
-        schemaVersion: 2,
+        schemaVersion: 1,
         configRoot: root,
         profilePath,
-        ciphertexts: [
-          { kind: 'application', value: Buffer.from('snapshot-ciphertext').toString('base64') }
-        ]
+        ciphertexts: [Buffer.from('snapshot-ciphertext').toString('base64')]
       },
       existsDuringStartup: true
     })
@@ -590,7 +588,7 @@ process.exitCode=23;`
         command: process.execPath,
         entry,
         packaged: true,
-        credentialInventory: [{ kind: 'application', value: Buffer.from('failed-startup') }],
+        credentialInventory: [Buffer.from('failed-startup')],
         timeoutMs: 2000
       })
     ).rejects.toThrow('exited during startup (23)')

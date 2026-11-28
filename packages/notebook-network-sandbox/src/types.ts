@@ -1,8 +1,4 @@
-import type { ExecutionConfinement } from '../runtime/src/gateway/execution-confinement.js'
-export type { ExecutionConfinement } from '../runtime/src/gateway/execution-confinement.js'
 import type { TrustedPrivateDestination } from '../runtime/src/gateway/address-policy.js'
-import type { NotebookLocalService } from '../runtime/src/platform/local-service.js'
-export type { NotebookLocalService } from '../runtime/src/platform/local-service.js'
 export type NotebookNetworkPolicy = Readonly<{
   mode?: 'relaxed' | 'strict'
   strictWhitelist?: readonly import('./network-address.js').StrictNetworkRule[]
@@ -98,8 +94,6 @@ export type NotebookNetworkSandboxStatus =
   | Readonly<{ kind: 'error'; message: string }>
 
 export type NotebookSandboxCommand = Readonly<{
-  confinement?: ExecutionConfinement
-  localService?: NotebookLocalService
   target?: NotebookSandboxTarget
   /** Launched persistent kernels are reaped by their epoch owner and drained on disposal. */
   kernelEpochId?: string

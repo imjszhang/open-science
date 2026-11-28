@@ -190,8 +190,7 @@ const projectSessionMetadataAuthority = (
     currentRevision === incomingRevision &&
     current.enabledComputeHosts === incoming.enabledComputeHosts &&
     current.selectedComputeHosts === incoming.selectedComputeHosts &&
-    current.computeConcurrencyLimit === incoming.computeConcurrencyLimit &&
-    current.researchMembership === incoming.researchMembership
+    current.computeConcurrencyLimit === incoming.computeConcurrencyLimit
   )
     return current
   // These fields are main-owned in every full durable snapshot, including receipts for other
@@ -208,8 +207,7 @@ const projectSessionMetadataAuthority = (
       : {}),
     enabledComputeHosts: incoming.enabledComputeHosts && [...incoming.enabledComputeHosts],
     selectedComputeHosts: incoming.selectedComputeHosts && [...incoming.selectedComputeHosts],
-    computeConcurrencyLimit: incoming.computeConcurrencyLimit,
-    researchMembership: incoming.researchMembership && { ...incoming.researchMembership }
+    computeConcurrencyLimit: incoming.computeConcurrencyLimit
   }
   if (incoming.archivedAt === undefined) delete projected.archivedAt
   else projected.archivedAt = incoming.archivedAt
@@ -301,7 +299,6 @@ export const toPersistedSession = (
     pendingBindingSessionId,
     firstPromptDraft,
     wslSetup,
-    importedResearch,
     delegationPolicyAuthorityPending,
     unsavedTitle,
     interrupted,
@@ -340,7 +337,6 @@ export const toPersistedSession = (
   void firstPromptDraft
   void pendingBindingSessionId
   void wslSetup
-  void importedResearch
   void delegationPolicyAuthorityPending
   void unsavedTitle
   void interrupted
@@ -424,9 +420,6 @@ export const hydrateToolActivity = (activity: PersistedToolActivity): ToolActivi
 export const hydrateSession = (session: PersistedChatSession): ChatSession => {
   const hydrated: ChatSession = {
     ...session,
-    importedResearch: session.packageOrigin
-      ? { importId: session.packageOrigin.importId }
-      : undefined,
     ...sessionDetails.projectLegacySessionDetails(session),
     permissionProfile: session.permissionProfile ?? DEFAULT_PERMISSION_PROFILE,
     activities: session.activities?.map(hydrateToolActivity),
@@ -451,8 +444,6 @@ export const hydrateSessionSummary = (
   projectId: summary.projectId,
   ...(summary.parentSessionId ? { parentSessionId: summary.parentSessionId } : {}),
   title: summary.title,
-  researchMembership: summary.researchMembership && { ...summary.researchMembership },
-  importedResearch: summary.importedResearch && { ...summary.importedResearch },
   cwd: '',
   status: summary.presentedStatus,
   pinned: summary.pinned,
@@ -847,7 +838,6 @@ export const createSessionPersistenceOwner = <State extends SessionStoreData>(
           title: !incomingIsNewer || existing.unsavedTitle ? existing.title : loaded.title,
           pinned: incomingIsNewer ? loaded.pinned : existing.pinned,
           archivedAt: archive.archivedAt,
-          researchMembership: archive.researchMembership,
           revision: Math.max(existing.revision ?? 0, loaded.revision ?? 0),
           filesRevision: Math.max(existing.filesRevision ?? 0, loaded.filesRevision ?? 0),
           updatedAt: Math.max(existing.updatedAt, loaded.updatedAt),

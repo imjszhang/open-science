@@ -1,4 +1,4 @@
-import type { CredentialCiphertext, SecureStorageCipher } from './cipher-contract'
+import type { SecureStorageCipher } from './cipher-contract'
 import { readCredentialCiphertexts, verifyCredentialCiphertexts } from './ciphertext-inventory'
 import { selectLinuxCredentialBackend } from './linux-backend'
 import { probeLinuxKWalletIdentity } from './linux-kwallet'
@@ -37,7 +37,7 @@ export const selectStartupCredentialIdentity = (
 export const prepareCredentialValidation = (
   identity: CredentialIdentity,
   paths: { configRoot: string; profilePath: string },
-  preloadedCiphertexts?: readonly CredentialCiphertext[]
+  preloadedCiphertexts?: readonly Buffer[]
 ): ((cipher: SecureStorageCipher, recover: (error: CredentialIdentityError) => void) => void) => {
   const ciphertexts =
     identity.backend === 'file'
@@ -77,6 +77,8 @@ export const prepareCredentialValidation = (
     })
     if (identity.backend === 'linux-secret-service' || identity.backend === 'linux-kwallet')
       credentialCipher(cipher).isEncryptionAvailable()
-    verifyCredentialCiphertexts(ciphertexts, credentialCipher(cipher))
+    verifyCredentialCiphertexts(ciphertexts, (value) =>
+      credentialCipher(cipher).decryptString(value)
+    )
   }
 }

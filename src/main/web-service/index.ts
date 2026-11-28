@@ -87,8 +87,6 @@ const createWebServiceController = (
     taskNotebookEnvironment,
     taskNotebookRuntimes,
     taskControls,
-    managedExecution,
-    sessionPackageTransfer,
     computePreferences,
     detectActiveSessions
   }: {
@@ -103,8 +101,6 @@ const createWebServiceController = (
     taskNotebookEnvironment?: ManagedNotebookSetup
     taskNotebookRuntimes?: import('./task-api').TaskNotebookRuntimes
     taskControls?: TaskControlPorts
-    managedExecution?: import('../managed-execution-external-port').ManagedExecutionExternalPort
-    sessionPackageTransfer?: import('../session-package-external-port').SessionPackageExternalPort
     computePreferences: TaskComputePreferencePort
     detectActiveSessions?: () => ReadonlyArray<{ projectId: string; sessionId: string }>
   },
@@ -137,8 +133,6 @@ const createWebServiceController = (
       notebookEnvironment: taskNotebookEnvironment,
       notebookRuntimes: taskNotebookRuntimes,
       controls: taskControls,
-      managedExecution,
-      sessionPackages: sessionPackageTransfer,
       computePreferences,
       detectActiveSessions
     },

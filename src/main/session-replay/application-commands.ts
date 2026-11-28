@@ -1,4 +1,4 @@
-import { sessionReplayCommandContracts } from '../../shared/session-replay-commands'
+import { sessionReplayCommandContracts } from '../../shared/session-replay'
 import {
   defineApplicationCommand,
   defineApplicationCommandGroup,
@@ -9,9 +9,6 @@ import type { SessionReplayService } from './service'
 
 export type SessionReplayCommandOwner = Pick<
   SessionReplayService,
-  | 'readObservationBindings'
-  | 'setResearchMembership'
-  | 'findDiscussion'
   | 'unlinkSession'
   | 'get'
   | 'list'
@@ -21,18 +18,6 @@ export type SessionReplayCommandOwner = Pick<
   | 'listSelectionSnapshots'
 >
 export const sessionReplayCommands = {
-  readObservationBindings: defineApplicationCommand(
-    'session-replay:read-observation-bindings',
-    sessionReplayCommandContracts.readObservationBindings
-  ),
-  setResearchMembership: defineApplicationCommand(
-    'session-replay:set-research-membership',
-    sessionReplayCommandContracts.setResearchMembership
-  ),
-  findDiscussion: defineApplicationCommand(
-    'session-replay:find-discussion',
-    sessionReplayCommandContracts.findDiscussion
-  ),
   unlinkSession: defineApplicationCommand(
     'session-replay:unlink-session',
     sessionReplayCommandContracts.unlinkSession
@@ -67,10 +52,6 @@ export const registerSessionReplayCommands = (
   const scope = registrar.createScope()
   try {
     scope.registerGroup(sessionReplayCommandGroup, {
-      'session-replay:read-observation-bindings': ({ args }) =>
-        owner.readObservationBindings(args[0]),
-      'session-replay:set-research-membership': ({ args }) => owner.setResearchMembership(args[0]),
-      'session-replay:find-discussion': ({ args }) => owner.findDiscussion(args[0]),
       'session-replay:unlink-session': ({ args }) => owner.unlinkSession(args[0]),
       'session-replay:get': ({ args }) => owner.get(args[0]),
       'session-replay:list': ({ args }) => owner.list(args[0]),

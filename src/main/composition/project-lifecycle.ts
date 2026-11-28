@@ -83,8 +83,7 @@ export function composeProjectLifecycle({
   sessionPersistenceCoordinator,
   researchFilmLifecycle,
   clearSessionCredentials,
-  getNotebookService,
-  stopManagedProject
+  getNotebookService
 }: {
   imageTasks?: Pick<ImageTaskOwner, 'isBusy' | 'cancelSessions' | 'cancelProject'>
   promptOptimization?: PromptOptimizationService
@@ -145,7 +144,6 @@ export function composeProjectLifecycle({
   >
   getNotebookService: () => NotebookRuntimeService
   clearSessionCredentials: (sessionId: string) => void
-  stopManagedProject?: (projectId: string) => Promise<void>
 }): {
   sideChatRelay: SideChatRelayOwner
   mainPromptSideChatRelay: ReturnType<typeof createMainPromptSideChatRelay>
@@ -212,7 +210,6 @@ export function composeProjectLifecycle({
         await archiveCoordinator.withProjectDeletion(projectId, async () => {
           imageTasks?.cancelProject(projectId)
           getNotebookService().beginProjectDeletion(projectId)
-          await stopManagedProject?.(projectId)
           await artifactReproducibilityAttemptOwnerRef.current?.cancelProject(projectId)
           await owner.quiesceProject(projectId)
         })

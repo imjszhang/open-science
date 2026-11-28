@@ -129,9 +129,7 @@ test('downloads from details, retries and cancels on the card, then imports thro
   await dialog.getByRole('button', { name: 'Import', exact: true }).click()
   await expect(dialog.getByRole('status').filter({ hasText: /^Session imported$/ })).toBeVisible()
   await dialog.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(page.getByTestId('research-workspace-header')).toContainText(
-    'Original record · Read-only'
-  )
+  await expect(page.getByRole('region', { name: 'Imported research history' })).toBeVisible()
   await page.getByRole('button', { name: 'All projects', exact: true }).click()
   await expect(section.getByRole('article')).toHaveCount(7)
   expect(

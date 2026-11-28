@@ -6,7 +6,6 @@ const root = process.env.OPEN_SCIENCE_E2E_STORAGE_ROOT
 if (!root) throw new Error('The Node runtime fixture requires an isolated source E2E profile.')
 if (process.versions.electron) {
   const { app } = require('electron')
-  if (process.env.OPEN_SCIENCE_E2E_USE_CASE_GATE) require('./use-case-download-preload.cjs')
   if (app.isPackaged) throw new Error('Source fixture cannot run packaged.')
   if (process.env.OPEN_SCIENCE_E2E_NATIVE_FILE_REVEAL_PROBE === '1') {
     // Install before application startup can bind shell methods. No native file manager or

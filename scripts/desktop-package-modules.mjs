@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
-import { readFile, readdir, unlink, writeFile } from 'node:fs/promises'
+import { readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { build } from 'esbuild'
 import ts from 'typescript'
@@ -138,8 +138,9 @@ export async function compactDesktopPackageModules(stage, installed) {
   const directories = []
   const publicTypes = []
   for (const name of declarationPackages) {
-    const directory = join(stage, 'node_modules', name)
-    if (!installed.has(directory)) continue
+    const stagedDirectory = join(stage, 'node_modules', name)
+    if (!installed.has(stagedDirectory)) continue
+    const directory = await realpath(stagedDirectory)
     const pkg = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
     if (pkg.name !== name) throw new Error('Unexpected desktop package at ' + directory)
     const entries = publicEntries(pkg)
@@ -147,5 +148,5 @@ export async function compactDesktopPackageModules(stage, installed) {
     directories.push(join(directory, 'dist'))
     publicTypes.push(...entries.map((entry) => join(directory, entry.types)))
   }
-  if (directories.length) await pruneDeclarations(stage, directories, publicTypes)
+  if (directories.length) await pruneDeclarations(await realpath(stage), directories, publicTypes)
 }

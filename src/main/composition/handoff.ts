@@ -35,7 +35,6 @@ import {
 import { type ReviewerRuntimeShutdownOwner } from './reviewer'
 
 export async function composeHandoff({
-  managedExecution,
   holdUpdateAdmission,
   declareElectronAdapter,
   webSessionPersistenceFlush,
@@ -53,7 +52,6 @@ export async function composeHandoff({
   loadSessionSummaries,
   modules
 }: {
-  managedExecution?: import('./managed-execution').ManagedExecutionComposition
   holdUpdateAdmission: () => () => void
   declareElectronAdapter: (name: string, install: () => void | (() => void)) => void
   webSessionPersistenceFlush: ReturnType<typeof createWebSessionPersistenceFlush>
@@ -152,13 +150,10 @@ export async function composeHandoff({
     createDurableInstallGate(
       createDataRootResearchSafeInstallGate(
         detectResearchBlockers,
-        async () => {
-          await managedExecution?.quiesce()
-          await managedExecution?.environments.prepareForDataRootHandoff()
-          return shutdownCoordinator.runForUpdateGate(UPDATE_SHUTDOWN_BUDGET_MS, {
+        () =>
+          shutdownCoordinator.runForUpdateGate(UPDATE_SHUTDOWN_BUDGET_MS, {
             holdSideChatAdmission: true
-          })
-        },
+          }),
         confirmedInterruption
       ),
       async () => {
@@ -182,7 +177,6 @@ export async function composeHandoff({
     releaseUpdateAdmission = undefined
     releaseAgentUpdateAdmission?.()
     releaseAgentUpdateAdmission = undefined
-    managedExecution?.resume()
     packageHandoffHeld.current = false
     const releaseAdmission = releaseSettingsInstallAdmission
     releaseSettingsInstallAdmission = undefined
@@ -289,7 +283,6 @@ export async function composeHandoff({
 }
 
 export function composeStorageHandoff({
-  resumeManagedExecution,
   declareElectronAdapter,
   webSessionPersistenceFlush,
   settingsService,
@@ -306,7 +299,6 @@ export function composeStorageHandoff({
   durableDataRootHandoffGate,
   notifyRendererDurabilityAborted
 }: {
-  resumeManagedExecution?: () => void
   declareElectronAdapter: (name: string, install: () => void | (() => void)) => void
   webSessionPersistenceFlush: ReturnType<typeof createWebSessionPersistenceFlush>
   settingsService: SettingsService
@@ -346,7 +338,6 @@ export function composeStorageHandoff({
     micromambaRunner,
     acknowledgeWebRendererFlush: webSessionPersistenceFlush.acknowledge,
     notifyDataRootHandoffAborted: () => {
-      resumeManagedExecution?.()
       abortDataRootInstallAdmission()
       try {
         sideChatRuntime.resumeAfterHandoff()
@@ -367,7 +358,6 @@ export function composeStorageHandoff({
         return prepared
       } finally {
         if (!prepared) {
-          resumeManagedExecution?.()
           abortDataRootInstallAdmission()
           sideChatRuntime.resumeAfterHandoff()
         }

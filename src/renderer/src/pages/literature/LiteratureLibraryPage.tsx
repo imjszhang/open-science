@@ -190,8 +190,7 @@ const LiteratureLibraryPage = (): React.JSX.Element => {
     FilePreviewDialog: LiteratureFilePreviewDialog
   } = useLiteratureHost()
 
-  const host = useLiteratureHost()
-  const { api: hostApi, getPreviewFormatForFile } = host
+  const { api: hostApi, getPreviewFormatForFile } = useLiteratureHost()
 
   const journalDatasets = useJournalDatasets()
   const displayedJournalDatasets = useDisplayedJournalDatasets()
@@ -221,6 +220,7 @@ const LiteratureLibraryPage = (): React.JSX.Element => {
   const consumeLiteratureCollection = useNavigationStore(
     (state) => state.consumeLiteratureCollection
   )
+  const openProject = useNavigationStore((state) => state.openProject)
   const projects = useProjectStore((state) => state.projects)
   const projectsLoaded = useProjectStore((state) => state.isLoaded)
   const loadProjects = useProjectStore((state) => state.loadProjects)
@@ -1771,7 +1771,7 @@ const LiteratureLibraryPage = (): React.JSX.Element => {
               selectedCollection={selectedCollection}
               selectedProject={selectedProject}
               section={section}
-              openProject={(projectId) => host.openProjectWorkspace(projectId)}
+              openProject={openProject}
               smartSetup={smartSetup}
               showLiteratureReviewAction={showLiteratureReviewAction}
               reviewProjectId={reviewProjectId}

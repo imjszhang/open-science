@@ -148,7 +148,6 @@ type PendingResumeReconciliation = {
 }
 
 type RootAdmissionLease = {
-  kind: 'prompt' | 'operation'
   cancellation: RootAdmissionCancellation
   settled: Promise<void>
   resumeOperation?: Promise<unknown>
@@ -232,7 +231,6 @@ class AcpRuntimeCoordinator {
   private readonly rootAdmissionTails = new Map<string, Promise<void>>()
   private readonly rootAdmissionCancellations = new Map<string, Set<RootAdmissionCancellation>>()
   private readonly activeRootAdmissions = new Map<string, RootAdmissionLease>()
-  private readonly sessionOperationProjects = new Map<string, string>()
   private promptAdmissionGuard?: (sessionId: string) => Promise<void>
   private promptDispatchAdmissionGuard?: PromptAdmissionGuard
   private sessionResumeObserver?: (
@@ -357,10 +355,8 @@ class AcpRuntimeCoordinator {
     const promptInFlightSessionIds = Array.from(
       new Set([
         ...ownedSessionIds((snapshot) => snapshot.promptInFlightSessionIds),
-        ...Array.from(this.rootAdmissionTails.keys()).filter(
-          (sessionId) =>
-            this.sessionRuntimes.has(sessionId) ||
-            this.activeRootAdmissions.get(sessionId)?.kind === 'operation'
+        ...Array.from(this.rootAdmissionTails.keys()).filter((sessionId) =>
+          this.sessionRuntimes.has(sessionId)
         )
       ])
     )
@@ -474,12 +470,6 @@ class AcpRuntimeCoordinator {
   hasLiveSession(projectId: string, sessionId: string): boolean {
     const runtime = this.sessionRuntimes.get(sessionId)
     return runtime?.hasLiveSession(projectId, sessionId) ?? false
-  }
-
-  // These Main-owned turns have no provider attachment. Persistence must nevertheless retain
-  // their running state until execution, cleanup, output publication and terminal writes settle.
-  hasActiveSessionOperation(projectId: string, sessionId: string): boolean {
-    return this.sessionOperationProjects.get(sessionId) === projectId
   }
 
   sessionMemorySignal(sessionId: string): AbortSignal | undefined {
@@ -1506,53 +1496,9 @@ class AcpRuntimeCoordinator {
     )
   }
 
-  // Application-owned operations share root admission with Agent prompts. They create no provider
-  // process; the caller retains this lease through output publication and terminal persistence.
-  async reserveSessionOperation(
-    { projectId, sessionId }: { projectId: string; sessionId: string },
-    onCancel: () => void
-  ): Promise<() => void> {
-    this.assertPromptAdmissionOpen()
-    if (
-      this.rootAdmissionTails.has(sessionId) ||
-      this.getSnapshot().promptInFlightSessionIds.includes(sessionId)
-    ) {
-      throw new Error('Session has active or queued work.')
-    }
-    let acquire!: (release: () => void) => void
-    let reject!: (error: unknown) => void
-    const acquired = new Promise<() => void>((resolve, fail) => {
-      acquire = resolve
-      reject = fail
-    })
-    const completion = this.linearizeRootAdmission(
-      sessionId,
-      async (cancellation) => {
-        cancellation.throwIfCancelled()
-        this.assertPromptAdmissionOpen()
-        let release!: () => void
-        const settled = new Promise<void>((resolve) => {
-          release = resolve
-        })
-        void cancellation.promise.catch(() => onCancel())
-        this.sessionOperationProjects.set(sessionId, projectId)
-        try {
-          acquire(release)
-          await settled
-        } finally {
-          this.sessionOperationProjects.delete(sessionId)
-        }
-      },
-      'operation'
-    )
-    void completion.catch(reject)
-    return acquired
-  }
-
   private linearizeRootAdmission<Result>(
     sessionId: string,
-    operation: (cancellation: RootAdmissionCancellation) => Promise<Result>,
-    kind: RootAdmissionLease['kind'] = 'prompt'
+    operation: (cancellation: RootAdmissionCancellation) => Promise<Result>
   ): Promise<Result> {
     const previous = this.rootAdmissionTails.get(sessionId)
     let released = false
@@ -1580,7 +1526,6 @@ class AcpRuntimeCoordinator {
       resolveGate = resolve
     })
     const lease: RootAdmissionLease = {
-      kind,
       cancellation,
       settled: gate,
       release: () => {
@@ -1592,7 +1537,6 @@ class AcpRuntimeCoordinator {
         released = true
         if (this.activeRootAdmissions.get(sessionId) === lease) {
           this.activeRootAdmissions.delete(sessionId)
-          this.notifyInteractionRelease(sessionId)
         }
         resolveGate()
       }
@@ -2116,11 +2060,6 @@ class AcpRuntimeCoordinator {
       await this.delegatedWork?.stopActiveBranch?.(request.sessionId)
       return this.getState()
     }
-    if (this.activeRootAdmissions.get(request.sessionId)?.kind === 'operation') {
-      this.cancelRootAdmissions(request.sessionId)
-      await this.rootAdmissionTails.get(request.sessionId)
-      return this.getState()
-    }
     const initiatingTurnMessageId = this.activePromptRequests.get(request.sessionId)?.request
       .provenanceContext?.promptMessageId
     const cancelledAdmission = this.activeRootAdmissions.get(request.sessionId)
@@ -2143,11 +2082,6 @@ class AcpRuntimeCoordinator {
   }
 
   async stopPromptForHandoff(sessionId: string): Promise<void> {
-    if (this.activeRootAdmissions.get(sessionId)?.kind === 'operation') {
-      this.cancelRootAdmissions(sessionId)
-      await this.rootAdmissionTails.get(sessionId)
-      return
-    }
     // Supersede the old turn exactly like user cancellation, but do not emit the user-generation
     // cancellation callback: that callback marks the approved handoff itself cancelled.
     const cancelledAdmission = this.activeRootAdmissions.get(sessionId)
@@ -2474,18 +2408,6 @@ class AcpRuntimeCoordinator {
     return this.getActiveRuntime().applyModelChange(target)
   }
 
-  trackManagedExecutionArtifactWrite<Result extends import('../../shared/artifacts').ArtifactFile>(
-    sessionId: string,
-    ownerExecutionId: string,
-    write: (scope: import('./artifact-turn-owner').ArtifactTurnWriteScope) => Promise<Result>
-  ): Promise<Result> {
-    return this.runtimeForSession(sessionId).trackManagedExecutionArtifactWrite(
-      sessionId,
-      ownerExecutionId,
-      write
-    )
-  }
-
   writeArtifactForCurrentRun(
     sessionId: string,
     input: Parameters<AcpRuntime['writeArtifactForCurrentRun']>[1]
@@ -2776,9 +2698,7 @@ class AcpRuntimeCoordinator {
 
   private hasSessionInteraction(sessionId: string): boolean {
     return (
-      this.activeRootAdmissions.get(sessionId)?.kind === 'operation' ||
-      this.pendingPromptStarts.has(sessionId) ||
-      (this.activePromptCounts.get(sessionId) ?? 0) > 0
+      this.pendingPromptStarts.has(sessionId) || (this.activePromptCounts.get(sessionId) ?? 0) > 0
     )
   }
 
@@ -2962,8 +2882,7 @@ class AcpRuntimeCoordinator {
           const remaining = (this.activePromptCounts.get(sessionId) ?? 1) - 1
           if (remaining > 0) this.activePromptCounts.set(sessionId, remaining)
           else this.activePromptCounts.delete(sessionId)
-          const admission = this.activeRootAdmissions.get(sessionId)
-          if (admission?.kind !== 'operation') admission?.release()
+          this.activeRootAdmissions.get(sessionId)?.release()
           this.notifyInteractionRelease(sessionId)
           this.teardownCallbacks.onSessionTurnEnded?.(sessionId, turnToken)
           this.callbacks.onPromptEnded?.(sessionId, turnToken)

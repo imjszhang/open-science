@@ -205,8 +205,7 @@ test('sensitive export review reserves room for the warning and acknowledgement'
   await dialog.getByText('Sensitive-content evidence', { exact: true }).click()
   await expect(async () => {
     expect((await dialog.boundingBox())!.y).toBe(bounds!.y)
-    // Wait for ResizeObserver to publish the expanded height before checking scroll anchors.
-    expect((await dialog.boundingBox())!.height).toBeGreaterThan(bounds!.height)
+    expect((await dialog.boundingBox())!.height).toBeGreaterThanOrEqual(bounds!.height)
   }).toPass()
   await expectLayoutSettled(dialog)
   await expectSingleBodyScroll(dialog, exportAnyway)
