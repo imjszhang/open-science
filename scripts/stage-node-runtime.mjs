@@ -10,6 +10,7 @@ import {
   readFile,
   readdir,
   readlink,
+  realpath,
   rename,
   rm,
   stat,
@@ -393,7 +394,7 @@ export async function stageNodeRuntime({
   const temporary = await mkdtemp(join(dirname(output), '.node-runtime-'))
   try {
     await extractNodeRuntime(archive, temporary, platform, arch)
-    await bundleNpm(resolve(temporary))
+    await bundleNpm(await realpath(temporary))
     const files = {}
     for (const name of await runtimeFiles(temporary, executable))
       files[name] = await fileDigest(join(temporary, name))
